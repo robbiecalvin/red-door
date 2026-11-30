@@ -121,7 +121,7 @@ export class AuthStateConflictError extends Error {
   }
 }
 
-type AuthStateChecks = { users: readonly string[]; sessions: readonly string[] };
+type AuthStateChecks = { users: readonly string[]; sessions: readonly string[]; absentUserId?: string };
 
 export type AuthStateRepository = Readonly<{
   loadState(): Promise<AuthStateSnapshot>;
@@ -203,7 +203,7 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
       const changedSessions = state.sessions.filter(session => sessionsBaseline.get(session.sessionToken)?.value !== JSON.stringify(session));
       const deletedUsers = [...usersBaseline.keys()].filter(id => !userIds.has(id));
       const deletedSessions = [...sessionsBaseline.keys()].filter(id => !sessionIds.has(id));
-      if (!changedUsers.length && !changedSessions.length && !deletedUsers.length && !deletedSessions.length && !checks?.users.length && !checks?.sessions.length) return;
+      if (!changedUsers.length && !changedSessions.length && !deletedUsers.length && !deletedSessions.length && !checks?.users.length && !checks?.sessions.length && !checks?.absentUserId) return;
 
       const client = await pool.connect();
       try {
@@ -339,6 +339,16 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
         for (const id of revokedOwners) {
           const revoked = await client.query("DELETE FROM auth_sessions WHERE user_id = $1 RETURNING session_token", [id]);
           for (const row of revoked.rows) nextSessions.delete(row.session_token);
+        }
+        if (checks?.absentUserId) {
+          // A retried deletion may have no local changes. Check the account
+          // and its sessions in the same transaction as any remaining writes.
+          const result = await client.query(
+            `SELECT NOT EXISTS (SELECT 1 FROM auth_users WHERE id = $1)
+                AND NOT EXISTS (SELECT 1 FROM auth_sessions WHERE user_id = $1) AS erased`,
+            [checks.absentUserId]
+          );
+          if (result.rows[0]?.erased !== true) throw new AuthStateConflictError();
         }
         await client.query("COMMIT");
         usersBaseline = nextUsers;

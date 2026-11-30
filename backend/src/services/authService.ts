@@ -147,7 +147,7 @@ export type AuthServiceDeps = Readonly<{
   skipEmailVerification?: boolean;
   emailOnlyVerification?: boolean;
   initialState?: AuthStateSnapshot;
-  onStateChanged?: (state: AuthStateSnapshot) => void;
+  onStateChanged?: (state: AuthStateSnapshot, erasedUserId?: string) => void;
   onVerificationCodeIssued?: (
     destination: string,
     code: string,
@@ -266,10 +266,10 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
     };
   }
 
-  function notifyStateChanged(): void {
+  function notifyStateChanged(erasedUserId?: string): void {
     if (!onStateChanged) return;
     try {
-      onStateChanged(snapshotStateInternal());
+      onStateChanged(snapshotStateInternal(), erasedUserId);
     } catch {
       // Persistence hooks are best-effort and must not break auth paths.
     }
@@ -1011,7 +1011,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         usersByEmail.set(peer.email, updated);
       }
       persistUsers();
-      notifyStateChanged();
+      notifyStateChanged(userId);
     },
 
     unbanUser(userId: unknown): Result<Pick<StoredUser, "id" | "bannedAtMs" | "bannedReason">> {

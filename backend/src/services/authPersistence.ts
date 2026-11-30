@@ -7,6 +7,7 @@ type Operation = {
   users: RowChange<StoredUser>[];
   sessions: RowChange<Session>[];
   owners: ReadonlyMap<string, StoredUser | undefined>;
+  erasedUserId?: string;
 };
 type Outcome = "saved" | "retryable" | "rejected";
 
@@ -93,7 +94,7 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
           const assertionOnly = checkedUsers.length + checkedSessions.length > 0 &&
             checkedUsers.length === operation.users.length && checkedSessions.length === operation.sessions.length;
           try {
-            if (!users || !sessions || !validOwners || !(operation.users.length || operation.sessions.length)) {
+            if (!users || !sessions || !validOwners || !(operation.users.length || operation.sessions.length || operation.erasedUserId)) {
               throw new AuthStateConflictError();
             }
             const revokedOwners = new Set(operation.users.filter(({ before, after }) =>
@@ -102,9 +103,11 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
             // A no-op still relies on a durable row. If only its SQL version
             // moved, reload once and recheck the requested state without a write.
             try {
-              await repository.saveState(next, { users: checkedUsers, sessions: checkedSessions });
+              await repository.saveState(next, {
+                users: checkedUsers, sessions: checkedSessions, absentUserId: operation.erasedUserId
+              });
             } catch (error) {
-              if (!(error instanceof AuthStateConflictError) || !assertionOnly) throw error;
+              if (!(error instanceof AuthStateConflictError) || !assertionOnly || operation.erasedUserId) throw error;
               reloading = reconcile = true;
               await recover();
               if (!apply(committed.users, operation.users, userKey, comparableUser) ||
@@ -155,7 +158,7 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
   }
 
   return {
-    enqueue(state: AuthStateSnapshot): void {
+    enqueue(state: AuthStateSnapshot, erasedUserId?: string): void {
       const users = changes(observed.users, state.users, userKey);
       const sessions = changes(observed.sessions, state.sessions, sessionKey);
       const previousUsers = new Map(observed.users.map(user => [user.id, user]));
@@ -163,7 +166,7 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
       for (const { after } of sessions) {
         if (after?.userId) owners.set(after.userId, previousUsers.get(after.userId));
       }
-      const operation = { users, sessions, owners };
+      const operation = { users, sessions, owners, erasedUserId };
       observed = state;
       pending.push(operation);
       void schedule(operation);

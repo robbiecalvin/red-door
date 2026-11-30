@@ -35,10 +35,10 @@ async function run() {
   const children: ChildProcess[] = [];
   const mail = await createTlsMail(dir);
 
-  async function start(label: string) {
+  async function start(label: string, edition = "standalone") {
     const child = spawn(process.execPath, ["--import", require.resolve("tsx"), "--require", resolve(__dirname, "phase02-auth-controls.cjs"), resolve(__dirname, "../../backend/src/server.ts")], {
       cwd: dir, env: { PATH: process.env.PATH, DATABASE_URL: fixtureUrl, PORT: "3012",
-        JWT_SECRET: jwtSecret, DUALMODE_EDITION: "standalone", ANALYTICS_ENABLED: "false",
+        JWT_SECRET: jwtSecret, DUALMODE_EDITION: edition, ANALYTICS_ENABLED: "false",
         PGAPPNAME: label, SMTP_HOST: "127.0.0.1", SMTP_PORT: String(mail.port), SMTP_SECURE: "true",
         SMTP_USER: "fixture-user", SMTP_PASS: "fixture-pass", SMTP_FROM: "fixture@example.invalid", NODE_EXTRA_CA_CERTS: mail.ca },
       stdio: ["ignore", "pipe", "pipe", "ipc"]
@@ -61,12 +61,12 @@ async function run() {
   }
 
   function event(child: ChildProcess, expected: string) {
-    return new Promise<void>((done, fail) => {
-      const listener = (message: { event?: string }) => {
+    return new Promise<{ event?: string; count?: number }>((done, fail) => {
+      const listener = (message: { event?: string; count?: number }) => {
         if (message.event !== expected) return;
         clearTimeout(timeout);
         child.off("message", listener);
-        done();
+        done(message);
       };
       const timeout = setTimeout(() => {
         child.off("message", listener);
@@ -96,9 +96,9 @@ async function run() {
     const empty = await repo.loadState();
     assert.deepEqual(empty, { users: [], sessions: [] }, "Use a fresh disposable fixture database.");
     const seed = createAuthService({ jwtSecret, initialState: empty });
-    function account(name: string) {
+    function account(name: string, role: "user" | "admin" = "user") {
       const email = name + "@example.invalid";
-      const created = seed.adminCreateUser(email, password, null, "registered", "free", "user");
+      const created = seed.adminCreateUser(email, password, null, "registered", "free", role);
       assert.ok(created.ok);
       const loggedIn = seed.login(email, password);
       assert.ok(loggedIn.ok && loggedIn.value.session);
@@ -108,6 +108,10 @@ async function run() {
     const other = account("phase02-other");
     const removed = account("phase02-removed");
     const ambiguous = account("phase02-ambiguous");
+    const normalDeletion = account("phase02-delete-normal");
+    const lostAckDeletion = account("phase02-delete-lost-ack");
+    const retryDeletion = account("phase02-delete-retry");
+    const admin = account("phase02-deletion-admin", "admin");
     const verification = createAuthService({ jwtSecret, initialState: { users: [], sessions: [] },
       emailOnlyVerification: true, verificationCodeGenerator: () => "123456", onVerificationCodeIssued: () => undefined });
     const verifyAddress = "phase02-verify@example.invalid";
@@ -308,6 +312,68 @@ async function run() {
     const afterWindow = await start("phase02-after-window");
     assert.equal((await verify(afterWindow.base)).body.code, "INVALID_VERIFICATION_CODE");
     assert.equal((await repo.loadState()).users.find(row => row.id === verifyRow.id)?.verificationAttemptCount, 1);
+    const play = await start("phase02-deletion", "google-play");
+    async function deletionJob(id: string) {
+      const result = await pool.query("SELECT data->'settings'->'accountDeletionJobs'->($1::text) AS job FROM community_state WHERE id = 'main'", [id]);
+      return result.rows[0]?.job as { requestedAt: number; completedAt?: number } | null;
+    }
+    async function tick(child: ChildProcess) {
+      const scanned = event(child, "jobsRead");
+      child.send({ retryDeletion: true });
+      await scanned;
+    }
+    async function countCleanup(child: ChildProcess) {
+      const count = event(child, "cleanupRuns");
+      child.send({ readCleanupRuns: true });
+      return (await count).count;
+    }
+    async function confirmDeletion(target: { id: string; email: string }, fault?: "before" | "after") {
+      const before = mail.messages.length;
+      assert.equal((await request(play.base, "/account-deletion/request", "", { email: target.email }, "POST")).status, 200);
+      const code = /account deletion code is ([A-Za-z0-9_-]{32})/.exec(await mail.next(before))?.[1];
+      assert.ok(code);
+      if (fault) await configure(play.child, { eraseFault: { id: target.id, phase: fault } });
+      return request(play.base, "/account-deletion/confirm", "", { confirmation: "DELETE", code }, "POST");
+    }
+
+    assert.equal((await request(play.base, "/admin/account-deletion", normalDeletion.token)).status, 403);
+    assert.equal((await request(play.base, "/account-deletion/confirm", "", { confirmation: "DELETE", code: "x".repeat(32) }, "POST")).status, 400);
+    assert.equal(await deletionJob(normalDeletion.id), null);
+    assert.equal((await confirmDeletion(normalDeletion)).body.status, "deleted");
+    assert.ok((await deletionJob(normalDeletion.id))?.completedAt);
+
+    assert.equal((await confirmDeletion(lostAckDeletion, "after")).status, 202);
+    assert.equal((await deletionJob(lostAckDeletion.id))?.completedAt, undefined);
+    assert.equal((await repo.loadState()).users.some(user => user.id === lostAckDeletion.id), false);
+    assert.equal((await request(play.base, "/session", lostAckDeletion.token)).status, 401);
+    await tick(play.child);
+    await waitFor(async () => Boolean((await deletionJob(lostAckDeletion.id))?.completedAt));
+
+    assert.equal((await confirmDeletion(retryDeletion, "before")).status, 202);
+    assert.equal((await deletionJob(retryDeletion.id))?.completedAt, undefined);
+    assert.equal((await repo.loadState()).users.some(user => user.id === retryDeletion.id), true);
+    await tick(play.child);
+    await waitFor(async () => Boolean((await deletionJob(retryDeletion.id))?.completedAt));
+    const stateAfterDeletion = await repo.loadState();
+    const deleted = [normalDeletion.id, lostAckDeletion.id, retryDeletion.id];
+    assert.ok(!stateAfterDeletion.users.some(user => deleted.includes(user.id)));
+    assert.ok(!stateAfterDeletion.sessions.some(session => session.userId && deleted.includes(session.userId)));
+    const completed = await Promise.all(deleted.map(deletionJob));
+    const cleanups = await countCleanup(play.child);
+    assert.equal(cleanups, 5);
+    await tick(play.child);
+    assert.equal(await countCleanup(play.child), cleanups);
+    await stop(play.child);
+    const playRestart = await start("phase02-deletion-restart", "google-play");
+    await tick(playRestart.child);
+    assert.equal(await countCleanup(playRestart.child), 0);
+    assert.deepEqual(await Promise.all(deleted.map(deletionJob)), completed);
+    assert.deepEqual((await request(playRestart.base, "/admin/account-deletion", admin.token)).body.pending, []);
+    const authoritative = await repo.loadState();
+    await assert.rejects(repo.saveState(authoritative, { users: [], sessions: [], absentUserId: admin.id }),
+      /changed in another writer/);
+    await repo.saveState(authoritative, { users: [], sessions: [], absentUserId: lostAckDeletion.id });
+
   } finally {
     await Promise.all(children.map(stop));
     await pool.end();

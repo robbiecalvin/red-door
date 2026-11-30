@@ -99,3 +99,29 @@ Phase 02 remains at the independent review gate. B013 and B053 remain Phase 05 f
 | Git diff and register checks | No whitespace errors. The master register retains 179 entries, and the Phase 02 register records all seven review findings. |
 
 The integration fixture now binds directly to OS-assigned loopback ports after a test run encountered a port collision. The complete fixture passed after that correction. The test mail and PostgreSQL services used synthetic data.
+
+## Third independent review correction
+
+The supplied review of `5325582` covered 12 files and reported one major finding, zero critical findings and zero security-classified findings. The [review register](hardening/PHASE_02_REVIEW_FINDINGS.csv) records CR-P02-008.
+
+The disposable PostgreSQL 17 fixture reproduced the stuck deletion job through the Play HTTP flow. The final auth transaction committed, the caller received a simulated acknowledgment error, and the job remained pending. Once reconciliation loaded the absent account, the next erasure generated no user or session delta. The coordinator rejected it under its general empty-operation rule. A separate pre-commit test also showed that a background retry needs to recover auth storage because it runs outside the HTTP gate.
+
+An auth erasure now carries the specific deleted user ID into the coordinator. Before success, PostgreSQL checks that both the account and its sessions are absent in the transaction that applies any remaining changes. An existing user or session fails the assertion. Regular account and session writes retain row-version checks, and generic empty operations still reject. The background job reconciles unhealthy auth state before retrying. The deletion job still writes `completedAt` only after the full cleanup callback succeeds.
+
+### Regression and invariant evidence
+
+- The Play fixture covers normal deletion, an unauthorized admin lookup, an invalid confirmation, a post-commit acknowledgment failure, and a pre-commit failure. It checks durable `completedAt`, absent users and sessions, the retry count, no repeat cleanup after completion, and completed state after restart.
+- A repository assertion against an existing account rejects. The prior multi-process fixture also rechecks stale and dependent writes, equal-value assertions, unrelated queued work, verification lockout, password-reset recovery, revocations, and restart.
+- Adjacent auth update and reset paths retain their existing assertion and retry semantics. The only production caller of auth erasure is the confirmed account-deletion job.
+- B013 and B053 remain Phase 05 follow-ups. Hosted LiveKit verification and verified production GPS compliance under authorized data handling remain release conditions. Phase 02 remains at the independent review gate.
+
+### Third correction validation
+
+| Check | Result |
+| --- | --- |
+| Production HTTP fixture against disposable PostgreSQL 17 | Passed, including the Play deletion workflow and all earlier coordinator invariants. The same Play regression failed at the completion assertion on `5325582`. |
+| `npm run typecheck` and targeted auth and PostgreSQL Jest suites | Passed. |
+| `npm run test:coverage` | 428 tests passed in 51 suites. All thresholds passed. Overall coverage was 92.30% statements, 86.41% branches, 90.86% functions and 96.54% lines. |
+| Standalone and Google Play builds | Passed with the existing chunk-size warning. Play used inert endpoints. |
+| `npm audit --audit-level=low --fetch-retries=0` | Zero vulnerabilities reported. |
+| Git whitespace and register checks | Passed. The master register retains 179 entries, and the Phase 02 review register now contains eight entries. |

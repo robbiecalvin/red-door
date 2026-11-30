@@ -453,7 +453,7 @@ async function main(): Promise<void> {
     adminEmails: parseAdminEmails(process.env.ADMIN_EMAILS),
     onVerificationCodeIssued: verificationCodeSender,
     initialState: initialAuthState,
-    onStateChanged: authStateRepo ? state => authPersistence?.enqueue(state) : undefined
+    onStateChanged: authStateRepo ? (state, erasedUserId) => authPersistence?.enqueue(state, erasedUserId) : undefined
   });
   if (authStateRepo && initialAuthState) {
     authPersistence = createAuthPersistence(authStateRepo, rawAuthService.snapshotState(), state => {
@@ -3253,6 +3253,10 @@ async function main(): Promise<void> {
       ) });
     },
     async erase(userId) {
+      // Background job retries do not pass through the HTTP recovery gate.
+      if (authPersistence?.healthy() === false && !await authPersistence.recoverForRequest()) {
+        throw new Error("Account storage is temporarily unavailable");
+      }
       const user = authService.getUser(userId);
       const billing = user?.plusData;
       if (user) {
