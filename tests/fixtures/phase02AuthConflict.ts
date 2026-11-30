@@ -372,7 +372,15 @@ async function run() {
     const authoritative = await repo.loadState();
     await assert.rejects(repo.saveState(authoritative, { users: [], sessions: [], absentUserId: admin.id }),
       /changed in another writer/);
-    await repo.saveState(authoritative, { users: [], sessions: [], absentUserId: lostAckDeletion.id });
+    const erasedAccount = { users: [], sessions: [], absentUserId: lostAckDeletion.id };
+    await pool.query(`INSERT INTO auth_sessions
+      (session_token, user_type, tier, role, mode, user_id, age_verified, hybrid_opt_in, expires_at_ms)
+      VALUES ($1, 'registered', 'free', 'user', 'cruise', $2, true, false, $3)`,
+      ["fixture-orphan", lostAckDeletion.id, Date.now() + 60_000]);
+    await assert.rejects(repo.saveState(authoritative, erasedAccount), /changed in another writer/,
+      "An orphan session must block the erasure assertion even when the account is absent.");
+    await pool.query("DELETE FROM auth_sessions WHERE session_token = $1", ["fixture-orphan"]);
+    await repo.saveState(authoritative, erasedAccount);
 
   } finally {
     await Promise.all(children.map(stop));
