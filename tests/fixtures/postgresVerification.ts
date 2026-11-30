@@ -6,11 +6,21 @@ import type { Pool } from "pg";
 import { ensurePostgresSchema } from "../../backend/src/repositories/postgresCore";
 import { createPostgresProfileRepository } from "../../backend/src/repositories/postgresProfileRepository";
 import { createPostgresAuthStateRepository } from "../../backend/src/repositories/postgresAuthStateRepository";
+import { createPostgresChatStateRepository } from "../../backend/src/repositories/postgresChatStateRepository";
 import { createAuthService } from "../../backend/src/services/authService";
 // Actual PostgreSQL engine via WASM; this is not evidence of the hosted database or its disk.
 async function run(){
   const db=new PGlite();
-  const query=async(sql:string,values?:unknown[])=>db.query(sql,values);
+  let failNextCursor = false;
+  const statements: string[] = [];
+  const query = async (sql: string, values?: unknown[]) => {
+    statements.push(sql);
+    if (failNextCursor && sql.includes("INSERT INTO chat_read_cursors")) {
+      failNextCursor = false;
+      throw new Error("Fixture interrupted chat write.");
+    }
+    return db.query(sql, values);
+  };
   const pool={query,connect:async()=>({query,release(){}})} as unknown as Pool;
   try{
     await ensurePostgresSchema(pool);await ensurePostgresSchema(pool);
@@ -45,6 +55,58 @@ async function run(){
     await assert.rejects(repo.loadState(), /Invalid stored authentication user/);
     const preserved = await query("SELECT email FROM auth_users WHERE email = $1", ["postgres@example.com"]);
     assert.equal(preserved.rows.length, 1);
+    await query("UPDATE auth_users SET password_hash_b64 = $1", [restored.users[0].passwordHashB64]);
+    await query(`UPDATE profiles SET stats_json = '{"race":"Fixture","lastStiCheck":123,"bodyType":"legacy option"}' WHERE user_id = 'fixture-profile'`);
+    const profiles = createPostgresProfileRepository(pool);
+    assert.equal((await profiles.listAll()).length, 2);
+    const legacy = await profiles.getByUserId("fixture-profile");
+    assert.equal(legacy?.stats.bodyType, "legacy option");
+    assert.equal(legacy?.stats.lastStiCheck, undefined);
+    assert.equal(legacy?.stats.race, "Fixture");
+
+    const other = createPostgresAuthStateRepository(pool);
+    const stale = await other.loadState();
+    const current = await repo.loadState();
+    const creating = make(current);
+    assert.equal(creating.register("another@example.invalid", "Strong-Test123!", "").ok, true);
+    statements.length = 0;
+    await repo.saveState(creating.snapshotState());
+    assert.equal(statements.filter(sql => sql.includes("INSERT INTO auth_users")).length, 1);
+    assert.equal(statements.some(sql => sql.includes("DELETE")), false);
+    const newUser = creating.snapshotState().users.find(user => user.email === "another@example.invalid")!;
+    const changed = { ...current.users[0], bannedReason: "newer writer" };
+    await repo.saveState({ ...current, users: [changed, newUser] });
+    await other.saveState(stale);
+    const independent = make(stale);
+    assert.equal(independent.register("independent@example.invalid", "Strong-Test123!", "").ok, true);
+    await other.saveState(independent.snapshotState());
+    const independentUser = independent.snapshotState().users.find(user => user.email === "independent@example.invalid")!;
+    await assert.rejects(other.saveState({ ...stale, users: [{ ...stale.users[0], bannedReason: "stale writer" }, independentUser] }), /changed in another writer/);
+    await assert.rejects(other.saveState({ ...stale, users: [independentUser] }), /changed in another writer/);
+    const latest = await repo.loadState();
+    assert.equal(latest.users.length, 3);
+    assert.equal(latest.users.find(user => user.id === changed.id)?.bannedReason, "newer writer");
+
+    const chat = createPostgresChatStateRepository(pool);
+    const otherChat = createPostgresChatStateRepository(pool);
+    const message = { messageId: "media-only", chatId: "cruise::spot:venue", chatKind: "cruise" as const,
+      fromKey: "user:fixture", toKey: "spot:venue", createdAtMs: now, text: "",
+      media: { kind: "image" as const, objectKey: "fixture-object", mimeType: "image/png" } };
+    const cursor = { threadUserKey: "cruise::spot:venue::user:fixture", readAtMs: now };
+    await otherChat.saveChange({ messages: [{ ...message, messageId: "other" }] });
+    failNextCursor = true;
+    await assert.rejects(chat.saveChange({ messages: [message], cursor }), /interrupted chat write/);
+    assert.deepEqual((await otherChat.loadState()).threads[0].messages.map(row => row.messageId), ["other"]);
+    await chat.saveChange({});
+    await otherChat.saveChange({ cursor: { ...cursor, readAtMs: now - 1 } });
+    assert.deepEqual((await otherChat.loadState()).readCursors, [cursor]);
+    const reloaded = (await otherChat.loadState()).threads[0].messages.find(row => row.messageId === "media-only");
+    assert.equal(reloaded?.media?.objectKey, "fixture-object");
+    statements.length = 0;
+    await chat.saveChange({ deletedMessageIds: ["media-only"], deletedCursorKeys: [cursor.threadUserKey] });
+    assert.equal(statements.filter(sql => sql.startsWith("DELETE") && sql.includes("WHERE")).length, 2);
+    assert.deepEqual((await otherChat.loadState()).threads[0].messages.map(row => row.messageId), ["other"]);
+
     console.log("PASS: PostgreSQL migration repeatability, lockout persistence, ownership evidence, session reload");
   }finally{await db.close();}
 }

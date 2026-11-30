@@ -25,8 +25,8 @@ it("stores approximate imported schedules and does not activate member travel mo
       const schedule = JSON.stringify([{ area: "Fixture", start: "08:00", end: "10:00",
         approx_latitude: 49.282734, approx_longitude: -123.120735 }]);
       const csv = [
-        "email,display_name,age,hide_location,location_consent_at,online_hours_per_day,scheduled_locations_json,approx_latitude,approx_longitude",
-        `${email},Fixture import,27,false,2026-11-01T00:00:00Z,2,"${schedule.replace(/"/g, '""')}",49.234567,-123.234567`
+        "source_customer_id,email,display_name,age,hide_location,location_consent_at,online_hours_per_day,scheduled_locations_json,approx_latitude,approx_longitude",
+        `fixture-42,${email},Fixture import,27,false,2026-11-01T00:00:00Z,2,"${schedule.replace(/"/g, '""')}",49.234567,-123.234567`
       ].join("\n");
       const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/admin/customer-import/apply`, {
         method: "POST", headers: { "content-type": "application/json", connection: "close" }, body: JSON.stringify({ csv })
@@ -37,6 +37,14 @@ it("stores approximate imported schedules and does not activate member travel mo
       const profile = await repo.getByUserId(imported!.id);
       expect(profile).toMatchObject({ displayName: "Fixture import" });
       expect(profile?.travelMode).toBeUndefined();
+      for (const action of ["preview", "apply"]) {
+        const conflict = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/admin/customer-import/${action}`, {
+          method: "POST", headers: { "content-type": "application/json", connection: "close" },
+          body: JSON.stringify({ csv: csv.replace(email, "other@example.invalid") })
+        });
+        expect(await conflict.json()).toMatchObject({ results: [{ status: "error", message: expect.stringContaining("Source customer ID") }] });
+      }
+      expect(auth.snapshotState().users).toHaveLength(1);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

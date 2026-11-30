@@ -1,5 +1,5 @@
 import { approximateCoordinate } from "../../../shared/locationPrivacy";
-import { parseProfileDetails } from "../../../shared/profileDetails";
+import { PROFILE_DETAIL_FIELDS, type ProfileDetailKey } from "../../../shared/profileDetails";
 import type { Pool } from "pg";
 
 import type { Profile, ProfileRepository, ProfileStats } from "../services/profileService";
@@ -7,8 +7,13 @@ import type { Profile, ProfileRepository, ProfileStats } from "../services/profi
 function parseStats(value: unknown): ProfileStats {
   if (typeof value !== "object" || value === null) return {};
   const raw = value as Record<string, unknown>;
+  const details: Partial<Record<ProfileDetailKey, string>> = {};
+  for (const { key } of PROFILE_DETAIL_FIELDS) {
+    const value = raw[key];
+    if (typeof value === "string" && value.trim()) details[key] = value;
+  }
   return {
-    ...parseProfileDetails(raw),
+    ...details,
     heightInches: typeof raw.heightInches === "number" ? raw.heightInches : undefined,
     race: typeof raw.race === "string" ? raw.race : undefined,
     cockSizeInches: typeof raw.cockSizeInches === "number" ? raw.cockSizeInches : undefined,

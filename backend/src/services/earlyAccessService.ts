@@ -119,7 +119,13 @@ async function readStore(filePath: string): Promise<PersistedStore> {
 
 async function writeStore(filePath: string, store: PersistedStore): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(store, null, 2), "utf8");
+  const temporary = filePath + "." + crypto.randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(temporary, JSON.stringify(store, null, 2), { flag: "wx", mode: 0o600 });
+    await fs.rename(temporary, filePath);
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+  }
 }
 
 export function createEarlyAccessService(deps: EarlyAccessServiceDeps = {}): EarlyAccessService {

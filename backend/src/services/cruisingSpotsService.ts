@@ -1,4 +1,5 @@
 import { ACTIVE_SPOT_CHECK_IN_MS } from "../../../shared/locationPrivacy";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -2163,18 +2164,27 @@ export function createCruisingSpotsService(
     }
   }
 
-  function persistState(): void {
+  function persistState(rollback: () => void): void {
     if (!persistenceFilePath) {
       notifyStateChanged();
       return;
     }
     const dir = path.dirname(persistenceFilePath);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      persistenceFilePath,
-      JSON.stringify({ version: 1, ...snapshotStateInternal() }),
-      "utf8"
-    );
+    const temporary = persistenceFilePath + "." + randomUUID() + ".tmp";
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(temporary, JSON.stringify({ version: 1, ...snapshotStateInternal() }), { flag: "wx", mode: 0o600 });
+      fs.renameSync(temporary, persistenceFilePath);
+    } catch (error) {
+      rollback();
+      throw error;
+    } finally {
+      try {
+        fs.rmSync(temporary, { force: true });
+      } catch {
+        console.error("[Badehaus X] Could not remove a staged cruising spot file.");
+      }
+    }
     notifyStateChanged();
   }
 
@@ -2274,7 +2284,7 @@ export function createCruisingSpotsService(
         moderatedByUserId: "system:auto"
       };
       spots.push(spot);
-      persistState();
+      persistState(() => { spots.pop(); });
       return ok(spot);
     },
 
@@ -2304,7 +2314,7 @@ export function createCruisingSpotsService(
       const index = spots.findIndex(spot => spot.spotId === id);
       const spot = spots[index];
       spots[index] = { ...spot, actionCount: (spot.actionCount ?? 0) + 1 };
-      persistState();
+      persistState(() => { spots[index] = spot; });
       return ok(row);
     },
 
@@ -2323,14 +2333,15 @@ export function createCruisingSpotsService(
       if (idx < 0) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
       const adminUserId = typeof adminSession.userId === "string" && adminSession.userId.trim() ? adminSession.userId : "system";
       const reasonText = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 500) : undefined;
+      const previous = spots[idx];
       spots[idx] = {
-        ...spots[idx],
+        ...previous,
         moderationStatus: "approved",
         moderatedAtMs: nowMs(),
         moderatedByUserId: adminUserId,
         ...(reasonText ? { moderationReason: reasonText } : {})
       };
-      persistState();
+      persistState(() => { spots[idx] = previous; });
       return ok(spots[idx]);
     },
 
@@ -2341,14 +2352,15 @@ export function createCruisingSpotsService(
       if (idx < 0) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
       const adminUserId = typeof adminSession.userId === "string" && adminSession.userId.trim() ? adminSession.userId : "system";
       const reasonText = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 500) : undefined;
+      const previous = spots[idx];
       spots[idx] = {
-        ...spots[idx],
+        ...previous,
         moderationStatus: "rejected",
         moderatedAtMs: nowMs(),
         moderatedByUserId: adminUserId,
         ...(reasonText ? { moderationReason: reasonText } : {})
       };
-      persistState();
+      persistState(() => { spots[idx] = previous; });
       return ok(spots[idx]);
     },
 
@@ -2360,9 +2372,9 @@ export function createCruisingSpotsService(
       }
       const idx = spots.findIndex((s) => s.spotId === id);
       if (idx < 0) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
-      spots.splice(idx, 1);
+      const [removed] = spots.splice(idx, 1);
+      persistState(() => { spots.splice(idx, 0, removed); });
       checkInsBySpot.delete(id);
-      persistState();
       return ok({ spotId: id });
     }
   };

@@ -196,9 +196,9 @@ export function installCustomerImportRoutes(app: Express, deps: {
       if (rows.length > 1000) throw invalid("Import at most 1000 rows at once.");
       const existing = new Map(deps.auth.listUsers().map(user => [user.email.toLowerCase(), user.id]));
       const bySource = new Map<string, Set<string>>();
-      if (update) for (const id of existing.values()) {
+      for (const id of existing.values()) {
         const imported = deps.auth.getUser(id)?.plusData?.customerImport;
-        if (!imported?.completed) continue;
+        if (!imported || (update && !imported.completed)) continue;
         const ids = bySource.get(imported.sourceId) ?? new Set();
         ids.add(id);
         bySource.set(imported.sourceId, ids);
@@ -276,6 +276,10 @@ export function installCustomerImportRoutes(app: Express, deps: {
           seenEmails.add(email);
           seenIds.add(input.sourceId);
           const id = existing.get(email);
+          const matches = bySource.get(input.sourceId);
+          if (matches && (matches.size > 1 || !id || !matches.has(id))) {
+            throw invalid("Source customer ID belongs to another account. Use the update workflow.");
+          }
           let user = id ? deps.auth.getUser(id) : undefined;
           const previous = user?.plusData?.customerImport;
           if (user && (!previous || previous.completed || previous.sourceId !== input.sourceId)) {
@@ -295,6 +299,7 @@ export function installCustomerImportRoutes(app: Express, deps: {
             if (!created.ok) throw invalid(created.error.message);
             user = created.value;
             existing.set(email, user.id);
+            bySource.set(input.sourceId, new Set([user.id]));
             await deps.persist();
           }
           const written = await deps.profiles.adminUpsertProfile(user.id, input.profile);

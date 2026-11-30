@@ -30,13 +30,15 @@ export function resolvePostgresSettingsFromEnv(env: NodeJS.ProcessEnv = process.
 }
 
 export function createPostgresPool(settings: PostgresSettings): Pool {
-  return new Pool({
+  const pool = new Pool({
     connectionString: settings.connectionString,
     max: 20,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
     ssl: settings.ssl === true ? { rejectUnauthorized: true } : undefined
   });
+  pool.on("error", () => console.error("[Badehaus X] An idle PostgreSQL connection was lost."));
+  return pool;
 }
 
 export async function ensurePostgresSchema(pool: Pool): Promise<void> {

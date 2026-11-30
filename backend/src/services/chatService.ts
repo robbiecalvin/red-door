@@ -87,6 +87,7 @@ export type ChatServiceDeps = Readonly<{
   persistenceFilePath?: string;
   initialState?: ChatPersistenceState;
   onStateChanged?: (state: ChatPersistenceState) => void;
+  onPersistenceChange?: (change: ChatPersistenceChange) => void;
   blockChecker?: Readonly<{
     isBlocked(fromKey: string, toKey: string): boolean;
   }>;
@@ -116,6 +117,13 @@ export type ChatPersistenceState = Readonly<{
 const DEFAULT_CRUISE_RETENTION_HOURS = CHAT_RETENTION_DAYS * 24;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 20;
 const DEFAULT_MAX_HISTORY_DAYS = 365;
+
+export type ChatPersistenceChange = Readonly<{
+  messages?: readonly ChatMessage[];
+  deletedMessageIds?: readonly string[];
+  cursor?: ChatPersistenceState["readCursors"][number];
+  deletedCursorKeys?: readonly string[];
+}>;
 
 function ok<T>(value: T): ResultOk<T> {
   return { ok: true, value };
@@ -243,26 +251,19 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
     };
   }
 
-  function notifyStateChanged(): void {
-    if (!onStateChanged) return;
-    try {
-      onStateChanged(snapshotStateInternal());
-    } catch {
-      // Persistence hooks are best-effort and must not break chat delivery.
+  function persistChange(change: ChatPersistenceChange): void {
+    if (persistenceFilePath) {
+      const dir = path.dirname(persistenceFilePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const payload = { version: 1, ...snapshotStateInternal() };
+      fs.writeFileSync(persistenceFilePath, JSON.stringify(payload), "utf8");
     }
-  }
-
-  function persistMessages(): void {
-    if (!persistenceFilePath) return;
-    const dir = path.dirname(persistenceFilePath);
-    fs.mkdirSync(dir, { recursive: true });
-    const payload = {
-      version: 1,
-      threads: Array.from(messagesByThread.entries()).map(([threadId, messages]) => ({ threadId, messages })),
-      readCursors: Array.from(readCursorByThreadUser.entries()).map(([threadUserKey, readAtMs]) => ({ threadUserKey, readAtMs }))
-    };
-    fs.writeFileSync(persistenceFilePath, JSON.stringify(payload), "utf8");
-    notifyStateChanged();
+    try {
+      deps.onPersistenceChange?.(change);
+      if (onStateChanged) onStateChanged(snapshotStateInternal());
+    } catch {
+      // Keep the existing best-effort hook contract.
+    }
   }
 
   function loadMessages(): void {
@@ -365,10 +366,15 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
     if (!list || list.length === 0) return false;
     const before = list.length;
     const minCreatedAtMs = now - historyWindowMs;
-    const remaining = list.filter(message => message.createdAtMs >= minCreatedAtMs && (
-      chatKind === "cruise" ? now < message.createdAtMs + cruiseRetentionHours * 3600000
-        : typeof message.expiresAtMs !== "number" || now < message.expiresAtMs
-    ));
+    const deletedMessageIds: string[] = [];
+    const remaining = list.filter(message => {
+      const active = message.createdAtMs >= minCreatedAtMs && (
+        chatKind === "cruise" ? now < message.createdAtMs + cruiseRetentionHours * 3600000
+          : typeof message.expiresAtMs !== "number" || now < message.expiresAtMs
+      );
+      if (!active) deletedMessageIds.push(message.messageId);
+      return active;
+    });
     // Cruise expiry is assigned by policy. Refresh stored timestamps from older releases.
     let expiryUpdated = false;
     if (chatKind === "cruise") {
@@ -385,7 +391,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       messagesByThread.set(threadId, remaining);
     }
     if (remaining.length !== before || expiryUpdated) {
-      persistMessages();
+      persistChange({ deletedMessageIds });
     }
     return remaining.length !== before || expiryUpdated;
   }
@@ -501,8 +507,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       const list = messagesByThread.get(threadId) ?? [];
       list.push(message);
       messagesByThread.set(threadId, list);
-      persistMessages();
-      if (!persistenceFilePath) notifyStateChanged();
+      persistChange({ messages: [message] });
 
       return ok(message);
     },
@@ -582,12 +587,10 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       const fromKey = deriveFromKey(session);
       const now = nowMs();
       const latestByOtherKey = new Map<string, ChatMessage>();
-      let changed = false;
 
-      for (const [threadId, list] of messagesByThread.entries()) {
+      for (const threadId of messagesByThread.keys()) {
         if (!threadId.startsWith(`${chatKind}::`)) continue;
-        const purged = purgeExpiredInThread(chatKind, threadId, now);
-        if (purged) changed = true;
+        purgeExpiredInThread(chatKind, threadId, now);
         const activeList = messagesByThread.get(threadId) ?? [];
         if (activeList.length === 0) continue;
         if (chatKind === "cruise" && threadId.startsWith("cruise::spot:")) continue;
@@ -612,8 +615,6 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
           latestByOtherKey.set(otherKey, lastMessage);
         }
       }
-
-      if (changed && !persistenceFilePath) notifyStateChanged();
 
       const rows = Array.from(latestByOtherKey.entries())
         .map(([otherKey, lastMessage]) => ({ otherKey, lastMessage }))
@@ -647,10 +648,11 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       const toKey = normalizeKey(otherKey);
       const now = nowMs();
       const threadId = threadKey(chatKind, fromKey, toKey);
-      readCursorByThreadUser.set(`${threadId}::${fromKey}`, now);
-      persistMessages();
-      if (!persistenceFilePath) notifyStateChanged();
-      return ok({ readAtMs: now });
+      const threadUserKey = `${threadId}::${fromKey}`;
+      const readAtMs = Math.max(now, readCursorByThreadUser.get(threadUserKey) ?? 0);
+      readCursorByThreadUser.set(threadUserKey, readAtMs);
+      persistChange({ cursor: { threadUserKey, readAtMs } });
+      return ok({ readAtMs });
     },
 
     getThread(chatKind: ChatKind, aKey: string, bKey: string): ChatThread {
@@ -678,19 +680,32 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
 
     eraseActor(key) {
       const removed = new Set<string>();
+      const deletedMessageIds: string[] = [];
+      const deletedCursorKeys: string[] = [];
       for (const [thread, messages] of messagesByThread) {
-        if (messages.some(message => message.fromKey === key || message.toKey === key)) {
+        const belongsToActor = (message: ChatMessage) => message.fromKey === key || message.toKey === key;
+        if (!messages.some(belongsToActor)) continue;
+        const shared = thread.startsWith("cruise::spot:");
+        const remaining = shared ? messages.filter(message => !belongsToActor(message)) : [];
+        for (const message of messages) {
+          if (!shared || belongsToActor(message)) deletedMessageIds.push(message.messageId);
+        }
+        if (remaining.length) {
+          messagesByThread.set(thread, remaining);
+        } else {
           messagesByThread.delete(thread);
           removed.add(thread);
         }
       }
       for (const cursor of readCursorByThreadUser.keys()) {
         const separator = cursor.lastIndexOf("::");
-        if (cursor.slice(separator + 2) === key || removed.has(cursor.slice(0, separator))) readCursorByThreadUser.delete(cursor);
+        if (cursor.slice(separator + 2) === key || removed.has(cursor.slice(0, separator))) {
+          readCursorByThreadUser.delete(cursor);
+          deletedCursorKeys.push(cursor);
+        }
       }
       rateByFromKey.delete(key);
-      if (persistenceFilePath) persistMessages();
-      else notifyStateChanged();
+      persistChange({ deletedMessageIds, deletedCursorKeys });
     },
 
     purgeExpired() {

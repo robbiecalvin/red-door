@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 
 import type { AuthStateSnapshot, Session, StoredUser } from "../services/authService";
 
@@ -121,17 +121,35 @@ export type AuthStateRepository = Readonly<{
 }>;
 
 export function createPostgresAuthStateRepository(pool: Pool): AuthStateRepository {
+  // Track only rows this process has loaded or written. Absence from a local
+  // snapshot does not establish ownership of a row written by another process.
+  let usersBaseline = new Map<string, { value: string; version: string }>();
+  let sessionsBaseline = new Map<string, { value: string; version: string }>();
+
+  async function requireCurrent(
+    client: PoolClient,
+    table: "auth_users" | "auth_sessions",
+    key: "id" | "session_token",
+    id: string,
+    version: string,
+    deleting = false
+  ) {
+    const result = await client.query(`SELECT xmin::text AS version FROM ${table} WHERE ${key} = $1 FOR UPDATE`, [id]);
+    if (deleting && !result.rows.length) return;
+    if (result.rows[0]?.version !== version) throw new Error("Stored authentication state changed in another writer.");
+  }
+
   return {
     async loadState(): Promise<AuthStateSnapshot> {
       const [usersRes, sessionsRes] = await Promise.all([
         pool.query(
-          `SELECT id, email, phone_e164, user_type, tier, role, age_verified, email_verified, banned_at_ms, banned_reason,
+          `SELECT xmin::text AS version, id, email, phone_e164, user_type, tier, role, age_verified, email_verified, banned_at_ms, banned_reason,
                   verification_code_salt_b64, verification_code_hash_b64, verification_code_expires_at_ms,
                   password_salt_b64, password_hash_b64, created_at_ms, plus_expires_at_ms, plus_data, password_reset_token_hash, password_reset_expires_at_ms, verification_security
            FROM auth_users`
         ),
         pool.query(
-          `SELECT session_token, user_type, tier, role, mode, user_id, age_verified, hybrid_opt_in, expires_at_ms
+          `SELECT xmin::text AS version, session_token, user_type, tier, role, mode, user_id, age_verified, hybrid_opt_in, expires_at_ms
            FROM auth_sessions`
         )
       ]);
@@ -150,16 +168,39 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
         sessions.push(parsed);
       }
 
+      usersBaseline = new Map(users.map((user, index) => [user.id, {
+        value: JSON.stringify(user), version: usersRes.rows[index].version
+      }]));
+      sessionsBaseline = new Map(sessions.map((session, index) => [session.sessionToken, {
+        value: JSON.stringify(session), version: sessionsRes.rows[index].version
+      }]));
       return { users, sessions };
     },
 
     async saveState(state: AuthStateSnapshot): Promise<void> {
+      const nextUsers = new Map(usersBaseline);
+      const nextSessions = new Map(sessionsBaseline);
+      const userIds = new Set(state.users.map(user => user.id));
+      const sessionIds = new Set(state.sessions.map(session => session.sessionToken));
+      const changedUsers = state.users.filter(user => usersBaseline.get(user.id)?.value !== JSON.stringify(user));
+      const changedSessions = state.sessions.filter(session => sessionsBaseline.get(session.sessionToken)?.value !== JSON.stringify(session));
+      const deletedUsers = [...usersBaseline.keys()].filter(id => !userIds.has(id));
+      const deletedSessions = [...sessionsBaseline.keys()].filter(id => !sessionIds.has(id));
+      if (!changedUsers.length && !changedSessions.length && !deletedUsers.length && !deletedSessions.length) return;
+
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
 
-        for (const user of state.users) {
-          await client.query(
+        for (const id of deletedUsers) {
+          await requireCurrent(client, "auth_users", "id", id, usersBaseline.get(id)!.version, true);
+          await client.query("DELETE FROM auth_users WHERE id = $1", [id]);
+          nextUsers.delete(id);
+        }
+        for (const user of changedUsers) {
+          const previous = usersBaseline.get(user.id);
+          if (previous) await requireCurrent(client, "auth_users", "id", user.id, previous.version);
+          const result = await client.query(
             `INSERT INTO auth_users (
               id, email, phone_e164, user_type, tier, role, age_verified, email_verified, banned_at_ms, banned_reason,
               verification_code_salt_b64, verification_code_hash_b64, verification_code_expires_at_ms,
@@ -169,7 +210,7 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
               $11, $12, $13,
               $14, $15, $16, $17, $18::jsonb, $19, $20, $21::jsonb
             )
-            ON CONFLICT (id) DO UPDATE SET
+            ${previous ? `ON CONFLICT (id) DO UPDATE SET
               email = EXCLUDED.email,
               phone_e164 = EXCLUDED.phone_e164,
               user_type = EXCLUDED.user_type,
@@ -186,7 +227,8 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
               password_hash_b64 = EXCLUDED.password_hash_b64,
               created_at_ms = EXCLUDED.created_at_ms,
               plus_expires_at_ms = EXCLUDED.plus_expires_at_ms, plus_data = EXCLUDED.plus_data,
-              password_reset_token_hash = EXCLUDED.password_reset_token_hash, password_reset_expires_at_ms = EXCLUDED.password_reset_expires_at_ms, verification_security = EXCLUDED.verification_security`,
+              password_reset_token_hash = EXCLUDED.password_reset_token_hash, password_reset_expires_at_ms = EXCLUDED.password_reset_expires_at_ms, verification_security = EXCLUDED.verification_security` : ""}
+            RETURNING xmin::text AS version`,
             [
               user.id,
               user.email,
@@ -206,22 +248,29 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
               user.createdAtMs, user.plusExpiresAtMs ?? null, JSON.stringify(user.plusData ?? {}), user.passwordResetTokenHash ?? null, user.passwordResetExpiresAtMs ?? null, JSON.stringify({googleSubject:user.googleSubject,emailOwnershipVerifiedAtMs:user.emailOwnershipVerifiedAtMs,verificationLastSentAtMs:user.verificationLastSentAtMs,verificationAttemptCount:user.verificationAttemptCount,verificationAttemptStartedAtMs:user.verificationAttemptStartedAtMs})
             ]
           );
+          nextUsers.set(user.id, { value: JSON.stringify(user), version: result.rows[0].version });
         }
 
-        if (state.users.length > 0) {
-          await client.query("DELETE FROM auth_users WHERE id <> ALL($1::text[])", [state.users.map((u) => u.id)]);
-        } else {
-          await client.query("DELETE FROM auth_users");
+        for (const token of deletedSessions) {
+          await requireCurrent(client, "auth_sessions", "session_token", token, sessionsBaseline.get(token)!.version, true);
+          await client.query("DELETE FROM auth_sessions WHERE session_token = $1", [token]);
+          nextSessions.delete(token);
         }
-
-        for (const session of state.sessions) {
-          await client.query(
+        for (const session of changedSessions) {
+          if (session.userId) {
+            const owner = nextUsers.get(session.userId);
+            if (!owner) throw new Error("Stored authentication session owner no longer exists.");
+            await requireCurrent(client, "auth_users", "id", session.userId, owner.version);
+          }
+          const previous = sessionsBaseline.get(session.sessionToken);
+          if (previous) await requireCurrent(client, "auth_sessions", "session_token", session.sessionToken, previous.version);
+          const result = await client.query(
             `INSERT INTO auth_sessions (
               session_token, user_type, tier, role, mode, user_id, age_verified, hybrid_opt_in, expires_at_ms
             ) VALUES (
               $1, $2, $3, $4, $5, $6, $7, $8, $9
             )
-            ON CONFLICT (session_token) DO UPDATE SET
+            ${previous ? `ON CONFLICT (session_token) DO UPDATE SET
               user_type = EXCLUDED.user_type,
               tier = EXCLUDED.tier,
               role = EXCLUDED.role,
@@ -229,7 +278,8 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
               user_id = EXCLUDED.user_id,
               age_verified = EXCLUDED.age_verified,
               hybrid_opt_in = EXCLUDED.hybrid_opt_in,
-              expires_at_ms = EXCLUDED.expires_at_ms`,
+              expires_at_ms = EXCLUDED.expires_at_ms` : ""}
+            RETURNING xmin::text AS version`,
             [
               session.sessionToken,
               session.userType,
@@ -242,17 +292,15 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
               session.expiresAtMs
             ]
           );
+          nextSessions.set(session.sessionToken, { value: JSON.stringify(session), version: result.rows[0].version });
         }
 
-        if (state.sessions.length > 0) {
-          await client.query("DELETE FROM auth_sessions WHERE session_token <> ALL($1::text[])", [
-            state.sessions.map((s) => s.sessionToken)
-          ]);
-        } else {
-          await client.query("DELETE FROM auth_sessions");
+        for (const id of deletedUsers) {
+          await client.query("DELETE FROM auth_sessions WHERE user_id = $1", [id]);
         }
-
         await client.query("COMMIT");
+        usersBaseline = nextUsers;
+        sessionsBaseline = nextSessions;
       } catch (e) {
         await client.query("ROLLBACK");
         throw e;

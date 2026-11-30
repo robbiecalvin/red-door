@@ -625,7 +625,15 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const member=await account("restore-member",false,"REDDOORLAUNCH"),peer=await account("restore-peer");
     await request("/profile/me",{displayName:"Restore Member",age:29,bio:"Restore drill"},member.token,"PUT");
     await request("/members/me",{hideProfile:true,interests:["Coffee"]},member.token,"PUT");
-    await request("/favorites/toggle",{targetUserId:peer.id},member.token);
+    const stagedCommunity = path.join(root, "backend/.data/community.json.tmp");
+    fs.mkdirSync(stagedCommunity);
+    try {
+      await request("/favorites/toggle", {targetUserId:peer.id}, member.token, undefined, 503);
+      expect((await request("/favorites", undefined, member.token)).favorites).not.toContain(peer.id);
+    } finally {
+      fs.rmdirSync(stagedCommunity);
+    }
+    expect(await request("/favorites/toggle", {targetUserId:peer.id}, member.token)).toMatchObject({isFavorite:true});
     const sent=await request("/chat/send",{chatKind:"cruise",toKey:`user:${peer.id}`,text:"Persistent private conversation"},member.token);
 
     await request("/report/user",{targetKey:`user:${peer.id}`,reason:"Restore drill safety report"},member.token);

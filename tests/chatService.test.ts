@@ -923,3 +923,27 @@ describe("Cruise retention after configuration correction", () => {
   });
 
 });
+
+it("persists targeted spot erasure while preserving other participants and their cursors", () => {
+  const onStateChanged = jest.fn();
+  const chat = createChatService({ nowMs: () => 1000, onPersistenceChange: onStateChanged });
+  const spot = "spot:fixture";
+  const first = { userId: "first", sessionToken: "a", userType: "registered", mode: "cruise", ageVerified: true } as const;
+  const second = { ...first, userId: "second", sessionToken: "b" };
+  const sent = chat.sendMessage(first, { chatKind: "cruise", toKey: spot, text: "remove me" });
+  expect(sent.ok).toBe(true);
+  if (!sent.ok) throw new Error("Expected fixture message.");
+  expect(onStateChanged).toHaveBeenLastCalledWith({ messages: [sent.value] });
+  expect(chat.sendMessage(second, { chatKind: "cruise", toKey: spot, text: "keep me" }).ok).toBe(true);
+  expect(chat.markRead(first, "cruise", spot).ok).toBe(true);
+  expect(chat.markRead(second, "cruise", spot).ok).toBe(true);
+  chat.eraseActor("user:first");
+  expect(chat.listMessages(second, "cruise", spot)).toMatchObject({ ok: true, value: [{ text: "keep me" }] });
+  expect(onStateChanged).toHaveBeenLastCalledWith({
+    deletedMessageIds: [sent.value.messageId],
+    deletedCursorKeys: ["cruise::spot:fixture::user:first"]
+  });
+  expect(chat.snapshotState().readCursors).toEqual([{ threadUserKey: "cruise::spot:fixture::user:second", readAtMs: 1000 }]);
+  chat.eraseActor("user:second");
+  expect(chat.snapshotState()).toEqual({ threads: [], readCursors: [] });
+});

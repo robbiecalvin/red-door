@@ -44,7 +44,7 @@ import nodemailer from "nodemailer";
 
 import { createAuthService, type AuthService, type AuthStateSnapshot, type Mode, type ServiceError as AuthError, type Session as AuthSession } from "./services/authService";
 import { createBlockService } from "./services/blockService";
-import { createChatService, type ChatPersistenceState, type ServiceError as ChatError } from "./services/chatService";
+import { createChatService, type ChatPersistenceChange, type ChatPersistenceState, type ServiceError as ChatError } from "./services/chatService";
 import { createMatchingService, type ServiceError as MatchingError } from "./services/matchingService";
 import { createPresenceService, type ServiceError as PresenceError } from "./services/presenceService";
 import { createDatingFeedService } from "./services/datingFeedService";
@@ -436,10 +436,10 @@ async function main(): Promise<void> {
         console.error("[Badehaus X] Failed to persist auth state.");
       });
   };
-  const queueChatStateSave = (state: ChatPersistenceState): void => {
+  const queueChatStateSave = (change: ChatPersistenceChange): void => {
     if (!chatStateRepo) return;
     chatPersistQueue = chatPersistQueue
-      .then(async () => { await chatStateRepo.saveState(state); chatPersistenceError = null; })
+      .then(async () => { await chatStateRepo.saveChange(change); chatPersistenceError = null; })
       .catch((e: unknown) => {
         chatPersistenceError = e;
         console.error("[Badehaus X] Failed to persist chat state.");
@@ -527,8 +527,20 @@ async function main(): Promise<void> {
       console.error("[Badehaus X] A referral notification could not be queued.");
     });
   }
-  let favoritesPersistence:Promise<unknown>=Promise.resolve(),favoritesPersistenceError:unknown=null;
-  const favoritesService=createFavoritesService({initialFavorites:await communityRepository.readSetting<Record<string,string[]>>("favorites"),onStateChanged:favorites=>{favoritesPersistence=communityRepository.update(s=>{s.settings.favorites=favorites;}).then(()=>{favoritesPersistenceError=null;}).catch(e=>{favoritesPersistenceError=e;});}});
+  let favoritesPersistenceError: unknown = null;
+  const changeFavorites = <T>(change: (favorites: ReturnType<typeof createFavoritesService>) => T) =>
+    communityRepository.update(state => {
+      const favorites = createFavoritesService({ initialFavorites: state.settings.favorites as Record<string, string[]> | undefined });
+      const result = change(favorites);
+      state.settings.favorites = favorites.snapshot();
+      return result;
+    }).then(result => {
+      favoritesPersistenceError = null;
+      return result;
+    }, error => {
+      favoritesPersistenceError = error;
+      throw error;
+    });
   securedGuests=new Map(Object.entries(await communityRepository.setting<Record<string,number>>("securedGuests",()=>({}))).filter(([,expires])=>expires>Date.now()));
   persistGuests=()=>{for(const [id,expires] of securedGuests)if(expires<=Date.now())securedGuests.delete(id);const snapshot=Object.fromEntries(securedGuests);guestPersistQueue=communityRepository.update(s=>{s.settings.securedGuests=snapshot;}).then(()=>{guestPersistError=null;}).catch(e=>{guestPersistError=e;});};
   const initialSafety=await communityRepository.safety();
@@ -622,7 +634,7 @@ async function main(): Promise<void> {
     maxHistoryDays: 365,
     persistenceFilePath: postgresPool ? undefined : path.resolve(process.cwd(), "backend/.data/chat.json"),
     initialState: initialChatState,
-    onStateChanged: chatStateRepo ? queueChatStateSave : undefined,
+    onPersistenceChange: chatStateRepo ? queueChatStateSave : undefined,
     blockChecker: {
       isBlocked(fromKey: string, toKey: string): boolean {
         return blockService.isBlocked(fromKey, toKey);
@@ -2004,24 +2016,31 @@ async function main(): Promise<void> {
   });
 
   // Favorites
-  app.get("/favorites", (req, res) => {
+  app.get("/favorites", async (req, res) => {
     const token = getSessionToken(req);
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
-    const result = favoritesService.list(domainSession(sessionResult.value));
-    if (!result.ok) return sendError(res, result.error);
-    return res.status(200).json({ favorites: result.value });
+    try {
+      const initialFavorites = await communityRepository.readSetting<Record<string, string[]>>("favorites");
+      const result = createFavoritesService({ initialFavorites }).list(domainSession(sessionResult.value));
+      if (!result.ok) return sendError(res, result.error);
+      return res.status(200).json({ favorites: result.value });
+    } catch {
+      return res.status(503).json({ message: "Unable to load favorites. Please retry." });
+    }
   });
 
   app.post("/favorites/toggle", async (req, res) => {
     const token = getSessionToken(req);
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
-    const result = favoritesService.toggle(domainSession(sessionResult.value), (req.body as any)?.targetUserId);
-    if (!result.ok) return sendError(res, result.error);
-    await favoritesPersistence;
-    if(favoritesPersistenceError)return res.status(503).json({message:"Unable to save favorites. Please refresh before retrying."});
-    return res.status(200).json(result.value);
+    try {
+      const result = await changeFavorites(favorites => favorites.toggle(domainSession(sessionResult.value), req.body?.targetUserId));
+      if (!result.ok) return sendError(res, result.error);
+      return res.status(200).json(result.value);
+    } catch {
+      return res.status(503).json({ message: "Unable to save favorites. Please refresh before retrying." });
+    }
   });
 
   if (googlePlayEdition) {
@@ -3255,7 +3274,7 @@ async function main(): Promise<void> {
       await profileStorage.erase!(userId);
       chatService.eraseActor(`user:${userId}`);
       publicPostingsService.eraseUser(userId);
-      favoritesService.eraseUser(userId);
+      await changeFavorites(favorites => favorites.eraseUser(userId));
       blockService.eraseActor(`user:${userId}`);
       await communityRepository.update(state => {
         erasePrivateInboxUser(state.settings, userId);
@@ -3270,7 +3289,7 @@ async function main(): Promise<void> {
             accepted: group.accepted.filter(id => id !== userId), messages: group.messages.filter(message => message.authorId !== userId) }];
         });
       });
-      await Promise.all([chatPersistQueue, favoritesPersistence, safetyPersistence, metricsQueue]);
+      await Promise.all([chatPersistQueue, safetyPersistence, metricsQueue]);
       if (chatPersistenceError || favoritesPersistenceError || safetyPersistenceError || metricsWriteError) throw new Error("Account data cleanup could not be persisted");
       await playMediaReview?.eraseOwner(userId);
       await communityRepository.update(state => {
@@ -3320,7 +3339,7 @@ async function main(): Promise<void> {
     stopGrowth();
     clearInterval(autoReplyTimer);
     clearInterval(scheduledDiscoveryTimer);
-    await Promise.allSettled([authPersistQueue, chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, favoritesPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
+    await Promise.allSettled([authPersistQueue, chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
     if (postgresPool) {
       await postgresPool.end();
     }
