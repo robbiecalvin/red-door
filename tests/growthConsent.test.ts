@@ -58,3 +58,69 @@ it("retries the same unsubscribe after its first persistence failure", async () 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it.each([false, true])("retries suppression failures without duplicating sends (release write failure: %s)", async failsRelease => {
+  const directory = await mkdtemp(join(tmpdir(), "marketing-audience-"));
+  const env = ["MARKETING_SEND_ENABLED", "MARKETING_FROM", "MARKETING_CONTACT_ADDRESS", "MARKETING_PUBLIC_API_URL"] as const;
+  const previous = env.map(key => process.env[key]);
+  Object.assign(process.env, { MARKETING_SEND_ENABLED: "true", MARKETING_FROM: "fixture@example.invalid",
+    MARKETING_CONTACT_ADDRESS: "Fixture address", MARKETING_PUBLIC_API_URL: "https://example.invalid" });
+  jest.useFakeTimers();
+  const stops: Array<() => void> = [];
+  try {
+    const repository = await createCommunityRepository(null, join(directory, "community.json"));
+    const auth = createAuthService({ jwtSecret: "fixture", initialState: { users: [], sessions: [] } });
+    const member = auth.adminCreateUser("audience@example.invalid", "Fixture-pass123!", null, "registered", "free", "user");
+    if (!member.ok) throw new Error("Expected fixture account.");
+    auth.updatePlus(member.value.id, { plusData: { marketing: { enabled: true, token: "a".repeat(64), history: [] } } });
+    await repository.update(state => { state.settings.marketingCampaigns = [
+      { id: "first", subject: "Fixture", body: "Fixture", segment: "all", status: "scheduled", atMs: 0, deliveries: {} },
+      { id: "second", subject: "Later", body: "Fixture", segment: "all", status: "scheduled", atMs: 0, deliveries: {} }
+    ]; });
+    let checks = 0;
+    let rejectRelease = false;
+    const wrapped = { ...repository,
+      async readSetting<T>(key: string) {
+        if (key === "pendingMarketingOptOuts" && ++checks === 2) {
+          rejectRelease = failsRelease;
+          throw new Error("Fixture suppression unavailable.");
+        }
+        return repository.readSetting<T>(key);
+      },
+      update: ((change: Parameters<typeof repository.update>[0]) => {
+        if (rejectRelease) { rejectRelease = false; return Promise.reject(new Error("Fixture release failure.")); }
+        return repository.update(change);
+      }) as typeof repository.update
+    };
+    const send = jest.fn().mockRejectedValueOnce(new Error("Fixture uncertain provider acceptance.")).mockResolvedValue(undefined);
+    const install = () => installGrowthRoutes(express(), {
+      auth, repository: wrapped, ledger: createReferralLedger(repository), persist: async () => {}, member: () => null,
+      admin: () => null, displayName: async () => undefined, analytics: () => ({ enabled: false, daily: [] }),
+      notify: () => {}, send
+    });
+    const rows = () => repository.readSetting<Array<{status: string; deliveries: Record<string, string>; suppressionChecks?: Record<string, string>}>>("marketingCampaigns");
+    const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
+    stops.push(install());
+    await jest.advanceTimersByTimeAsync(15_000);
+    expect(send).not.toHaveBeenCalled();
+    const failed = (await rows())![0];
+    expect(failed.deliveries).toEqual({});
+    expect(Boolean(failed.suppressionChecks?.[member.value.id])).toBe(failsRelease);
+    expect(diagnostic).toHaveBeenCalledTimes(failsRelease ? 1 : 0);
+    stops.push(install()); // Both workers compete for the same due recipient on the next tick.
+    await jest.advanceTimersByTimeAsync(90_000);
+    expect(send.mock.calls.map(([message]) => message.subject)).toEqual(["Fixture", "Later"]);
+    expect(await rows()).toMatchObject([
+      { status: "completed", deliveries: { [member.value.id]: "failed" } },
+      { status: "completed", deliveries: { [member.value.id]: "accepted" } }
+    ]);
+  } finally {
+    stops.forEach(stop => stop());
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+    env.forEach((key, index) => {
+      if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index];
+    });
+    await rm(directory, { recursive: true, force: true });
+  }
+});

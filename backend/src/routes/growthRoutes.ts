@@ -15,6 +15,7 @@ type Campaign = {
   id: string; subject: string; body: string; segment: Segment; atMs: number; actorId: string;
   status: "scheduled" | "sending" | "completed" | "canceled";
   deliveries: Record<string, "claimed" | "accepted" | "failed">;
+  suppressionChecks?: Record<string, string>;
 };
 const campaignKey = "marketingCampaigns";
 const segments = new Set(["all", "plus", "free", "priority"]);
@@ -118,10 +119,10 @@ export function installGrowthRoutes(app: Express, deps: {
   } catch {}
   const sendingEnabled = process.env.MARKETING_SEND_ENABLED === "true" && Boolean(deps.send && marketingAddress && marketingFrom && base);
   async function campaigns() { return (await deps.repository.readSetting<Campaign[]>(campaignKey)) ?? []; }
-  function change<T>(fn: (rows: Campaign[]) => T) {
+  function change<T>(fn: (rows: Campaign[], settings: Record<string, unknown>) => T) {
     return deps.repository.update(state => {
       const rows = (state.settings[campaignKey] as Campaign[] | undefined) ?? [];
-      const result = fn(rows);
+      const result = fn(rows, state.settings);
       state.settings[campaignKey] = rows;
       return result;
     });
@@ -151,18 +152,47 @@ export function installGrowthRoutes(app: Express, deps: {
       }
       for (const person of audience) {
         if (shuttingDown) break;
-        const claimed = await change(rows => {
+        const checkId = randomUUID();
+        const reserved = await change(rows => {
           const row = rows.find(item => item.id === due.id);
           if (!row || !["scheduled", "sending"].includes(row.status) || row.deliveries[person.id]) return false;
+          (row.suppressionChecks ??= {})[person.id] = checkId;
+          return true;
+        });
+        if (!reserved) continue;
+        let suppressed;
+        try {
+          suppressed = (await pendingOptOuts())[person.id];
+        } catch {
+          try {
+            await change(rows => {
+              const checks = rows.find(item => item.id === due.id)?.suppressionChecks;
+              if (checks?.[person.id] === checkId) delete checks[person.id];
+            });
+          } catch {
+            // Future attempts can replace this pre-send reservation, including after a restart.
+            console.error("[Badehaus X] Could not release an unsent marketing reservation. Will retry.");
+            throw new Error("Marketing claim release unavailable.");
+          }
+          return;
+        }
+        const claimed = await change((rows, settings) => {
+          const row = rows.find(item => item.id === due.id);
+          if (!row || !["scheduled", "sending"].includes(row.status) || row.deliveries[person.id] ||
+              row.suppressionChecks?.[person.id] !== checkId) return false;
+          delete row.suppressionChecks[person.id];
+          if (suppressed || (settings[optOutKey] as Record<string, true> | undefined)?.[person.id]) {
+            row.deliveries[person.id] = "failed";
+            return false;
+          }
           row.status = "sending";
           row.deliveries[person.id] = "claimed";
           return true;
         });
         if (!claimed) continue;
         let result: "accepted" | "failed" = "failed";
-        const suppressed = (await pendingOptOuts())[person.id];
         const current = deps.auth.getUser(person.id);
-        if (!suppressed && current && inAudience(current, due.segment)) {
+        if (current && inAudience(current, due.segment)) {
           const url = new URL(`/email/unsubscribe/${current.plusData!.marketing!.token}`, base);
           try {
             await deps.send!({ to: current.email, subject: due.subject, text: `Badehaus X\n\n${due.body}\n\n${marketingAddress}\nUnsubscribe: ${url}`,

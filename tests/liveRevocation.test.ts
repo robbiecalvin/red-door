@@ -37,8 +37,9 @@ it("closes the provider room on block, refuses further watch access and retries 
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const request = (route: string, user: string) => fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${route}`, {
-    method: "POST", headers: { "fixture-user": user, connection: "close" }
+    method: "POST", signal: AbortSignal.timeout(3000), headers: { "fixture-user": user, connection: "close" }
   });
+  let testFailed = false;
   try {
     const started = await request("/live", "host");
     expect(started.status).toBe(201);
@@ -46,21 +47,32 @@ it("closes the provider room on block, refuses further watch access and retries 
     callbacks[0]();
     await new Promise<void>(resolve => setImmediate(resolve));
     let release!: (token: string) => void;
+    const olderToken = new Promise<string>(resolve => { release = resolve; });
+    let releaseNew!: (token: string) => void;
+    const newerToken = new Promise<string>(resolve => { releaseNew = resolve; });
     let entered!: () => void;
     const signing = new Promise<void>(resolve => { entered = resolve; });
-    sign.mockImplementationOnce(() => new Promise(resolve => { release = resolve; entered(); }));
-    const stale = request(`/live/${id}/watch`, "viewer");
-    await signing;
-    let releaseNew!: (token: string) => void;
     let enteredNew!: () => void;
     const signingNew = new Promise<void>(resolve => { enteredNew = resolve; });
-    sign.mockImplementationOnce(() => new Promise(resolve => { releaseNew = resolve; enteredNew(); }));
-    const newer = request(`/live/${id}/watch`, "viewer");
-    await signingNew;
-    release("fixture-stale");
-    expect((await stale).status).toBe(404);
-    releaseNew("fixture-newer");
-    expect(await (await newer).json()).toMatchObject({ token: "fixture-newer" });
+    const pending: Promise<Response>[] = [];
+    try {
+      sign.mockImplementationOnce(() => { entered(); return olderToken; });
+      const stale = request(`/live/${id}/watch`, "viewer");
+      pending.push(stale);
+      await Promise.race([signing, stale.then(() => { throw new Error("Older request finished before signing."); })]);
+      sign.mockImplementationOnce(() => { enteredNew(); return newerToken; });
+      const newer = request(`/live/${id}/watch`, "viewer");
+      pending.push(newer);
+      await Promise.race([signingNew, newer.then(() => { throw new Error("Newer request finished before signing."); })]);
+      release("fixture-stale");
+      expect((await stale).status).toBe(404);
+      releaseNew("fixture-newer");
+      expect(await (await newer).json()).toMatchObject({ token: "fixture-newer" });
+    } finally {
+      release("fixture-stale");
+      releaseNew("fixture-newer");
+      await Promise.allSettled(pending);
+    }
     const watch = await request(`/live/${id}/watch`, "viewer");
     expect(watch.status).toBe(200);
     await watch.json();
@@ -72,12 +84,20 @@ it("closes the provider room on block, refuses further watch access and retries 
     expect(rooms.has(id)).toBe(false);
     expect(close.mock.calls).toEqual([[id], [id]]);
     expect((await request(`/live/${id}/watch`, "viewer")).status).toBe(404);
+  } catch (error) {
+    testFailed = true;
+    throw error;
   } finally {
-    await live.shutdown();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    jest.restoreAllMocks();
-    keys.forEach((key, index) => {
-      if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index];
-    });
+    try {
+      await live.shutdown();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    } catch (error) {
+      if (!testFailed) throw error;
+    } finally {
+      jest.restoreAllMocks();
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index];
+      });
+    }
   }
 });

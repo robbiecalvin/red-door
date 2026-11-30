@@ -1309,6 +1309,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const groupPhoto = (token?: string) => fetch(base + photoPath, { headers: token ? { "x-session-token": token } : {} });
     expect((await groupPhoto()).status).toBe(401);
     expect((await groupPhoto(moderator.token)).status).toBe(200);
+    await armRead("review-storage-404");
+    expect((await groupPhoto(moderator.token)).status).toBe(404);
+    await armRead("review-storage-500");
+    const groupStorageError = await groupPhoto(moderator.token);
+    expect(groupStorageError.status).toBe(503);
+    expect(await groupStorageError.json()).toMatchObject({ code: "STORAGE_ERROR" });
     const groupReport = await request(`${photoPath}/report`, { mediaId: cover.id, reason: "Review this group cover" }, moderator.token);
     expect(groupReport.reportId).toBeTruthy();
     await request("/block", { targetKey: `user:${moderator.id}` }, owner.token);
@@ -1339,6 +1345,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const download = (url: string, token?: string) => fetch(url, { headers: token ? { "x-session-token": token } : {} });
     expect((await download(albumUrl)).status).toBe(403);
     expect((await download(albumUrl, moderator.token)).status).toBe(200);
+    await armRead("review-storage-404");
+    expect((await download(albumUrl, moderator.token)).status).toBe(404);
+    await armRead("review-storage-500");
+    const albumStorageError = await download(albumUrl, moderator.token);
+    expect(albumStorageError.status).toBe(503);
+    expect(await albumStorageError.json()).toMatchObject({ code: "STORAGE_ERROR" });
     const albumReport = await request(`/plus/albums/${owner.id}/photos/${albumId}/report`, { reason: "Review this album photo" }, moderator.token);
     await armRead("album");
     const paused = readGateEvent("pending", "album");
@@ -1363,6 +1375,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await download(chatUrl)).status).toBe(403);
     expect((await download(chatUrl, owner.token)).status).toBe(403);
     expect((await download(chatUrl, moderator.token)).status).toBe(200);
+    await armRead("review-storage-404");
+    expect((await download(chatUrl, moderator.token)).status).toBe(404);
+    await armRead("review-storage-500");
+    const chatStorageError = await download(chatUrl, moderator.token);
+    expect(chatStorageError.status).toBe(503);
+    expect(await chatStorageError.json()).toMatchObject({ code: "STORAGE_ERROR" });
     const outsider = await account("play-photo-outsider");
     await request(mediaPath, undefined, outsider.token, "GET", 403);
     const chatReport = await request("/chat/media/report", {

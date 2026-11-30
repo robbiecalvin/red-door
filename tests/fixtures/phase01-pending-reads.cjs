@@ -32,6 +32,18 @@ Module._load = function (request, ...args) {
   if (!target) return source;
   const [factory, method, kind] = target;
   return { ...source, [factory](...params) {
+    if (kind === "album") {
+      const [app, deps] = params;
+      params = [app, { ...deps, async read(key) {
+        for (const status of [404, 500]) {
+          const fixture = `review-storage-${status}`;
+          if (!holds.delete(fixture)) continue;
+          const { readPhotoResponse } = require("../../backend/src/services/authorizedRead.ts");
+          return readPhotoResponse(new Response(null, { status }), () => true, 1024);
+        }
+        return deps.read(key);
+      } }];
+    }
     const instance = source[factory](...params);
     return { ...instance, async [method](...input) {
       const value = await instance[method](...input);

@@ -480,7 +480,9 @@ async function main(): Promise<void> {
     return googlePlayEdition && typeof key === "string" &&
       (isAnonymousIdentity(key) || key.trim().startsWith("spot:"));
   }
-  const profileStorage = postgresPool ? createPostgresProfileRepository(postgresPool) : createInMemoryProfileRepository();
+  const profileStorage = postgresPool ? createPostgresProfileRepository(postgresPool) : createInMemoryProfileRepository({
+    authorizeStartupPrivacyCleanup: process.env.AUTHORIZE_PROFILE_STARTUP_PRIVACY_CLEANUP === "true"
+  });
   const profileRepo = googlePlayEdition ? googlePlayProfileRepository(profileStorage) : profileStorage;
   const profileService = createProfileService({ repo: profileRepo, googlePlayEdition });
   const bannedUserIds = (): ReadonlySet<string> =>
@@ -1077,8 +1079,8 @@ async function main(): Promise<void> {
         if (mediaStorageMode === "local") return (mediaStorage as LocalObjectStorage).getObject(key)?.data ?? null;
         if (mediaStorageMode === "postgres") return (await (mediaStorage as PostgresObjectStorage).getObject(key))?.data ?? null;
         const url = await mediaStorage.presignGetObject({ bucket, key, expiresInSeconds: 60 });
-        const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
-        return response.ok ? Buffer.from(await response.arrayBuffer()) : null;
+        const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(20_000) });
+        return readPhotoResponse(response, () => true, maxSizeBytesFor("photo_private"));
       },
       async remove(key) {
         if (!mediaStorage.deleteObject) throw new Error("Media storage does not support deletion.");
@@ -2067,16 +2069,23 @@ async function main(): Promise<void> {
       if (!session.ok) return sendError(res, session.error);
       if (!session.value.ageVerified) return sendError(res, { code: "AGE_GATE_REQUIRED", message: "Confirm your age to view group photos." });
       const visibleGroup = () => {
-        const result = publicPostingsService.list("event", domainSession(session.value));
+        const latest = authService.getSession(getSessionToken(req) ?? "");
+        if (!latest.ok || !latest.value.ageVerified) return undefined;
+        const result = publicPostingsService.list("event", domainSession(latest.value));
         return result.ok ? result.value.find(posting => posting.postingId === req.params.postingId) : undefined;
       };
       const group = visibleGroup();
       if (!group?.photoMediaId) return res.status(404).json({ message: "Group photo is unavailable." });
-      const bytes = await playMediaReview.readGroupPhoto(group.photoMediaId, group.authorUserId);
-      if (!bytes || visibleGroup()?.photoMediaId !== group.photoMediaId) {
-        return res.status(404).json({ message: "Group photo is unavailable." });
+      const allowed = () => visibleGroup()?.photoMediaId === group.photoMediaId;
+      try {
+        const bytes = await playMediaReview.readGroupPhoto(group.photoMediaId, group.authorUserId);
+        if (!bytes || !allowed()) return res.status(404).json({ message: "Group photo is unavailable." });
+        return res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" }).type("image/jpeg").send(bytes);
+      } catch {
+        if (!allowed()) return res.status(404).json({ message: "Group photo is unavailable." });
+        return res.set("Cache-Control", "private, no-store").status(503)
+          .json({ code: "STORAGE_ERROR", message: "Group photo is temporarily unavailable." });
       }
-      return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
     });
   }
 
@@ -3044,11 +3053,19 @@ async function main(): Promise<void> {
     if (playMediaReview) {
       if (getSessionToken(req) !== ticket.sessionToken) return res.status(403).end();
       const id = reviewedChatPhotoId(ticket.key)!;
-      const owner = await playMediaReview.approvedPhotoOwner(id, "chat-photo");
-      const bytes = owner && await playMediaReview.readApprovedPhoto(id, owner, "chat-photo");
-      if (!bytes || ticket.expires <= Date.now() || !authService.getSession(ticket.sessionToken).ok ||
-          !mayReadChatMedia(session.value, ticket.key)) return res.status(404).end();
-      return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
+      const allowed = () => {
+        const latest = authService.getSession(ticket.sessionToken);
+        return ticket.expires > Date.now() && latest.ok && mayReadChatMedia(latest.value, ticket.key);
+      };
+      try {
+        const owner = await playMediaReview.approvedPhotoOwner(id, "chat-photo");
+        const bytes = owner && await playMediaReview.readApprovedPhoto(id, owner, "chat-photo");
+        if (!bytes || !allowed()) return res.status(404).end();
+        return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
+      } catch {
+        if (!allowed()) return res.status(404).end();
+        return res.status(503).json({ code: "STORAGE_ERROR", message: "Chat photo is temporarily unavailable." });
+      }
     }
     if (mediaStorageMode === "s3") return res.redirect(await mediaStorage.presignGetObject({ bucket: s3Bucket, key: ticket.key, expiresInSeconds: Math.max(1, Math.floor((ticket.expires - Date.now()) / 1000)) }));
     const object = mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(ticket.key) : await (mediaStorage as PostgresObjectStorage).getObject(ticket.key);

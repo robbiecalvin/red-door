@@ -105,7 +105,7 @@ export function installMediaReviewRoutes(app: Express, deps: {
   const wrap = (handler: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response) => {
     res.set("Cache-Control", "private, no-store");
     void handler(req, res).catch(() => {
-      if (!res.headersSent) res.status(503).json({ message: "Media review is temporarily unavailable." });
+      if (!res.headersSent) res.status(503).json({ code: "STORAGE_ERROR", message: "Media review is temporarily unavailable." });
     });
   };
 
@@ -331,9 +331,14 @@ export function installMediaReviewRoutes(app: Express, deps: {
 
   async function readApprovedPhoto(id: string, ownerId: string, destination: "group-photo" | "private-album" | "chat-photo") {
     if (await approvedPhotoOwner(id, destination) !== ownerId) return null;
-    const bytes = await deps.read(keyFor(id));
-    if (!bytes || await approvedPhotoOwner(id, destination) !== ownerId) return null;
-    return bytes;
+    try {
+      const bytes = await deps.read(keyFor(id));
+      if (!bytes || await approvedPhotoOwner(id, destination) !== ownerId) return null;
+      return bytes;
+    } catch (error) {
+      if (await approvedPhotoOwner(id, destination) !== ownerId) return null;
+      throw error;
+    }
   }
 
   function readGroupPhoto(id: string, ownerId: string) {
