@@ -47,9 +47,12 @@ export function installGrowthRoutes(app: Express, deps: {
   }
   async function consent(user: StoredUser, enabled: boolean, source: MarketingConsent["history"][number]["source"]) {
     const previous = user.plusData?.marketing;
-    if (Boolean(previous?.enabled) === enabled) return;
+    if (Boolean(previous?.enabled) === enabled) {
+      await deps.persist();
+      return;
+    }
     deps.auth.updatePlus(user.id, { plusData: { ...user.plusData, marketing: { enabled,
-      token: enabled ? randomBytes(32).toString("hex") : undefined,
+      token: enabled ? randomBytes(32).toString("hex") : previous?.token,
       history: [...(previous?.history ?? []), { enabled, source, atMs: Date.now(), version: MARKETING_CONSENT_VERSION }]
     } } });
     await deps.persist();

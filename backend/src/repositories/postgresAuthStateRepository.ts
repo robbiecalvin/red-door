@@ -139,13 +139,15 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
       const users: StoredUser[] = [];
       for (const row of usersRes.rows) {
         const parsed = parseStoredUser(row as Record<string, unknown>);
-        if (parsed) users.push(parsed);
+        if (!parsed) throw new Error("Invalid stored authentication user.");
+        users.push(parsed);
       }
 
       const sessions: Session[] = [];
       for (const row of sessionsRes.rows) {
         const parsed = parseSession(row as Record<string, unknown>);
-        if (parsed) sessions.push(parsed);
+        if (!parsed) throw new Error("Invalid stored authentication session.");
+        sessions.push(parsed);
       }
 
       return { users, sessions };

@@ -1,3 +1,4 @@
+import { approximateCoordinate } from "../../../shared/locationPrivacy";
 import { randomBytes } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import type { AuthService, Session, StoredUser } from "../services/authService";
@@ -82,7 +83,7 @@ function parseScheduledLocations(json: string): ScheduledCustomerLocation[] {
         !Number.isFinite(point.lat) || !Number.isFinite(point.lng) || Math.abs(point.lat) > 90 || Math.abs(point.lng) > 180) {
       throw invalid("Supply valid approximate coordinates for each area without a built-in point.");
     }
-    return { area, startMinute, endMinute, lat: point.lat, lng: point.lng };
+    return { area, startMinute, endMinute, lat: approximateCoordinate(point.lat), lng: approximateCoordinate(point.lng) };
   }).sort((left, right) => left.startMinute - right.startMinute);
   if (windows.some((window, index) => index > 0 && window.startMinute < windows[index - 1].endMinute)) {
     throw invalid("Scheduled location windows cannot overlap.");
@@ -134,7 +135,7 @@ function mapCustomer(row: Record<string, string>, email: string, existing?: { pr
   const hideProfile = flag(row.hide_profile, preferences?.hideProfile ?? true);
   const hideLocation = flag(row.hide_location, preferences?.hideLocation ?? true);
   const incognito = flag(row.incognito, preferences?.incognito ?? false);
-  let profile: ProfileUpdate = {
+  const profile: ProfileUpdate = {
     displayName: row.display_name || existing?.profile.displayName,
     age: row.age ? Number(row.age) : existing?.profile.age,
     bio: row.bio || existing?.profile.bio || "", stats,
@@ -144,9 +145,6 @@ function mapCustomer(row: Record<string, string>, email: string, existing?: { pr
   if (row.approx_latitude || row.approx_longitude) {
     if (!row.approx_latitude || !row.approx_longitude || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
       throw invalid("Location requires valid latitude and longitude.");
-    }
-    if (!hideLocation && Number.isFinite(Date.parse(row.location_consent_at))) {
-      profile = { ...profile, travelMode: { enabled: true, lat, lng } };
     }
   }
   const issue = validateAdminProfile(profile);

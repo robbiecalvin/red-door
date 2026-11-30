@@ -29,6 +29,8 @@ let checkoutParams=new URLSearchParams(),setupCustomer="cus_renewal",setupUserId
 let mail: Awaited<ReturnType<typeof createTlsMail>>;
 async function customWebhook(type:string,object:unknown,id:string,livemode=false){const raw=JSON.stringify({id,type,livemode,data:{object}}),timestamp=Math.floor(Date.now()/1000),mac=crypto.createHmac("sha256",WEBHOOK_SECRET).update(`${timestamp}.${raw}`).digest("hex");return fetch(base+"/billing/webhook",{method:"POST",headers:{"content-type":"application/json","stripe-signature":`t=${timestamp},v1=${mac}`},body:raw});}
 let upstreamRequests=0;
+let priorPaidCheckout: Record<string, unknown> | undefined;
+let checkoutExpirations = 0;
 let providerPosts = 0, backend: ChildProcess, stub: http.Server, base: string, root: string;
 async function freePort() { const server = net.createServer(); server.listen(0, "127.0.0.1"); await once(server, "listening"); const port = (server.address() as net.AddressInfo).port; await new Promise<void>(r => server.close(() => r())); return port; }
 async function request(route: string, data?: unknown, token?: string, method?: string, expected = 200): Promise<any> {
@@ -63,9 +65,32 @@ async function webhook(type: string, id: string, valid = true, livemode = false)
 let admin: { token: string; id: string }, alice: { token: string; id: string }, bob: { token: string; id: string };
 let backendCwd: string | undefined;
 const sheetsToken = "fixture-only-priority-sheets-passphrase";
+function readGateEvent(event: "armed" | "pending", kind: string) {
+  return new Promise<void>((resolve, reject) => {
+    const child = backend;
+    const timer = setTimeout(() => {
+      child.off("message", onMessage);
+      reject(new Error(`Timed out waiting for ${event} ${kind}`));
+    }, 5000);
+    function onMessage(message: unknown) {
+      if (typeof message !== "object" || !message || (message as Record<string, unknown>)[event] !== kind) return;
+      clearTimeout(timer);
+      child.off("message", onMessage);
+      resolve();
+    }
+    child.on("message", onMessage);
+  });
+}
+
+async function armRead(kind: string) {
+  const armed = readGateEvent("armed", kind);
+  backend.send({ hold: kind });
+  await armed;
+}
+
 async function startBackend(referralEmail = false, freePlus: boolean | "default" = false, edition?: "google-play", mediaRetention = false){
-  backend = spawn(process.execPath, ["--import", require.resolve("tsx"), "--import", path.resolve(__dirname, "fixtures/stripe-fetch.mjs"), path.resolve(__dirname, "../backend/src/server.ts")], {
-    cwd: backendCwd ?? root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, DUALMODE_EDITION: edition, CHILD_SAFETY_REVIEWER_EMAILS: "smoke-admin@example.com", PLAY_MEDIA_RETENTION_ENABLED: String(mediaRetention), FREE_PLUS_ENABLED: freePlus === "default" ? undefined : String(freePlus), PORT: new URL(base).port, JWT_SECRET: "smoke-only-test-key", DATABASE_URL: "", NEON_DATABASE_URL: "", REQUIRE_DATABASE: "false", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", NODE_EXTRA_CA_CERTS:mail.ca, SMTP_HOST: "127.0.0.1", SMTP_PORT:String(mail.port), SMTP_SECURE:"true", SMTP_USER:"fixture-user", SMTP_PASS:"fixture-pass", SMTP_FROM:"noreply@example.com", MARKETING_SEND_ENABLED:"true", MARKETING_FROM:"news@example.com", MARKETING_CONTACT_ADDRESS:"Badehaus X fixture postal address", MARKETING_PUBLIC_API_URL:"https://example.com", REFERRAL_EMAIL_ENABLED:String(referralEmail), PRIORITY_SHEETS_SYNC_TOKEN:sheetsToken, TWILIO_ACCOUNT_SID: "", GOOGLE_SHEETS_WEBHOOK_URL: "", ADMIN_EMAILS: "smoke-admin@example.com", ANALYTICS_ENABLED: "true", STRIPE_SECRET_KEY: "sk_test_smoke_not_real", STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_PLUS_PRICE_ID: "price_smoke", STRIPE_FOUNDER_PRICE_ID: founderPrice.id, STRIPE_PRIORITY_RENEWAL_PRICE_ID: referralPrice.id, STRIPE_PRIORITY_INTRO_PRICE_ID: introPrice.id, PUBLIC_APP_URL: "https://example.com/",MD_SHARED_SECRET:MD_SECRET,MD_API_BASE_URL:`http://127.0.0.1:${(stub.address() as net.AddressInfo).port}`,MD_ALLOW_LOCAL_TESTS:"true", REDDOOR_TEST_STRIPE_ORIGIN: `http://127.0.0.1:${(stub.address() as net.AddressInfo).port}` }
+  backend = spawn(process.execPath, ["--import", require.resolve("tsx"), "--require", path.resolve(__dirname, "fixtures/phase01-pending-reads.cjs"), "--import", path.resolve(__dirname, "fixtures/stripe-fetch.mjs"), path.resolve(__dirname, "../backend/src/server.ts")], {
+    cwd: backendCwd ?? root, stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, DUALMODE_EDITION: edition, CHILD_SAFETY_REVIEWER_EMAILS: "smoke-admin@example.com", PLAY_MEDIA_RETENTION_ENABLED: String(mediaRetention), FREE_PLUS_ENABLED: freePlus === "default" ? undefined : String(freePlus), PORT: new URL(base).port, JWT_SECRET: "smoke-only-test-key", DATABASE_URL: "", NEON_DATABASE_URL: "", REQUIRE_DATABASE: "false", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", NODE_EXTRA_CA_CERTS:mail.ca, SMTP_HOST: "127.0.0.1", SMTP_PORT:String(mail.port), SMTP_SECURE:"true", SMTP_USER:"fixture-user", SMTP_PASS:"fixture-pass", SMTP_FROM:"noreply@example.com", MARKETING_SEND_ENABLED:"true", MARKETING_FROM:"news@example.com", MARKETING_CONTACT_ADDRESS:"Badehaus X fixture postal address", MARKETING_PUBLIC_API_URL:"https://example.com", REFERRAL_EMAIL_ENABLED:String(referralEmail), PRIORITY_SHEETS_SYNC_TOKEN:sheetsToken, TWILIO_ACCOUNT_SID: "", GOOGLE_SHEETS_WEBHOOK_URL: "", ADMIN_EMAILS: "smoke-admin@example.com", ANALYTICS_ENABLED: "true", STRIPE_SECRET_KEY: "sk_test_smoke_not_real", STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_PLUS_PRICE_ID: "price_smoke", STRIPE_FOUNDER_PRICE_ID: founderPrice.id, STRIPE_PRIORITY_RENEWAL_PRICE_ID: referralPrice.id, STRIPE_PRIORITY_INTRO_PRICE_ID: introPrice.id, PUBLIC_APP_URL: "https://example.com/",MD_SHARED_SECRET:MD_SECRET,MD_API_BASE_URL:`http://127.0.0.1:${(stub.address() as net.AddressInfo).port}`,MD_ALLOW_LOCAL_TESTS:"true", REDDOOR_TEST_STRIPE_ORIGIN: `http://127.0.0.1:${(stub.address() as net.AddressInfo).port}` }
   });
   let startup = ""; backend.stderr?.on("data", chunk => { startup += chunk; });
   let ready = false;
@@ -84,6 +109,14 @@ beforeAll(async () => {
   seed.adminCreateUser("smoke-admin@example.com", "Smoke-test123!", null, "registered", "free", "admin");
   seed.adminCreateUser("ordinary-admin@example.com", "Smoke-test123!", null, "registered", "free", "admin");
   seed.adminCreateUser("reset-smoke@example.com", "Smoke-test123!", null, "registered", "free", "user");
+  const legacySpot = "cruise::spot:legacy-fixture";
+  fs.writeFileSync(path.join(root, "backend/.data/chat.json"), JSON.stringify({
+    version: 1, threads: [{ threadId: legacySpot, messages: [{
+      messageId: "legacy-spot-fixture", chatId: legacySpot, chatKind: "cruise", fromKey: "session:legacy-fixture-id",
+      toKey: "spot:legacy-fixture", text: "Legacy fixture message", createdAtMs: Date.now(),
+      media: { kind: "image", mimeType: "image/png", objectKey: "fixture/legacy-fixture-id/image" }
+    }] }]
+  }));
   resetToken = seed.requestPasswordReset("reset-smoke@example.com")!.token;
   stub = http.createServer(async (req, res) => {
     upstreamRequests++;
@@ -106,7 +139,11 @@ beforeAll(async () => {
     if (req.url === "/v1/invoices/in_referral") return res.end(JSON.stringify({ lines: { data: [{ price: introPrice }] } }));
     if (req.url?.startsWith("/v1/subscriptions/")) return res.end(JSON.stringify(providerState));
     if (req.url === "/v1/checkout/sessions") {checkoutParams=params;if(params.get("mode")==="setup"){setupUserId=params.get("metadata[userId]")!;setupCheckout={id:"cs_setup_launch",mode:"setup",status:"complete",customer:params.get("customer"),setup_intent:"seti_launch",metadata:{userId:setupUserId,flow:"launch-renewal"}};return res.end(JSON.stringify({id:setupCheckout.id,url:"https://checkout.stripe.com/setup-fixture"}));}return res.end(JSON.stringify({ id: "cs_smoke", url: "https://checkout.stripe.com/smoke" }));}
-    if (req.url?.startsWith("/v1/checkout/sessions/")) return res.end(JSON.stringify(req.url.includes("cs_setup_launch")?setupCheckout:{ id: "cs_smoke", status: "open", url: "https://checkout.stripe.com/smoke" }));
+    if (req.url?.endsWith("/expire")) {
+      checkoutExpirations++;
+      return res.end(JSON.stringify({ status: "expired" }));
+    }
+    if (req.url?.startsWith("/v1/checkout/sessions/")) return res.end(JSON.stringify(req.url.includes("cs_setup_launch")?setupCheckout:priorPaidCheckout ?? { id: "cs_smoke", status: "open", url: "https://checkout.stripe.com/smoke" }));
     if (req.url === "/v1/billing_portal/sessions") return res.end(JSON.stringify({ url: "https://billing.stripe.com/smoke" }));
     res.statusCode = 404; res.end("{}");
   });
@@ -124,6 +161,33 @@ afterAll(async () => {
 
 // Real HTTP contracts against an isolated backend and a local Stripe fixture; never live charges.
 describe("Core API and payment lifecycle smoke checks", () => {
+  it("returns only public admin-created account fields and requires email ownership", async () => {
+    const admin = await account("admin");
+    const email = "admin-created-fixture@example.com";
+    const result = await request("/admin/users/create", {
+      email, password: "Smoke-test123!", userType: "registered", tier: "free", role: "admin"
+    }, admin.token, "POST", 201);
+    expect(result.user).toEqual({
+      id: expect.any(String), email, userType: "registered", tier: "free", role: "admin",
+      ageVerified: true, emailVerified: false, createdAtMs: expect.any(Number)
+    });
+    const before = mail.messages.length;
+    await request("/auth/login", { email, password: "Smoke-test123!" }, undefined, "POST", 403);
+    const message = await mail.next(before);
+    expect(message).toContain(`To: ${email}`);
+    const code = /verification code is (\d{6})/.exec(message)?.[1];
+    expect(code).toMatch(/^\d{6}$/);
+    const verified = await request("/auth/verify-email", { email, code });
+    expect(verified.session.role).toBe("admin");
+  });
+
+  it("acknowledges new and repeat early-access signups identically", async () => {
+    const first = await request("/early-access/signup", { name: "Fixture", email: "phase01-signup@example.com" });
+    const repeat = await request("/early-access/signup", { name: "Repeat", email: "phase01-signup@example.com" });
+    expect(first).toEqual({ accepted: true });
+    expect(repeat).toEqual(first);
+  });
+
   it("allows registration preflight from both Badehaus X domains", async () => {
     for (const origin of ["https://badehausx.com", "https://www.badehausx.com", "https://unrelated.example"]) {
       const response = await fetch(base + "/auth/register", {
@@ -171,6 +235,11 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect(sent.message.expiresAtMs - sent.message.createdAtMs).toBe(120 * 24 * 3600000);
     await request("/chat/send", { chatKind: "cruise", toKey: `user:${alice.id}`, text: "Hi back" }, bob.token);
     await request("/chat/read", { chatKind: "cruise", otherKey: `user:${alice.id}` }, bob.token);
+    const history = await fetch(`${base}/chat/messages?chatKind=cruise&otherKey=user:${bob.id}`, {
+      headers: { "x-session-token": alice.token }
+    });
+    expect(history.headers.get("cache-control")).toBe("private, no-store");
+    await history.json();
     const listed = await request(`/chat/messages?chatKind=cruise&otherKey=user:${bob.id}`, undefined, alice.token);
     expect(listed.messages).toHaveLength(2); expect(listed.messages[0].readAtMs).toBeUndefined();
     const threads = await request("/chat/threads?chatKind=cruise", undefined, bob.token);
@@ -216,6 +285,24 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await fetch(link.downloadUrl)).status).toBe(403);
     await request("/unblock", { targetKey: `user:${alice.id}` }, bob.token);
   });
+  it("filters a block created while the presence repository read is pending", async () => {
+    await request("/presence", { lat: 49.28273, lng: -123.12073 }, alice.token);
+    const key = `user:${alice.id}`;
+    expect((await request("/presence/active", undefined, bob.token)).presence).toEqual(
+      expect.arrayContaining([expect.objectContaining({ key })]));
+    await armRead("presence");
+    const paused = readGateEvent("pending", "presence");
+    const response = request("/presence/active", undefined, bob.token);
+    try {
+      await paused;
+      await request("/block", { targetKey: key }, bob.token);
+    } finally {
+      backend.send({ release: "presence" });
+    }
+    expect((await response).presence).not.toEqual(expect.arrayContaining([expect.objectContaining({ key })]));
+    await request("/unblock", { targetKey: key }, bob.token);
+  });
+
   it("Given a private album request When approved then revoked Then rejects unauthorized and stale private links", async () => {
     const owner = await account("private-album-owner");
     const viewer = await account("private-album-viewer");
@@ -451,6 +538,14 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/session",undefined,publicKey.slice(8),undefined,401);
     const sent=await request("/chat/send",{chatKind:"cruise",toKey:`user:${bob.id}`,text:"Guest hello"},token);expect(sent.message.fromKey).toBe(publicKey);expect(JSON.stringify(sent)).not.toContain(token);
     await request("/chat/send",{chatKind:"cruise",toKey:publicKey,text:"Reply to Anon"},bob.token);expect((await request(`/chat/messages?chatKind=cruise&otherKey=user:${bob.id}`,undefined,token)).messages).toHaveLength(2);
+    await request("/chat/send", { chatKind: "cruise", toKey: "spot:phase01-fixture", text: "Guest at the fixture spot" }, token);
+    const spot = await request("/chat/messages?chatKind=cruise&otherKey=spot:phase01-fixture", undefined, bob.token);
+    expect(spot.messages).toMatchObject([{ fromKey: publicKey }]);
+    expect(JSON.stringify(spot)).not.toContain(token);
+    const legacy = await request("/chat/messages?chatKind=cruise&otherKey=spot:legacy-fixture", undefined, bob.token);
+    expect(legacy.messages).toMatchObject([{ fromKey: expect.stringMatching(/^session:[a-f0-9]{64}$/), text: "Legacy fixture message" }]);
+    expect(legacy.messages[0].media).toBeUndefined();
+    expect(JSON.stringify(legacy)).not.toContain("legacy-fixture-id");
     const upload=await request("/chat/media/initiate",{mimeType:"image/png",sizeBytes:1},token);expect(upload.objectKey).not.toContain(token);
     await request("/block",{targetKey:`user:${bob.id}`},token);await request("/chat/send",{chatKind:"cruise",toKey:publicKey,text:"Blocked reply"},bob.token,undefined,403);
     expect((await request("/presence/active", undefined, bob.token)).guestKeys).not.toContain(publicKey);
@@ -461,6 +556,23 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/plus/redeem",{code:"REDDOORLAUNCH"},gifted.token);state=await request("/plus",undefined,gifted.token);expect(state.providerTutorialPending).toBe(false);await request("/plus/tutorial/dismiss",{},gifted.token,undefined,410);expect((await request("/plus",undefined,gifted.token)).providerTutorialPending).toBe(false);
     const registered=await account("gifted-at-registration",false,"REDDOORLAUNCH");expect((await request("/plus",undefined,registered.token)).providerTutorialPending).toBe(false);
   });
+  it("opens a renewal setup instead of reusing an open paid checkout", async () => {
+    const member = await account("checkout-flow-fixture");
+    await request("/billing/checkout", {}, member.token);
+    await request("/plus/redeem", { code: "REDDOORUNLOCKED" }, member.token);
+    const before = checkoutExpirations;
+    priorPaidCheckout = { id: "cs_smoke", mode: "subscription", client_reference_id: member.id,
+      status: "open", url: "https://checkout.stripe.com/smoke" };
+    try {
+      const setup = await request("/billing/enroll", { acceptRenewal: true }, member.token);
+      expect(setup.url).toBe("https://checkout.stripe.com/setup-fixture");
+      expect(checkoutParams.get("mode")).toBe("setup");
+      expect(checkoutExpirations).toBe(before + 1);
+    } finally {
+      priorPaidCheckout = undefined;
+    }
+  });
+
   it("Given launch access When saving billing Then requires consent and schedules January 1 without extending complimentary access or reenrolling after cancellation",async()=>{
     const member=await account("renewal-enrollment",false,"REDDOORUNLOCKED");await request("/billing/enroll",{acceptRenewal:false},member.token,undefined,400);
     const checkout=await request("/billing/enroll",{acceptRenewal:true},member.token);expect(checkout.url).toContain("setup-fixture");expect(checkoutParams.get("mode")).toBe("setup");expect(checkoutParams.get("line_items[0][price]")).toBeNull();expect(checkoutParams.get("custom_text[submit][message]")).toContain("CAD $7.99 monthly starting January 1, 2027");
@@ -1223,7 +1335,18 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await download(albumUrl)).status).toBe(403);
     expect((await download(albumUrl, moderator.token)).status).toBe(200);
     const albumReport = await request(`/plus/albums/${owner.id}/photos/${albumId}/report`, { reason: "Review this album photo" }, moderator.token);
-    await request(`/plus/album-requests/${moderator.id}/respond`, { action: "revoke" }, owner.token);
+    await armRead("album");
+    const paused = readGateEvent("pending", "album");
+    const pendingDownload = download(albumUrl, moderator.token);
+    try {
+      await paused;
+      await request(`/plus/album-requests/${moderator.id}/respond`, { action: "revoke" }, owner.token);
+    } finally {
+      backend.send({ release: "album" });
+    }
+    const revoked = await pendingDownload;
+    expect(revoked.status).toBe(404);
+    expect(await revoked.text()).toBe("");
     expect((await download(albumUrl, moderator.token)).status).toBe(403);
 
     const media = { kind: "image", objectKey: `review-photo:${chatId}`, mimeType: "image/jpeg" };

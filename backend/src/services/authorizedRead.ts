@@ -1,0 +1,28 @@
+// Recheck revocable permissions at the moment an asynchronous read becomes usable.
+export async function readWhileAuthorized<T>(read: () => Promise<T>, allowed: () => boolean): Promise<T | undefined> {
+  if (!allowed()) return undefined;
+  const value = await read();
+  return allowed() ? value : undefined;
+}
+
+export async function readPhotoResponse(response: Response, allowed: () => boolean, maxBytes: number): Promise<Buffer | null> {
+  if (!response.ok || !response.body) return null;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    while (allowed()) {
+      const { value, done } = await reader.read();
+      if (!allowed()) return null;
+      if (done) return Buffer.concat(chunks, bytes);
+      bytes += value.byteLength;
+      if (bytes > maxBytes) return null;
+      chunks.push(value);
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}

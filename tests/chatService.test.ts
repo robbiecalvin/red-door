@@ -680,6 +680,17 @@ describe("chatService", () => {
     expect(thread.chatId).toBe("cruise::session:a::session:z");
   });
 
+  it("filters the spot history with the current per-author block", () => {
+    let blocked = false;
+    const svc = createChatService({ blockChecker: { isBlocked: (a, b) => blocked && a === "user:reader" && b === "user:author" } });
+    const reader = { sessionToken: "reader", userId: "reader", userType: "registered", mode: "cruise", ageVerified: true } as const;
+    const author = { ...reader, sessionToken: "author", userId: "author" };
+    expect(svc.sendMessage(author, { chatKind: "cruise", toKey: "spot:fixture", text: "Hello" }).ok).toBe(true);
+    expect(svc.listMessages(reader, "cruise", "spot:fixture")).toMatchObject({ ok: true, value: [{ text: "Hello" }] });
+    blocked = true;
+    expect(svc.listMessages(reader, "cruise", "spot:fixture")).toEqual({ ok: true, value: [] });
+  });
+
   it("Given a cruise spot key When multiple users post to that spot Then all users see one shared spot thread", () => {
     const svc = createChatService({ rateLimitPerMinute: 100 });
 

@@ -4,7 +4,7 @@ const WebSocket = require("ws");
 
 const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
 
-function join(url, token) {
+function join(url, token, keepConnected = false) {
   return new Promise((resolve, reject) => {
     let socket;
     try {
@@ -18,8 +18,8 @@ function join(url, token) {
       return;
     }
     socket.once("open", () => {
-      socket.terminate();
-      resolve(true);
+      if (keepConnected) resolve(socket);
+      else { socket.terminate(); resolve(true); }
     });
     socket.once("unexpected-response", (_request, response) => {
       response.resume();
@@ -47,13 +47,26 @@ async function main() {
   for (const joinFirst of [true, false]) {
     const room = `badehaus-close-check-${randomUUID()}`;
     const label = joinFirst ? "Previously used token" : "Unused token issued before room closure";
+    let connectedViewer;
     try {
       await provider.createRoom({ name: room, maxParticipants: 1, emptyTimeout: 20, departureTimeout: 5 });
       const ticket = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity: "close-check", ttl: 30 });
-      ticket.addGrant({ room, roomJoin: true, canPublish: true, canSubscribe: false, canPublishData: false });
+      ticket.addGrant({ room, roomJoin: true, canPublish: false, canSubscribe: true, canPublishData: false });
       const token = await ticket.toJwt();
-      if (joinFirst && !(await join(signal, token))) throw new Error("LiveKit rejected the initial join. The room closure check is inconclusive.");
+      if (joinFirst) {
+        connectedViewer = await join(signal, token, true);
+        if (!connectedViewer) throw new Error("LiveKit rejected the initial join. The room closure check is inconclusive.");
+      }
       await provider.deleteRoom(room);
+      if (connectedViewer) {
+        const removed = await new Promise(resolve => {
+          if (connectedViewer.readyState === WebSocket.CLOSED) return resolve(true);
+          const timeout = setTimeout(() => resolve(false), 5000);
+          connectedViewer.once("close", () => { clearTimeout(timeout); resolve(true); });
+        });
+        if (!removed) throw new Error("Keep Live disabled until room closure disconnects its active viewer.");
+        console.log("PASS: Room closure disconnected the active viewer.");
+      }
       if (await join(signal, token)) {
         console.error(`FAIL: ${label} was accepted after room closure.`);
       } else {
@@ -61,6 +74,7 @@ async function main() {
         rejected++;
       }
     } finally {
+      connectedViewer?.terminate();
       if ((await provider.listRooms([room])).some(item => item.name === room)) await provider.deleteRoom(room);
     }
   }

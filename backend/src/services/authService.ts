@@ -117,7 +117,7 @@ export type AuthService = Readonly<{
   listUsers(): ReadonlyArray<Pick<StoredUser, "id" | "email" | "userType" | "tier" | "role" | "ageVerified" | "emailVerified" | "bannedAtMs" | "bannedReason" | "createdAtMs">>;
   banUser(userId: unknown, reason: unknown): Result<Pick<StoredUser, "id" | "bannedAtMs" | "bannedReason">>;
   unbanUser(userId: unknown): Result<Pick<StoredUser, "id" | "bannedAtMs" | "bannedReason">>;
-  adminCreateUser(email: string, password: string, phoneE164: string | null, userType: UserType, tier: SubscriptionTier, role: UserRole, imported?: { createdAtMs?: number; data: PlusData }): Result<StoredUser>;
+  adminCreateUser(email: string, password: string, phoneE164: string | null, userType: UserType, tier: SubscriptionTier, role: UserRole, provisioning?: { createdAtMs?: number; data?: PlusData; requireEmailVerification?: true }): Result<StoredUser>;
   getUser(userId: string): StoredUser | undefined;
   updatePlus(userId: string, update: { phoneE164?: string; tier?: SubscriptionTier; plusExpiresAtMs?: number; plusData?: PlusData }): Result<StoredUser>;
   snapshotState(): AuthStateSnapshot;
@@ -764,9 +764,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       if (!user) {
         return err("UNAUTHORIZED_ACTION", "Invalid credentials.");
       }
-      const currentUser = usersByEmail.get(normalizedEmail) ?? user;
-      const banned = assertNotBanned(currentUser);
-      if (!banned.ok) return banned as Result<VerifyEmailResult>;
+      const currentUser = user;
 
       const salt = Buffer.from(currentUser.passwordSaltB64, "base64");
       const expectedHash = Buffer.from(currentUser.passwordHashB64, "base64");
@@ -775,6 +773,8 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       if (!safeEqual(expectedHash, actualHash)) {
         return err("UNAUTHORIZED_ACTION", "Invalid credentials.");
       }
+      const banned = assertNotBanned(currentUser);
+      if (!banned.ok) return banned as Result<VerifyEmailResult>;
       if (adminEmails.has(currentUser.email) && currentUser.role !== "admin") {
         if (!currentUser.verificationLastSentAtMs || nowMs() - currentUser.verificationLastSentAtMs >= 60000) {
           setVerificationCode({ ...currentUser, emailVerified: false }, nowMs());
@@ -784,7 +784,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       }
       let loginUser = currentUser;
       if (!currentUser.emailVerified) {
-        if (!skipEmailVerification || adminEmails.has(currentUser.email)) {
+        if (!skipEmailVerification || currentUser.role === "admin" || adminEmails.has(currentUser.email)) {
           if (!currentUser.verificationLastSentAtMs || nowMs() - currentUser.verificationLastSentAtMs >= 60000) {
             setVerificationCode(currentUser, nowMs());
             notifyStateChanged();
@@ -1026,8 +1026,11 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       });
     },
 
-    adminCreateUser(email: string, password: string, phoneE164: string | null, userType: UserType, tier: SubscriptionTier, role: UserRole, imported?: { createdAtMs?: number; data: PlusData }): Result<StoredUser> {
+    adminCreateUser(email: string, password: string, phoneE164: string | null, userType: UserType, tier: SubscriptionTier, role: UserRole, provisioning?: { createdAtMs?: number; data?: PlusData; requireEmailVerification?: true }): Result<StoredUser> {
       if (userType !== "registered" && userType !== "subscriber") return err("UNAUTHORIZED_ACTION", "A stored account must be registered or subscribed.");
+      if ((role !== "admin" && role !== "user") || (tier !== "free" && tier !== "premium")) {
+        return err("UNAUTHORIZED_ACTION", "Invalid account role or tier.");
+      }
       if (typeof email !== "string" || !isLikelyValidEmail(email)) {
         return err("UNAUTHORIZED_ACTION", "Invalid email.");
       }
@@ -1057,8 +1060,8 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         tier,
         role,
         ageVerified: true, // Admin-created users are auto age-verified
-        emailVerified: !imported,
-        plusData: imported?.data,
+        emailVerified: !provisioning,
+        plusData: provisioning?.data,
         bannedAtMs: null,
         bannedReason: null,
         verificationCodeSaltB64: null,
@@ -1066,7 +1069,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         verificationCodeExpiresAtMs: null,
         passwordSaltB64: salt.toString("base64"),
         passwordHashB64: hash.toString("base64"),
-        createdAtMs: imported?.createdAtMs ?? now
+        createdAtMs: provisioning?.createdAtMs ?? now
       };
 
       usersByEmail.set(normalizedEmail, user);

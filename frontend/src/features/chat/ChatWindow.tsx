@@ -1,3 +1,4 @@
+import { approximateCoordinate } from "../../../../shared/locationPrivacy";
 import { ApprovedPhotoPicker } from "../../app/ApprovedPhotoPicker";
 import { ReportProfileMediaButton } from "../../app/MemberPanels";
 import type { apiClient, Session } from "../../app/api";
@@ -118,6 +119,13 @@ export function ChatWindow({
   const [videoRecording, setVideoRecording] = useState<boolean>(false);
   const [actionsOpen, setActionsOpen] = useState<boolean>(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const captureRevision = useRef(0);
+  const capturePending = useRef(false);
+  const [photoPreview, setPhotoPreview] = useState<{ file: File; url: string } | null>(null);
+  useEffect(() => () => {
+    if (photoPreview) URL.revokeObjectURL(photoPreview.url);
+  }, [photoPreview]);
   const recordChunksRef = useRef<Blob[]>([]);
   const videoRecorderRef = useRef<MediaRecorder | null>(null);
   const videoChunksRef = useRef<Blob[]>([]);
@@ -266,9 +274,18 @@ export function ChatWindow({
       setLastError("Microphone is not available in this browser.");
       return;
     }
+    if (capturePending.current) return;
+    capturePending.current = true;
+    const revision = captureRevision.current;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (revision !== captureRevision.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       const recorder = new MediaRecorder(stream);
+      voiceStreamRef.current = stream;
       recordChunksRef.current = [];
       recorderRef.current = recorder;
       recorder.ondataavailable = (evt: BlobEvent) => {
@@ -277,57 +294,30 @@ export function ChatWindow({
       recorder.onstop = () => {
         const blob = new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" });
         const file = new File([blob], `voice-${Date.now()}.webm`, { type: recorder.mimeType || "audio/webm" });
-        void sendSelectedFile(file);
-        for (const track of stream.getTracks()) track.stop();
+        if (revision === captureRevision.current && blob.size) void sendSelectedFile(file);
+        for (const track of voiceStreamRef.current?.getTracks() ?? []) track.stop();
+        voiceStreamRef.current = null;
         recorderRef.current = null;
         setRecording(false);
       };
       recorder.start();
       setRecording(true);
     } catch (e) {
+      for (const track of stream?.getTracks() ?? []) track.stop();
+      if (revision !== captureRevision.current) return;
       const err = e as ServiceError;
       setLastError(typeof err?.message === "string" ? err.message : "Unable to record voice.");
       setRecording(false);
+    } finally {
+      if (revision === captureRevision.current) capturePending.current = false;
     }
   }
 
-  async function capturePhoto(): Promise<void> {
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      photoInputRef.current?.click();
-      return;
-    }
-    setSending(true);
-    setLastError(null);
-    let stream: MediaStream | null = null;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-      const video = document.createElement("video");
-      video.srcObject = stream;
-      video.muted = true;
-      video.playsInline = true;
-      await video.play();
-      const width = Math.max(320, video.videoWidth || 720);
-      const height = Math.max(320, video.videoHeight || 960);
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Unable to access camera frame.");
-      ctx.drawImage(video, 0, 0, width, height);
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Photo capture failed."))), "image/jpeg", 0.9);
-      });
-      const file = new File([blob], `photo-${Date.now()}.jpg`, { type: "image/jpeg" });
-      await sendSelectedFile(file);
-    } catch (e) {
-      const err = e as ServiceError;
-      setLastError(typeof err?.message === "string" ? err.message : "Unable to access camera.");
-    } finally {
-      if (stream) {
-        for (const track of stream.getTracks()) track.stop();
-      }
-      setSending(false);
-    }
+  function previewPhoto(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file?.type.startsWith("image/")) return;
+    setPhotoPreview({ file, url: URL.createObjectURL(file) });
   }
 
   async function toggleVideoRecording(): Promise<void> {
@@ -340,8 +330,16 @@ export function ChatWindow({
       return;
     }
     setLastError(null);
+    if (capturePending.current) return;
+    capturePending.current = true;
+    const revision = captureRevision.current;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: true });
+      if (revision !== captureRevision.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       const recorder = new MediaRecorder(stream);
       videoStreamRef.current = stream;
       videoChunksRef.current = [];
@@ -353,7 +351,7 @@ export function ChatWindow({
         const mimeType = recorder.mimeType || "video/webm";
         const blob = new Blob(videoChunksRef.current, { type: mimeType });
         const file = new File([blob], `video-${Date.now()}.webm`, { type: mimeType });
-        void sendSelectedFile(file);
+        if (revision === captureRevision.current && blob.size) void sendSelectedFile(file);
         if (videoStreamRef.current) {
           for (const track of videoStreamRef.current.getTracks()) track.stop();
         }
@@ -364,9 +362,13 @@ export function ChatWindow({
       recorder.start();
       setVideoRecording(true);
     } catch (e) {
+      for (const track of stream?.getTracks() ?? []) track.stop();
+      if (revision !== captureRevision.current) return;
       const err = e as ServiceError;
       setLastError(typeof err?.message === "string" ? err.message : "Unable to record video.");
       setVideoRecording(false);
+    } finally {
+      if (revision === captureRevision.current) capturePending.current = false;
     }
   }
 
@@ -381,8 +383,8 @@ export function ChatWindow({
       const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
         navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: false, timeout: 12000, maximumAge: 30000 });
       });
-      const lat = Number(pos.coords.latitude.toFixed(5));
-      const lng = Number(pos.coords.longitude.toFixed(5));
+      const lat = approximateCoordinate(pos.coords.latitude);
+      const lng = approximateCoordinate(pos.coords.longitude);
       const text = `LOCATION|${lat}|${lng}`;
       await client.sendMessage(chatKind, peerKey, text);
     } catch (e) {
@@ -393,17 +395,30 @@ export function ChatWindow({
     }
   }
 
-  useEffect(
-    () => () => {
-      if (videoRecorderRef.current && videoRecorderRef.current.state !== "inactive") {
-        videoRecorderRef.current.stop();
+  useEffect(() => {
+    setPhotoPreview(null);
+    setRecording(false);
+    setVideoRecording(false);
+    return () => {
+      captureRevision.current++;
+      capturePending.current = false;
+      for (const ref of [recorderRef, videoRecorderRef]) {
+        const recorder = ref.current;
+        if (recorder) {
+          recorder.onstop = null;
+          recorder.ondataavailable = null;
+          if (recorder.state !== "inactive") recorder.stop();
+        }
+        ref.current = null;
       }
-      if (videoStreamRef.current) {
-        for (const track of videoStreamRef.current.getTracks()) track.stop();
+      for (const ref of [voiceStreamRef, videoStreamRef]) {
+        for (const track of ref.current?.getTracks() ?? []) track.stop();
+        ref.current = null;
       }
-    },
-    []
-  );
+      recordChunksRef.current = [];
+      videoChunksRef.current = [];
+    };
+  }, [chatKind, peerKey, currentUserKey]);
 
   return (
     <section
@@ -646,6 +661,15 @@ export function ChatWindow({
             await onSend({ kind: "image", objectKey: `review-photo:${id}`, mimeType: "image/jpeg" });
           }} />
         </Sheet>}
+        {photoPreview && <Sheet title="Review photo" onClose={() => setPhotoPreview(null)}>
+          <img src={photoPreview.url} alt="Photo to send" style={{ maxWidth: "100%", maxHeight: "50vh", objectFit: "contain" }} />
+          <button type="button" className="rd-btn" onClick={() => setPhotoPreview(null)}>Discard</button>
+          <button type="button" className="rd-btn primary" disabled={sending} onClick={() => {
+            const { file } = photoPreview;
+            setPhotoPreview(null);
+            void sendSelectedFile(file);
+          }}>Send photo</button>
+        </Sheet>}
         <div style={{ position: "relative",display:allowAttachments?"block":"none" }}>
           <input
             ref={fileInputRef}
@@ -661,7 +685,7 @@ export function ChatWindow({
             accept="image/*"
             capture="environment"
             disabled={sending}
-            onChange={(e) => void onAttachFile(e)}
+            onChange={previewPhoto}
             style={{ display: "none" }}
           />
           <input
@@ -701,7 +725,7 @@ export function ChatWindow({
                 disabled={sending}
                 onClick={() => {
                   setActionsOpen(false);
-                  void capturePhoto();
+                  photoInputRef.current?.click();
                 }}
                 style={{
                   background: "rgba(0,0,0,0.6)",

@@ -787,6 +787,15 @@ describe("authService", () => {
     expect(res.error.code).toBe("INVALID_SESSION");
   });
 
+  it("reports ban status only after verifying the account password", () => {
+    const auth = createAuthService({ jwtSecret: "fixture", initialState: { users: [], sessions: [] } });
+    const account = auth.adminCreateUser("banned-fixture@example.com", "Fixture-pass123!", null, "registered", "free", "user");
+    if (!account.ok) throw new Error("Expected fixture account");
+    expect(auth.banUser(account.value.id, "fixture").ok).toBe(true);
+    expect(auth.login(account.value.email, "wrong-password")).toMatchObject({ ok: false, error: { code: "UNAUTHORIZED_ACTION" } });
+    expect(auth.login(account.value.email, "Fixture-pass123!")).toMatchObject({ ok: false, error: { code: "USER_BANNED" } });
+  });
+
   it("Given a banned user in initial state When getSession is called Then USER_BANNED is returned", () => {
     const svc = createAuthService({
       jwtSecret: "test_secret",

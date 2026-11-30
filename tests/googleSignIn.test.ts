@@ -34,7 +34,7 @@ describe("Google credential verification", () => {
 
   it("Given a signed Google credential When two requests use the same challenge Then only one can authenticate", async () => {
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     const token = credential(nonce);
     const results = await Promise.all([google.verify(token, nonce), google.verify(token, nonce)]);
     expect(results).toEqual([{ email: "member@gmail.com", subject: "google-member" }, null]);
@@ -42,14 +42,14 @@ describe("Google credential verification", () => {
 
   it("Given a Google credential for another client or issuer When verifying it Then Google authentication rejects it", async () => {
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     await expect(google.verify(credential(nonce, { aud: "different-client" }), nonce)).rejects.toThrow(/audience/i);
     await expect(google.verify(credential(nonce, { iss: "https://example.com" }), nonce)).rejects.toThrow(/issuer/i);
   });
 
   it("Given a wrong challenge, an unverified email or a non-Google-managed address When verifying it Then no identity is returned", async () => {
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     await expect(google.verify(credential("wrong"), nonce)).resolves.toBeNull();
     await expect(google.verify(credential(nonce, { email_verified: false }), nonce)).resolves.toBeNull();
     await expect(google.verify(credential(nonce, { email: "member@example.com" }), nonce)).resolves.toBeNull();
@@ -57,10 +57,19 @@ describe("Google credential verification", () => {
       .resolves.toEqual({ email: "member@example.com", subject: "google-member" });
   });
 
+  it("bounds outstanding challenges and makes room when they expire", () => {
+    const time = jest.spyOn(Date, "now").mockReturnValue(1000);
+    const google = createGoogleSignIn(clientId);
+    for (let i = 0; i < 10_000; i++) expect(google.challenge()).not.toBeNull();
+    expect(google.challenge()).toBeNull();
+    time.mockReturnValue(1000 + 15 * 60 * 1000);
+    expect(google.challenge()).not.toBeNull();
+  });
+
   it("Given an expired challenge When verifying a Google credential Then no identity is returned", async () => {
     const time = jest.spyOn(Date, "now").mockReturnValue(1000);
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     time.mockReturnValue(1000 + 15 * 60 * 1000);
     await expect(google.verify(credential(nonce), nonce)).resolves.toBeNull();
   });

@@ -1,0 +1,39 @@
+// Loaded only by the isolated API smoke child process.
+const Module = require("node:module");
+const load = Module._load;
+const holds = new Map();
+process.on("message", message => {
+  if (message?.hold) {
+    holds.set(message.hold, {});
+    process.send({ armed: message.hold });
+  }
+  if (message?.release) holds.get(message.release)?.release?.();
+});
+
+async function pause(kind) {
+  const hold = holds.get(kind);
+  if (!hold || hold.release) return;
+  const pending = new Promise(resolve => { hold.release = resolve; });
+  process.send({ pending: kind });
+  await pending;
+  holds.delete(kind);
+}
+
+const targets = {
+  "/repositories/inMemoryProfileRepository": ["createInMemoryProfileRepository", "listAll", "presence"],
+  "/routes/mediaReviewRoutes": ["installMediaReviewRoutes", "readApprovedPhoto", "album"]
+};
+Module._load = function (request, ...args) {
+  const source = load.call(this, request, ...args);
+  const target = Object.entries(targets).find(([suffix]) => request.endsWith(suffix))?.[1];
+  if (!target) return source;
+  const [factory, method, kind] = target;
+  return { ...source, [factory](...params) {
+    const instance = source[factory](...params);
+    return { ...instance, async [method](...input) {
+      const value = await instance[method](...input);
+      await pause(kind);
+      return value;
+    } };
+  } };
+};

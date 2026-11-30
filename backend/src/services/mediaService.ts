@@ -116,7 +116,7 @@ function validateMimeType(kind: MediaKind, v: unknown): Result<string> {
   return ok(mime);
 }
 
-function maxSizeBytesFor(kind: MediaKind): number {
+export function maxSizeBytesFor(kind: MediaKind): number {
   // Keep conservative defaults; enforce deterministically server-side.
   return kind === "video" ? 100 * 1024 * 1024 : 10 * 1024 * 1024;
 }

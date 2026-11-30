@@ -1,3 +1,4 @@
+import { CHAT_RETENTION_MS } from "../shared/chatRetention";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -219,7 +220,7 @@ describe("publicPostingsService", () => {
       const host = { userType: "registered", userId: "host", ageVerified: true } as const;
       const viewer = { ...host, userId: "viewer" };
       expect(first.create(host, {
-        type: "event", title: "Group", body: "Summary", lat: 1, lng: 2, eventStartAtMs: 5000,
+        type: "event", title: "Group", body: "Summary", lat: 1, lng: 2, eventStartAtMs: 1000 + 2 * CHAT_RETENTION_MS,
         locationInstructions: "Address", groupDetails: "Details"
       }).ok).toBe(true);
       expect(first.sendGroupMessage(host, "event", "Fixture private group message").ok).toBe(true);
@@ -229,7 +230,11 @@ describe("publicPostingsService", () => {
       });
       expect(restored.listGroupDiscussion(viewer, "event").ok).toBe(false);
       expect(JSON.stringify(restored.list("event", host))).not.toContain("Fixture private group message");
-      now = 5000;
+      now = 1000 + CHAT_RETENTION_MS;
+      expect(restored.listGroupDiscussion(host, "event")).toEqual({ ok: true, value: [] });
+      expect(restored.list("event", host)).toMatchObject({ ok: true, value: [{ postingId: "event" }] });
+      expect(fs.readFileSync(deps.persistenceFilePath, "utf8")).not.toContain("Fixture private group message");
+      now = 1000 + 2 * CHAT_RETENTION_MS;
       expect(restored.listGroupDiscussion(host, "event").ok).toBe(false);
       expect(restored.list("event", host)).toEqual({ ok: true, value: [] });
       expect(fs.readFileSync(deps.persistenceFilePath, "utf8")).not.toContain("Fixture private group message");

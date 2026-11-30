@@ -121,12 +121,22 @@ function CuratedAdultLibrary({ api, session, library, category, busy: saving, up
   </>;
 }
 
-export function AdultClassifiedPreviews({ api, token }: { api: Api; token: string }) {
+const explicitContentHeaders = { "X-Explicit-Content-Consent": "show" };
+
+export function AdultClassifiedPreviews(props: { api: Api; token: string }) {
+  const [shownFor, setShownFor] = useState<string | null>(null);
+  return shownFor === props.token ? <>
+    <button type="button" className="rd-btn" onClick={() => setShownFor(null)}>Hide explicit previews</button>
+    <ConsentedClassifiedPreviews key={props.token} {...props} />
+  </> : <button type="button" className="rd-btn" onClick={() => setShownFor(props.token)}>Show explicit previews</button>;
+}
+
+function ConsentedClassifiedPreviews({ api, token }: { api: Api; token: string }) {
   const [videos, setVideos] = useState<AdultVideo[]>([]);
   const [status, setStatus] = useState("Loading previews…");
   useEffect(() => {
     let active = true;
-    void api.memberRequest<{ videos: AdultVideo[] }>(token, "/adult-library/previews").then(result => {
+    void api.memberRequest<{ videos: AdultVideo[] }>(token, "/adult-library/previews", undefined, undefined, explicitContentHeaders).then(result => {
       if (!active) return;
       setVideos(result.videos);
       setStatus(result.videos.length ? "" : "No video previews are available yet.");
@@ -171,7 +181,7 @@ function BulkAdultPage({ api, session, category, page, library, busy, updateFavo
     if (session.userType === "guest" || !session.ageVerified) return;
     let active = true;
     const params = new URLSearchParams({ category, page });
-    void api.memberRequest<CatalogPage>(session.sessionToken, `/adult-library/catalog?${params}`).then(data => {
+    void api.memberRequest<CatalogPage>(session.sessionToken, `/adult-library/catalog?${params}`, undefined, undefined, explicitContentHeaders).then(data => {
       if (active) setResult(data);
     }, failure => {
       if (active) setError(errorText(failure));
@@ -213,7 +223,21 @@ function BulkAdultPage({ api, session, category, page, library, busy, updateFavo
 
 const curatedPrefix = "curated:";
 
-export function AdultLibrary({ api, session, onRegister }: { api: Api; session: Session; onRegister?(): void }) {
+export function AdultLibrary(props: { api: Api; session: Session; onRegister?(): void }) {
+  const [shownFor, setShownFor] = useState<string | null>(null);
+  if (props.session.userType === "guest" || !props.session.ageVerified) return <ConsentedAdultLibrary key={props.session.sessionToken} {...props} />;
+  return shownFor === props.session.sessionToken ? <>
+    <button type="button" className="rd-btn" onClick={() => setShownFor(null)}>Hide explicit content</button>
+    <ConsentedAdultLibrary key={props.session.sessionToken} {...props} />
+  </> : <section className="rd-card rd-adult-library">
+    <div className="rd-card-body">
+      <h1>Adult video directory · 18+</h1>
+      <button type="button" className="rd-btn primary" onClick={() => setShownFor(props.session.sessionToken)}>Show explicit content</button>
+    </div>
+  </section>;
+}
+
+function ConsentedAdultLibrary({ api, session, onRegister }: { api: Api; session: Session; onRegister?(): void }) {
   const query = new URLSearchParams(window.location.search);
   const category = query.get("videoCategory") ?? "";
   const page = query.get("videoPage") ?? "1";
@@ -229,7 +253,7 @@ export function AdultLibrary({ api, session, onRegister }: { api: Api; session: 
     if (!eligible) return;
     let active = true;
     setError("");
-    void api.memberRequest<Library>(token, "/adult-library").then(data => {
+    void api.memberRequest<Library>(token, "/adult-library", undefined, undefined, explicitContentHeaders).then(data => {
       if (active) setLibrary({ ...data, savedVideos: data.savedVideos ?? [] });
     }, failure => {
       if (active) setError(errorText(failure));
@@ -245,7 +269,7 @@ export function AdultLibrary({ api, session, onRegister }: { api: Api; session: 
     setError("");
     setNotice("");
     try {
-      const update = await api.memberRequest<SavedVideos>(token, "/adult-library/favorite", { id, saved }, "PUT");
+      const update = await api.memberRequest<SavedVideos>(token, "/adult-library/favorite", { id, saved }, "PUT", explicitContentHeaders);
       setLibrary(current => current && { ...current, ...update });
       setNotice(saved ? "Video saved to your profile." : "Video removed from your profile.");
     } catch (failure) { setError(errorText(failure)); }
@@ -284,7 +308,7 @@ export function AdultLibrary({ api, session, onRegister }: { api: Api; session: 
         {!library ? error ? <button type="button" className="rd-btn" onClick={() => setRetry(value => value + 1)}>Retry</button> : <p role="status">Loading saved videos…</p> : <>
           <section aria-labelledby="saved-video-heading">
             <h2 id="saved-video-heading">Your profile favorites ({library.savedVideos.length}/3)</h2>
-            <p>Signed-in, age-verified members can see these videos on your profile.</p>
+            <p>These videos are saved to your profile.</p>
             <ol className="rd-adult-saved-slots">
               {Array.from({ length: 3 }, (_, index) => {
                 const video = library.savedVideos[index];

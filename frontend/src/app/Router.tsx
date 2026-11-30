@@ -1,3 +1,4 @@
+import { approximateCoordinate } from "../../../shared/locationPrivacy";
 import { PrivateInbox } from "./PrivateInbox";
 import { ProfileLike } from "./ProfileLike";
 import classifiedExamples from "../../../shared/classifiedExamples.json";
@@ -379,9 +380,10 @@ function threadRowsEqual(
   return true;
 }
 
-function readTravelCenter(): { lat: number; lng: number } | null {
+function readTravelCenter(userId?: string): { lat: number; lng: number } | null {
   try {
-    const raw = localStorage.getItem("reddoor_travel_center");
+    if (!userId) return null;
+    const raw = localStorage.getItem(`reddoor_travel_selection_v2:${userId}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { enabled?: unknown; lat?: unknown; lng?: unknown };
     if (parsed.enabled !== true) return null;
@@ -510,7 +512,24 @@ function CruiseSurface({
   const [priorityPlacement, setPriorityPlacement] = useState<Record<string, number>>({});
   const [activeGuestKeys, setActiveGuestKeys] = useState<ReadonlyArray<string>>([]);
   const [snapshotPresence, setSnapshotPresence] = useState<ReadonlyArray<CruisePresenceUpdate>>([]);
-  useEffect(()=>{const remove=(event:Event)=>{const detail=(event as CustomEvent<{key:string;hideProfile?:boolean}>).detail,key=detail?.key;setSnapshotPresence(prev=>prev.filter(p=>p.key!==key));if(detail?.hideProfile)setPublicProfiles(prev=>prev.filter(p=>`user:${p.userId}`!==key));};window.addEventListener("rd:presence-removed",remove);return()=>window.removeEventListener("rd:presence-removed",remove);},[]);
+  const presenceRevision = useRef(0);
+  useEffect(() => {
+    const remove = (event: Event) => {
+      const detail = (event as CustomEvent<{ key: string; hideProfile?: boolean }>).detail;
+      if (!detail?.key) return;
+      presenceRevision.current++;
+      setSnapshotPresence(previous => previous.filter(row => row.key !== detail.key));
+      setActiveGuestKeys(previous => previous.filter(key => key !== detail.key));
+      setPriorityPlacement(previous => {
+        const next = { ...previous };
+        delete next[detail.key];
+        return next;
+      });
+      if (detail.hideProfile) setPublicProfiles(previous => previous.filter(profile => `user:${profile.userId}` !== detail.key));
+    };
+    window.addEventListener("rd:presence-removed", remove);
+    return () => window.removeEventListener("rd:presence-removed", remove);
+  }, []);
   const [peerProfileByKey, setPeerProfileByKey] = useState<Record<string, { displayName?: string; age?: number }>>({});
   const [profilesLoading, setProfilesLoading] = useState(true);
   const [publicProfiles, setPublicProfiles] = useState<ReadonlyArray<{
@@ -566,7 +585,7 @@ function CruiseSurface({
     spots: true,
     groups: true
   });
-  const [travelCenter, setTravelCenter] = useState<{ lat: number; lng: number } | null>(() => hasPlus(session) ? readTravelCenter() : null);
+  const [travelCenter, setTravelCenter] = useState<{ lat: number; lng: number } | null>(() => hasPlus(session) ? readTravelCenter(session.userId) : null);
   const [travelPickerArmed, setTravelPickerArmed] = useState<boolean>(false);
   const { state: presenceState, lastErrorMessage: realtimeError } = useCruisePresence({ wsUrl: wsProxyUrl(), sessionToken: session.sessionToken });
   const presence = useMemo(() => Array.from(presenceState.byKey.values()), [presenceState.byKey]);
@@ -634,10 +653,10 @@ function CruiseSurface({
 
   useEffect(() => {
     const refreshTravelCenter = (): void => {
-      setTravelCenter(readTravelCenter());
+      setTravelCenter(readTravelCenter(session.userId));
     };
     const onStorage = (evt: StorageEvent): void => {
-      if (evt.key === null || evt.key === "reddoor_travel_center") {
+      if (evt.key === null || evt.key === `reddoor_travel_selection_v2:${session.userId}`) {
         refreshTravelCenter();
       }
     };
@@ -721,15 +740,16 @@ function CruiseSurface({
   useEffect(() => {
     let cancelled = false;
     async function refreshPresenceSnapshot(): Promise<void> {
+      const revision = ++presenceRevision.current;
       try {
         const res = await api.listActivePresence(session.sessionToken);
-        if (cancelled) return;
+        if (cancelled || revision !== presenceRevision.current) return;
         const rows = Array.isArray(res.presence) ? res.presence : [];
         setSnapshotPresence(rows as ReadonlyArray<CruisePresenceUpdate>);
         setPriorityPlacement(res.priority ?? {});
         setActiveGuestKeys(res.guestKeys ?? []);
       } catch {
-        if (!cancelled) { setSnapshotPresence([]); setPriorityPlacement({}); setActiveGuestKeys([]); }
+        if (!cancelled && revision === presenceRevision.current) { setSnapshotPresence([]); setPriorityPlacement({}); setActiveGuestKeys([]); }
       }
     }
     void refreshPresenceSnapshot();
@@ -800,7 +820,7 @@ function CruiseSurface({
       if (session.userType === "guest") {
         if (!cancelled) {
           setFavorites(new Set());
-          try { const blocked=await api.listBlocked(session.sessionToken);if(!cancelled)setBlockedKeys(new Set(blocked.blocked)); } catch { if(!cancelled)setBlockedKeys(new Set()); }
+          try { const blocked=await api.listBlocked(session.sessionToken);if(!cancelled)setBlockedKeys(new Set(blocked.blocked)); } catch { /* Keep the last successful block list. */ }
         }
         return;
       }
@@ -814,7 +834,7 @@ function CruiseSurface({
         const blocked = await api.listBlocked(session.sessionToken);
         if (!cancelled) setBlockedKeys(new Set(blocked.blocked));
       } catch {
-        if (!cancelled) setBlockedKeys(new Set());
+        // Keep the last successful block list.
       }
     }
     const live=()=>void refreshDiscoveryState();window.addEventListener("rd:member-updated",live);
@@ -965,7 +985,7 @@ function CruiseSurface({
     });
   }, [api, mediaFetchedAtById, mediaRetryAfterById, mediaUrlById, mediaUrlFreshForMs, publicProfiles]);
 
-  async function openProfileByKey(key: string, request: ThreadProfileRequest | null = null): Promise<void> {
+  async function openProfileByKey(key: string, request: ThreadProfileRequest | null = null, showExplicitContent = false): Promise<void> {
     setThreadProfileRequest(request);
     const keyChanged = selectedProfileKeyRef.current !== key;
     if (keyChanged) {
@@ -981,7 +1001,7 @@ function CruiseSurface({
     }
     if (key !== meKey && isAnonymousIdentity(key)) return;
     try {
-      if (key === meKey) {
+      if (key === meKey && !showExplicitContent) {
         const meProfile = await api.getMyProfile(session.sessionToken);
         if (requestSeq !== profileRequestSeqRef.current) return;
         if (typeof meProfile.profile.mainPhotoMediaId === "string" && meProfile.profile.mainPhotoMediaId) {
@@ -1020,7 +1040,7 @@ function CruiseSurface({
           adultVideoFavorites: meProfile.profile.adultVideoFavorites
         });
       } else {
-        const res = await api.getPublicProfile(profileId, session.sessionToken);
+        const res = await api.getPublicProfile(profileId, session.sessionToken, showExplicitContent);
         if (requestSeq !== profileRequestSeqRef.current) return;
         const mediaIds = [
           res.profile.mainPhotoMediaId,
@@ -1100,34 +1120,34 @@ function CruiseSurface({
     }
   }
 
-  async function updatePresenceFromGeo(): Promise<void> {
-    // A default camera position is never a presence assertion.
-    if (travelCenter) {
-      setSelfCoords(travelCenter);
-      await api.updatePresence(session.sessionToken, travelCenter.lat, travelCenter.lng, "online").catch(e=>setLastError(normalizeErrorMessage(e)));
-      return;
-    }
-    const coordinates=await permittedLocation();
-    setSelfCoords(coordinates);
-    if (!coordinates) return;
-    try { await api.updatePresence(session.sessionToken, coordinates.lat, coordinates.lng, "online"); }
-    catch(e) { setLastError(normalizeErrorMessage(e)); }
-  }
-
-
   useEffect(() => {
+    let cancelled = false;
+    async function updatePresenceFromGeo() {
+      const detected = travelCenter ? null : await permittedLocation();
+      const coordinates = readTravelCenter(session.userId) ?? travelCenter ?? detected;
+      if (cancelled) return;
+      setSelfCoords(coordinates);
+      if (!coordinates) return;
+      try {
+        await api.updatePresence(session.sessionToken, coordinates.lat, coordinates.lng, "online");
+      } catch (error) {
+        if (!cancelled) setLastError(normalizeErrorMessage(error));
+      }
+    }
     void updatePresenceFromGeo();
-    const id = window.setInterval(() => {
-      void updatePresenceFromGeo();
-    }, 30_000);
-    return () => window.clearInterval(id);
-  }, [session.sessionToken]);
+    const id = window.setInterval(() => void updatePresenceFromGeo(), 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [api, session.sessionToken, travelCenter?.lat, travelCenter?.lng, setLastError]);
 
   useEffect(() => {
     const onLocationUpdated = (evt: Event): void => {
-      const custom = evt as CustomEvent<{ lat?: number; lng?: number }>;
-      const lat = custom.detail?.lat;
-      const lng = custom.detail?.lng;
+      const custom = evt as CustomEvent<{ lat?: number; lng?: number; source?: string }>;
+      const travel = custom.detail?.source === "device" ? readTravelCenter(session.userId) : null;
+      const lat = travel?.lat ?? custom.detail?.lat;
+      const lng = travel?.lng ?? custom.detail?.lng;
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
       setSelfCoords({ lat: lat as number, lng: lng as number });
       void api.updatePresence(session.sessionToken, lat as number, lng as number, "online").catch(() => {});
@@ -1139,8 +1159,8 @@ function CruiseSurface({
   async function handleTravelLocationSelected(coords: { lat: number; lng: number }): Promise<void> {
     if (!travelPickerArmed) return;
     if (!hasPlus(session)) { if (!session.userId) setLastError("Create an account to use travel mode."); else openPlus("travel"); return; }
-    const lat = Number(coords.lat.toFixed(6));
-    const lng = Number(coords.lng.toFixed(6));
+    const lat = approximateCoordinate(coords.lat);
+    const lng = approximateCoordinate(coords.lng);
     const confirmed = window.confirm(
       `Temporarily relocate to this location?\n\nLatitude: ${lat}\nLongitude: ${lng}`
     );
@@ -1148,7 +1168,7 @@ function CruiseSurface({
     setTravelPickerArmed(false);
 
     try {
-      localStorage.setItem("reddoor_travel_center", JSON.stringify({ enabled: true, lat, lng }));
+      if (session.userId) localStorage.setItem(`reddoor_travel_selection_v2:${session.userId}`, JSON.stringify({ enabled: true, lat, lng }));
     } catch {
       // ignore storage restrictions
     }
@@ -1396,7 +1416,17 @@ function CruiseSurface({
                 {!browseOnly && !isSelf && selectedProfileKey.startsWith("user:") ? <RequestPrivateAlbum key={selectedProfileKey} api={api} session={session} ownerId={selectedProfileKey.slice(5)} /> : null}
                 <ProfileDetailsView stats={stats} />
                 {profile?.bio ? <div className="rd-member-bio"><h3>Bio</h3><p>{profile.bio}</p></div> : null}
-                {!googlePlayEdition && profile?.adultVideoFavorites && <AdultProfileFavorites videos={profile.adultVideoFavorites} />}
+                {!googlePlayEdition && session.userId && session.ageVerified && profile && (
+                  profile.adultVideoFavorites?.length ? <>
+                    <button type="button" className="rd-btn" onClick={() => {
+                      profileRequestSeqRef.current++;
+                      setSelectedPublicProfile(current => current ? { ...current, adultVideoFavorites: undefined } : current);
+                    }}>Hide explicit video favorites</button>
+                    <AdultProfileFavorites videos={profile.adultVideoFavorites} />
+                  </> : <button type="button" className="rd-btn" onClick={() => void openProfileByKey(selectedProfileKey, threadProfileRequest, true)}>
+                    Show explicit video favorites
+                  </button>
+                )}
                 {!isSelf ? <div className="rd-member-profile-secondary">
                   {!browseOnly && profile?.mainPhotoMediaId ? <button className="rd-btn" type="button" onClick={() => reply("Your profile photo")}>Reply to profile photo</button> : null}
                   <ReportMemberButton api={api} session={session} peerKey={selectedProfileKey} />
@@ -3603,7 +3633,7 @@ function PublicPostings({
   const [selectedAdId, setSelectedAdId] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedSpotId, setSelectedSpotId] = useState<string | null>(null);
-  const [adThreadMessages, setAdThreadMessages] = useState<ReadonlyArray<ChatMessage>>([]);
+  const [adHistory, setAdHistory] = useState<{ selection: object; messages: ReadonlyArray<ChatMessage> }>();
   const [adThreadLoading, setAdThreadLoading] = useState<boolean>(false);
   const [spotThreadMessages, setSpotThreadMessages] = useState<ReadonlyArray<ChatMessage>>([]);
   const [spotThreadLoading, setSpotThreadLoading] = useState<boolean>(false);
@@ -3641,6 +3671,12 @@ function PublicPostings({
   const selectedGroup = useMemo(() => events.find((event) => event.postingId === selectedGroupId) ?? null, [events, selectedGroupId]);
   const selectedSpot = useMemo(() => spots.find((spot) => spot.spotId === selectedSpotId) ?? null, [selectedSpotId, spots]);
   const selectedAdThreadKey = selectedAd?.authorUserId ? `user:${selectedAd.authorUserId}` : "";
+  const activeAdConversation = useRef({ postingId: selectedAdId, screen, token: session.sessionToken });
+  if (activeAdConversation.current.postingId !== selectedAdId || activeAdConversation.current.screen !== screen ||
+      activeAdConversation.current.token !== session.sessionToken) {
+    activeAdConversation.current = { postingId: selectedAdId, screen, token: session.sessionToken };
+  }
+  const adThreadMessages = adHistory?.selection === activeAdConversation.current ? adHistory.messages : [];
   const selectedSpotThreadKey = selectedSpotId ? `spot:${selectedSpotId}` : "";
   const meKey = actorKey(session);
   const selfCoords = presenceByKey[meKey] ?? null;
@@ -4171,20 +4207,24 @@ function PublicPostings({
   }
 
   async function loadAdThread(posting: PublicPosting): Promise<void> {
+    const selection = activeAdConversation.current;
+    if (selection.postingId !== posting.postingId || selection.screen !== "ads") return;
     const threadKey = `user:${posting.authorUserId}`;
     try {
       const res = await api.listChat(session.sessionToken, postingChatKind, threadKey);
+      if (selection !== activeAdConversation.current) return;
       const list = Array.isArray((res as { messages?: unknown }).messages) ? ((res as { messages: ChatMessage[] }).messages ?? []) : [];
-      setAdThreadMessages([...list].sort((a, b) => a.createdAtMs - b.createdAtMs));
+      setAdHistory({ selection, messages: [...list].sort((a, b) => a.createdAtMs - b.createdAtMs) });
       if(!document.hidden) void api.markChatRead(session.sessionToken, postingChatKind, threadKey).catch(() => {});
     } catch (e) {
-      setLastError(normalizeErrorMessage(e));
+      if (selection === activeAdConversation.current) setLastError(normalizeErrorMessage(e));
     }
   }
 
   const postingChatClient: ChatApiClient = useMemo(
     () => ({
       async sendMessage(chatKind, toKey, text, media) {
+        const selection = activeAdConversation.current;
         const res = await api.sendChat(session.sessionToken, chatKind, toKey, text, media);
         const msg = (res as { message?: ChatMessage }).message;
         if (!msg) {
@@ -4193,8 +4233,11 @@ function PublicPostings({
         if (toKey.startsWith("spot:")) {
           setSpotThreadMessages((prev) => [...prev, msg].sort((a, b) => a.createdAtMs - b.createdAtMs));
 
-        } else {
-          setAdThreadMessages((prev) => [...prev, msg].sort((a, b) => a.createdAtMs - b.createdAtMs));
+        } else if (selection === activeAdConversation.current) {
+          setAdHistory(previous => ({
+            selection,
+            messages: [...(previous?.selection === selection ? previous.messages : []), msg].sort((a, b) => a.createdAtMs - b.createdAtMs)
+          }));
         }
         return msg;
       },
@@ -4886,11 +4929,17 @@ function PublicPostings({
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   <button type="button" style={buttonSecondary(false)} onClick={() => setLastError("Ad favoriting is available from profile actions.")}>FAVORITE</button>
                   <button type="button" style={buttonSecondary(false)} onClick={() => setLastError("Ad blocking is available from profile actions.")}>BLOCK</button>
-                  <button type="button" style={buttonSecondary(false)} onClick={() => setLastError("Thanks. Report logged for admin review.")}>REPORT</button>
+                  <button type="button" style={buttonSecondary(false)} onClick={() => {
+                    const reason = window.prompt("Why are you reporting this ad?");
+                    if (!reason?.trim()) return;
+                    void api.reportUser(session.sessionToken, `user:${selectedAd.authorUserId}`, `Ad ${selectedAd.postingId}: ${reason.trim()}`)
+                      .then(() => setLastError("Thanks. Report logged for admin review."))
+                      .catch(error => setLastError(normalizeErrorMessage(error)));
+                  }}>REPORT</button>
                   <button type="button" style={buttonPrimary(false)} onClick={() => void loadAdThread(selectedAd)}>CHAT</button>
                 </div>
                 {adThreadLoading ? <div style={{ color: "#9fb6bf", fontSize: 13 }}>Loading chat...</div> : null}
-                <ChatWindow
+                <ChatWindow key={`${session.sessionToken}:${selectedAd.postingId}`}
           readReceipts={hasPlus(session)}
                   chatKind={postingChatKind}
                   peerKey={selectedAdThreadKey}
@@ -5443,7 +5492,13 @@ function PromotedProfilesPanel({
                 <button type="button" style={buttonSecondary(false)} onClick={() => void openListingProfile(selectedListing.userId)}>VIEW PROFILE</button>
                 <button type="button" style={buttonSecondary(false)} onClick={() => setLastError("Use profile actions to favorite promoted users.")}>FAVORITE</button>
                 <button type="button" style={buttonSecondary(false)} onClick={() => setLastError("Use profile actions to block promoted users.")}>BLOCK</button>
-                <button type="button" style={buttonSecondary(false)} onClick={() => setLastError("Thanks. Report logged for admin review.")}>REPORT</button>
+                <button type="button" style={buttonSecondary(false)} onClick={() => {
+                    const reason = window.prompt("Why are you reporting this listing?");
+                    if (!reason?.trim()) return;
+                    void api.reportUser(session.sessionToken, `user:${selectedListing.userId}`, `Promoted listing ${selectedListing.listingId}: ${reason.trim()}`)
+                      .then(() => setLastError("Thanks. Report logged for admin review."))
+                      .catch(error => setLastError(normalizeErrorMessage(error)));
+                  }}>REPORT</button>
               </div>
               {promotedThreadLoading ? <div style={{ color: "#9fb6bf", fontSize: 13 }}>Loading chat...</div> : null}
               <ChatWindow
@@ -5788,11 +5843,11 @@ function SettingsProfile({ api, session, setLastError, section }: Readonly<{ api
       emitProfileMediaUpdated(res.profile);
       try {
         localStorage.setItem(
-          "reddoor_travel_center",
+          `reddoor_travel_selection_v2:${session.userId}`,
           JSON.stringify({
             enabled: res.profile.travelMode?.enabled === true,
-            lat: res.profile.travelMode?.lat,
-            lng: res.profile.travelMode?.lng
+            lat: typeof res.profile.travelMode?.lat === "number" ? approximateCoordinate(res.profile.travelMode.lat) : undefined,
+            lng: typeof res.profile.travelMode?.lng === "number" ? approximateCoordinate(res.profile.travelMode.lng) : undefined
           })
         );
         window.dispatchEvent(

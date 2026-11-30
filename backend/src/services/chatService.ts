@@ -1,3 +1,4 @@
+import { approximateLocationMessage } from "../../../shared/locationPrivacy";
 import { CHAT_RETENTION_DAYS } from "../../../shared/chatRetention";
 import { hasPlus } from "../../../shared/plus";
 import crypto from "node:crypto";
@@ -456,7 +457,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
         }
       }
 
-      const text = typeof input.text === "string" ? sanitizeText(input.text) : "";
+      const text = typeof input.text === "string" ? approximateLocationMessage(sanitizeText(input.text)) : "";
       if (containsDisallowedKidVariation(text)) {
         return err("UNAUTHORIZED_ACTION", "Message rejected.");
       }
@@ -545,7 +546,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       }
 
       if (chatKind === "cruise" && isCruiseSpotThreadKey(toKey)) {
-        return ok(list);
+        return ok(list.filter(message => !blockChecker?.isBlocked(fromKey, message.fromKey)));
       }
 
       const otherReadAtMs = readCursorByThreadUser.get(`${threadId}::${toKey}`) ?? 0;

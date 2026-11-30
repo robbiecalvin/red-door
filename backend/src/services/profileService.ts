@@ -1,3 +1,4 @@
+import { approximateCoordinate } from "../../../shared/locationPrivacy";
 import { parseProfileDetails, type ProfileDetails } from "../../../shared/profileDetails";
 import { hasPlus, limits } from "../../../shared/plus";
 import { containsDisallowedKidVariation } from "./contentPolicy";
@@ -329,8 +330,8 @@ export function createProfileService(deps: ProfileServiceDeps): Readonly<{
         if (typeof lng === "number" && (lng < -180 || lng > 180)) return err("INVALID_INPUT", "travelMode.lng is out of range.", { min: -180, max: 180 });
         travelMode = {
           enabled,
-          lat: lat === null ? undefined : lat,
-          lng: lng === null ? undefined : lng
+          lat: enabled && typeof lat === "number" ? approximateCoordinate(lat) : undefined,
+          lng: enabled && typeof lng === "number" ? approximateCoordinate(lng) : undefined
         };
       }
 
@@ -491,8 +492,8 @@ export function createProfileService(deps: ProfileServiceDeps): Readonly<{
         if (typeof lng === "number" && (lng < -180 || lng > 180)) return err("INVALID_INPUT", "travelMode.lng is out of range.", { min: -180, max: 180 });
         travelMode = {
           enabled,
-          lat: lat === null ? undefined : lat,
-          lng: lng === null ? undefined : lng
+          lat: enabled && typeof lat === "number" ? approximateCoordinate(lat) : undefined,
+          lng: enabled && typeof lng === "number" ? approximateCoordinate(lng) : undefined
         };
       }
 

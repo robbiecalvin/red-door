@@ -1,3 +1,4 @@
+import { CHAT_RETENTION_MS } from "../../../shared/chatRetention";
 import classifiedCities from "../../../shared/classifiedCities.json";
 import { adLifetimeMs, isClassifiedCategory, isPostingBoard, type PostingBoard } from "../../../shared/postingBoard";
 import { randomUUID } from "node:crypto";
@@ -198,8 +199,15 @@ export function createPublicPostingsService(
   const persistenceFilePath = deps?.persistenceFilePath;
   const onStateChanged = deps?.onStateChanged;
 
+  function recentDiscussion(messages: readonly GroupDiscussionMessage[], now = nowMs()) {
+    return messages.filter(message => now - message.createdAtMs < CHAT_RETENTION_MS);
+  }
+
   function snapshotStateInternal(): PublicPostingsState {
-    return { posts: [...posts], groupDiscussions: Object.fromEntries(groupDiscussions) };
+    const now = nowMs();
+    return { posts: [...posts], groupDiscussions: Object.fromEntries(
+      [...groupDiscussions].map(([postingId, messages]) => [postingId, recentDiscussion(messages, now)])
+    ) };
   }
 
   function notifyStateChanged(): void {
@@ -256,7 +264,7 @@ export function createPublicPostingsService(
   function loadDiscussions(stored?: PublicPostingsState["groupDiscussions"]): void {
     for (const posting of posts) {
       const messages = stored?.[posting.postingId];
-      if (posting.type === "event" && Array.isArray(messages)) groupDiscussions.set(posting.postingId, messages);
+      if (posting.type === "event" && Array.isArray(messages)) groupDiscussions.set(posting.postingId, recentDiscussion(messages));
     }
   }
 
@@ -674,8 +682,18 @@ export function createPublicPostingsService(
       const auth = authorizeGroupDiscussion(session, postingId);
       if (!auth.ok) return auth;
       const { posting, userId } = auth.value;
-      return ok((groupDiscussions.get(posting.postingId) ?? []).filter(message =>
-        !deps?.blocked?.(message.authorUserId, userId)));
+      const previous = groupDiscussions.get(posting.postingId) ?? [];
+      const messages = recentDiscussion(previous);
+      if (messages.length < previous.length) {
+        groupDiscussions.set(posting.postingId, messages);
+        try {
+          persistState();
+        } catch (error) {
+          groupDiscussions.set(posting.postingId, previous);
+          throw error;
+        }
+      }
+      return ok(messages.filter(message => !deps?.blocked?.(message.authorUserId, userId)));
     },
 
     sendGroupMessage(session, postingId, input) {
@@ -687,8 +705,8 @@ export function createPublicPostingsService(
         return err("INVALID_INPUT", `Enter a valid message of up to ${GROUP_MESSAGE_MAX_LENGTH} characters.`);
       }
       const previous = groupDiscussions.get(posting.postingId);
-      const messages = previous ?? [];
       const now = nowMs();
+      const messages = recentDiscussion(previous ?? [], now);
       if (messages.filter(message => message.authorUserId === userId && now - message.createdAtMs < 60_000).length >= 20) {
         return err("RATE_LIMITED", "Wait before sending another message.");
       }

@@ -1,3 +1,5 @@
+import { ACTIVE_SPOT_CHECK_IN_MS, approximateCoordinate, approximateLocationMessage } from "../../../shared/locationPrivacy";
+import { CHAT_RETENTION_MS } from "../../../shared/chatRetention";
 import type { AdultVideoFavorite } from "../../../shared/adultLibrary";
 import classifiedCities from "../../../shared/classifiedCities.json";
 import { adLifetimeMs, isClassifiedCategory, isPostingBoard, type PostingBoard } from "../../../shared/postingBoard";
@@ -2264,12 +2266,14 @@ function createProfileFromInput(
       ? (input.stats as ProfileUpdatePayload["stats"])
       : existing?.stats ?? {};
   const nextDiscreetMode = input.discreetMode === undefined ? existing?.discreetMode : input.discreetMode === true;
-  const nextTravelMode =
-    input.travelMode === undefined
-      ? existing?.travelMode
-      : (typeof input.travelMode === "object" && input.travelMode !== null
-          ? (input.travelMode as UserProfile["travelMode"])
-          : undefined);
+  const candidateTravel = input.travelMode === undefined ? existing?.travelMode : input.travelMode;
+  const travel = typeof candidateTravel === "object" && candidateTravel !== null
+    ? candidateTravel as NonNullable<UserProfile["travelMode"]> : undefined;
+  const nextTravelMode = travel && {
+    enabled: travel.enabled === true,
+    lat: travel.enabled === true && typeof travel.lat === "number" ? approximateCoordinate(travel.lat) : undefined,
+    lng: travel.enabled === true && typeof travel.lng === "number" ? approximateCoordinate(travel.lng) : undefined
+  };
   return {
     userId,
     displayName: parseLocalDisplayName(input.displayName),
@@ -2323,7 +2327,7 @@ function loadLocalState(): LocalState {
       return { ...emptyLocalState(), ...auth };
     }
     const parsed = JSON.parse(raw) as LocalState;
-    return { ...emptyLocalState(), ...parsed, cruisingSpots: mergePermanentCruisingSpots(parsed.cruisingSpots ?? []), ...auth };
+    return { ...emptyLocalState(), ...parsed, presenceByKey: {}, spotCheckIns: [], spotActions: [], cruisingSpots: mergePermanentCruisingSpots(parsed.cruisingSpots ?? []), ...auth };
   } catch {
     return { ...emptyLocalState(), ...auth };
   }
@@ -2333,7 +2337,11 @@ function saveLocalState(next: LocalState): void {
   if (!LOCAL_PERSIST_ENABLED) return;
   saveLocalAuthState(next);
   try {
-    localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify(next));
+    const cutoff = nowMs() - CHAT_RETENTION_MS;
+    localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify({
+      ...next, presenceByKey: {}, spotCheckIns: [], spotActions: [],
+      cruisingSpots: next.cruisingSpots.map(spot => ({ ...spot, checkInCount: 0 })), messages: next.messages.filter(message => message.chatKind !== "cruise" || message.createdAtMs > cutoff)
+    }));
   } catch {
     // Storage can be unavailable; local mode degrades to in-memory for this session.
   }
@@ -2402,10 +2410,15 @@ function saveLocalAuthState(next: LocalState): void {
 let inMemoryFallbackState: LocalState | null = null;
 
 function readState(): LocalState {
-  if (inMemoryFallbackState) return inMemoryFallbackState;
-  const state = loadLocalState();
-  inMemoryFallbackState = state;
-  return state;
+  const state = inMemoryFallbackState ?? loadLocalState();
+  const cutoff = nowMs() - CHAT_RETENTION_MS;
+  const messages = state.messages.filter(message => message.chatKind !== "cruise" || message.createdAtMs > cutoff);
+  if (messages.length !== state.messages.length) {
+    writeState({ ...state, messages });
+  } else {
+    inMemoryFallbackState = state;
+  }
+  return inMemoryFallbackState!;
 }
 
 function writeState(state: LocalState, persist = true): void {
@@ -2569,7 +2582,7 @@ function localGroupBlocked(state: LocalState, hostId: string, viewerId: string):
 }
 
 function createLocalApiClient(): Readonly<{
-  memberRequest<T>(token: string, route: string, data?: unknown, method?: string): Promise<T>;
+  memberRequest<T>(token: string, route: string, data?: unknown, method?: string, requestHeaders?: HeadersInit): Promise<T>;
   memberPhoto(token: string, userId: string, purpose?: "priority" | "reported-media" | "group-photo" | "group-photo-preview" | "approved-photo-preview"): Promise<Blob>;
   requestPasswordReset(email: string): Promise<{ message: string }>;
   confirmPasswordReset(token: string, password: string): Promise<{ ok: true }>;
@@ -2590,7 +2603,7 @@ function createLocalApiClient(): Readonly<{
   adminGetProfile(sessionToken: string, userId: string): Promise<{ profile: UserProfile }>;
   adminUpsertProfile(sessionToken: string, userId: string, payload: ProfileUpdate): Promise<{ profile: UserProfile }>;
   createGuest(): Promise<GuestResponse>;
-  requestEarlyAccessSignup(name: string, email: string): Promise<{ signup: EarlyAccessSignup }>;
+  requestEarlyAccessSignup(name: string, email: string): Promise<{ accepted: true }>;
   validateMembershipCode(membershipCode: string): Promise<{ valid: true; signup: EarlyAccessSignup }>;
   register(email: string, password: string, phoneE164: string, profile: RegistrationProfileInput): Promise<RegisterResponse>;
   verifyEmail(email: string, code: string): Promise<VerifyEmailOrLoginResponse>;
@@ -2640,7 +2653,7 @@ function createLocalApiClient(): Readonly<{
   reportMessage(sessionToken: string, messageId: string, reason: string, targetKey?: string): Promise<any>;
   getMyProfile(sessionToken: string): Promise<{ profile: UserProfile }>;
   getPublicProfiles(): Promise<{ profiles: ReadonlyArray<PublicProfile> }>;
-  getPublicProfile(userId: string, sessionToken?: string): Promise<{ profile: PublicProfile }>;
+  getPublicProfile(userId: string, sessionToken?: string, showExplicitContent?: boolean): Promise<{ profile: PublicProfile }>;
   getPublicMediaUrl(mediaId: string): Promise<{ downloadUrl: string }>;
   upsertMyProfile(sessionToken: string, payload: ProfileUpdatePayload): Promise<{ profile: UserProfile }>;
   updateProfileMediaReferences(
@@ -2696,7 +2709,7 @@ function createLocalApiClient(): Readonly<{
   ): Promise<{ spot: CruisingSpot }>;
   checkInCruisingSpot(sessionToken: string, spotId: string): Promise<{ checkIn: { spotId: string; actorKey: string; checkedInAtMs: number } }>;
   markCruisingSpotAction(sessionToken: string, spotId: string): Promise<{ action: { spotId: string; actorKey: string; markedAtMs: number } }>;
-  listCruisingSpotCheckIns(spotId: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }>;
+  listCruisingSpotCheckIns(spotId: string, sessionToken: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }>;
   listSubmissions(): Promise<{ submissions: ReadonlyArray<Submission> }>;
   createSubmission(sessionToken: string, payload: Readonly<{ title: string; body: string }>): Promise<{ submission: Submission }>;
   recordSubmissionView(submissionId: string): Promise<{ submission: Submission }>;
@@ -2779,7 +2792,7 @@ function createLocalApiClient(): Readonly<{
       writeState(withUpdatedSession(state, session));
       return { session: clone(session) };
     },
-    async requestEarlyAccessSignup(name: string, email: string): Promise<{ signup: EarlyAccessSignup }> {
+    async requestEarlyAccessSignup(name: string, email: string): Promise<{ accepted: true }> {
       const normalizedName = typeof name === "string" ? name.trim().replace(/\s+/g, " ") : "";
       const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
       if (normalizedName.length < 2 || normalizedName.length > 80) {
@@ -2791,7 +2804,7 @@ function createLocalApiClient(): Readonly<{
       const signups = loadLocalEarlyAccessSignups();
       const existing = signups.find((signup) => signup.email === normalizedEmail);
       if (existing) {
-        return { signup: { ...existing, existing: true } };
+        return { accepted: true };
       }
       const signup: LocalEarlyAccessSignup = {
         name: normalizedName,
@@ -2800,7 +2813,7 @@ function createLocalApiClient(): Readonly<{
         createdAtMs: nowMs()
       };
       saveLocalEarlyAccessSignups([...signups, signup]);
-      return { signup: { ...signup, existing: false } };
+      return { accepted: true };
     },
     async validateMembershipCode(membershipCode: string): Promise<{ valid: true; signup: EarlyAccessSignup }> {
       const normalizedCode = normalizeLocalMembershipCode(membershipCode);
@@ -3074,7 +3087,7 @@ function createLocalApiClient(): Readonly<{
         chatKind,
         fromKey,
         toKey: normalizedToKey,
-        text,
+        text: approximateLocationMessage(text),
         media,
         createdAtMs: nowMs(),
         deliveredAtMs: nowMs()
@@ -3743,8 +3756,8 @@ function createLocalApiClient(): Readonly<{
         spotId: randomId("spot"),
         name,
         address,
-        lat: existingPresence?.lat ?? 0,
-        lng: existingPresence?.lng ?? 0,
+        lat: approximateCoordinate(existingPresence?.lat ?? 0),
+        lng: approximateCoordinate(existingPresence?.lng ?? 0),
         description,
         ...(photoMediaId ? { photoMediaId } : {}),
         creatorUserId: session.userId ?? actorKey,
@@ -3764,8 +3777,9 @@ function createLocalApiClient(): Readonly<{
       const actorKey = actorKeyForSession(session);
       const ts = nowMs();
       const checkIn = { spotId, actorKey, checkedInAtMs: ts };
-      const checkIns = [...state.spotCheckIns, checkIn];
-      const spots = state.cruisingSpots.map((spot) => (spot.spotId === spotId ? { ...spot, checkInCount: (spot.checkInCount ?? 0) + 1 } : spot));
+      const checkIns = state.spotCheckIns.filter(row => row.checkedInAtMs > ts - ACTIVE_SPOT_CHECK_IN_MS &&
+        (row.spotId !== spotId || row.actorKey !== actorKey)).concat(checkIn);
+      const spots = state.cruisingSpots.map((spot) => (spot.spotId === spotId ? { ...spot, checkInCount: checkIns.filter(row => row.spotId === spotId).length } : spot));
       writeState({
         ...state,
         spotCheckIns: checkIns,
@@ -3781,14 +3795,17 @@ function createLocalApiClient(): Readonly<{
       const spots = state.cruisingSpots.map((spot) => (spot.spotId === spotId ? { ...spot, actionCount: (spot.actionCount ?? 0) + 1 } : spot));
       writeState({
         ...state,
-        spotActions: [...state.spotActions, action],
         cruisingSpots: spots
       });
       return { action };
     },
-    async listCruisingSpotCheckIns(spotId: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }> {
+    async listCruisingSpotCheckIns(spotId: string, sessionToken: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }> {
       const state = readState();
-      return { checkIns: clone(state.spotCheckIns.filter((x) => x.spotId === spotId)) };
+      const viewer = requireSession(state, sessionToken);
+      if (!viewer.ageVerified) throw { code: "AGE_GATE_REQUIRED", message: "You must be 18 or older." };
+      const actor = actorKeyForSession(viewer);
+      return { checkIns: clone(state.spotCheckIns.filter(x => x.spotId === spotId && x.checkedInAtMs > nowMs() - ACTIVE_SPOT_CHECK_IN_MS &&
+        !(state.blockedByActorKey[actor] ?? []).includes(x.actorKey) && !(state.blockedByActorKey[x.actorKey] ?? []).includes(actor))) };
     },
     async listSubmissions(): Promise<{ submissions: ReadonlyArray<Submission> }> {
       const state = readState();
@@ -4138,7 +4155,7 @@ function createLocalApiClient(): Readonly<{
 }
 
 export function apiClient(basePath = "/api"): Readonly<{
-  memberRequest<T>(token: string, route: string, data?: unknown, method?: string): Promise<T>;
+  memberRequest<T>(token: string, route: string, data?: unknown, method?: string, requestHeaders?: HeadersInit): Promise<T>;
   memberPhoto(token: string, userId: string, purpose?: "priority" | "reported-media" | "group-photo" | "group-photo-preview" | "approved-photo-preview"): Promise<Blob>;
   requestPasswordReset(email: string): Promise<{ message: string }>;
   confirmPasswordReset(token: string, password: string): Promise<{ ok: true }>;
@@ -4159,7 +4176,7 @@ export function apiClient(basePath = "/api"): Readonly<{
   adminGetProfile(sessionToken: string, userId: string): Promise<{ profile: UserProfile }>;
   adminUpsertProfile(sessionToken: string, userId: string, payload: ProfileUpdate): Promise<{ profile: UserProfile }>;
   createGuest(): Promise<GuestResponse>;
-  requestEarlyAccessSignup(name: string, email: string): Promise<{ signup: EarlyAccessSignup }>;
+  requestEarlyAccessSignup(name: string, email: string): Promise<{ accepted: true }>;
   validateMembershipCode(membershipCode: string): Promise<{ valid: true; signup: EarlyAccessSignup }>;
   register(email: string, password: string, phoneE164: string, profile: RegistrationProfileInput): Promise<RegisterResponse>;
   verifyEmail(email: string, code: string): Promise<VerifyEmailOrLoginResponse>;
@@ -4209,7 +4226,7 @@ export function apiClient(basePath = "/api"): Readonly<{
   reportMessage(sessionToken: string, messageId: string, reason: string, targetKey?: string): Promise<any>;
   getMyProfile(sessionToken: string): Promise<{ profile: UserProfile }>;
   getPublicProfiles(): Promise<{ profiles: ReadonlyArray<PublicProfile> }>;
-  getPublicProfile(userId: string, sessionToken?: string): Promise<{ profile: PublicProfile }>;
+  getPublicProfile(userId: string, sessionToken?: string, showExplicitContent?: boolean): Promise<{ profile: PublicProfile }>;
   getPublicMediaUrl(mediaId: string): Promise<{ downloadUrl: string }>;
   upsertMyProfile(sessionToken: string, payload: ProfileUpdatePayload): Promise<{ profile: UserProfile }>;
   updateProfileMediaReferences(
@@ -4265,7 +4282,7 @@ export function apiClient(basePath = "/api"): Readonly<{
   ): Promise<{ spot: CruisingSpot }>;
   checkInCruisingSpot(sessionToken: string, spotId: string): Promise<{ checkIn: { spotId: string; actorKey: string; checkedInAtMs: number } }>;
   markCruisingSpotAction(sessionToken: string, spotId: string): Promise<{ action: { spotId: string; actorKey: string; markedAtMs: number } }>;
-  listCruisingSpotCheckIns(spotId: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }>;
+  listCruisingSpotCheckIns(spotId: string, sessionToken: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }>;
   listSubmissions(): Promise<{ submissions: ReadonlyArray<Submission> }>;
   createSubmission(sessionToken: string, payload: Readonly<{ title: string; body: string }>): Promise<{ submission: Submission }>;
   recordSubmissionView(submissionId: string): Promise<{ submission: Submission }>;
@@ -4307,7 +4324,15 @@ export function apiClient(basePath = "/api"): Readonly<{
   }
 
   return {
-    async memberRequest<T>(token: string, route: string, data?: unknown, method?: string): Promise<T> { const response=await fetch(`${basePath}${route}`,{method:method ?? (data===undefined?"GET":"POST"),headers:headers(token),body:data===undefined?undefined:JSON.stringify(data),cache:"no-store"});return await readJsonOrThrow(response) as T; },
+    async memberRequest<T>(token: string, route: string, data?: unknown, method?: string, requestHeaders?: HeadersInit): Promise<T> {
+      const request = new Headers(headers(token));
+      new Headers(requestHeaders).forEach((value, key) => request.set(key, value));
+      const response = await fetch(`${basePath}${route}`, {
+        method: method ?? (data === undefined ? "GET" : "POST"), headers: request,
+        body: data === undefined ? undefined : JSON.stringify(data), cache: "no-store"
+      });
+      return await readJsonOrThrow(response) as T;
+    },
     async memberPhoto(token,userId,purpose) {const route=purpose==="approved-photo-preview"?`/media-review/photos/${encodeURIComponent(userId)}/preview`:purpose==="group-photo-preview"?`/media-review/group-photos/${encodeURIComponent(userId)}/preview`:purpose==="group-photo"?`/public-postings/event/${encodeURIComponent(userId)}/photo`:purpose==="reported-media"?`/admin/safety-reports/${encodeURIComponent(userId)}/media`:purpose==="priority"?`/admin/membership/priority/${encodeURIComponent(userId)}/proof`:`/admin/photo-verifications/${encodeURIComponent(userId)}/photo`;const response=await fetch(`${basePath}${route}`,{headers:headers(token),cache:"no-store"});if(!response.ok){await readJsonOrThrow(response);throw new Error("Photo unavailable.");}return response.blob();},
     async requestPasswordReset(email) { return readJsonOrThrow(await fetch(`${basePath}/auth/password-reset/request`, { method: "POST", headers: headers(), body: JSON.stringify({ email }) })) as Promise<{ message: string }>; },
     async confirmPasswordReset(token, password) { return readJsonOrThrow(await fetch(`${basePath}/auth/password-reset/confirm`, { method: "POST", headers: headers(), body: JSON.stringify({ token, password }) })) as Promise<{ ok: true }>; },
@@ -4352,13 +4377,13 @@ export function apiClient(basePath = "/api"): Readonly<{
       const res = await fetch(`${basePath}/auth/guest`, { method: "POST" });
       return (await readJsonOrThrow(res)) as GuestResponse;
     },
-    async requestEarlyAccessSignup(name: string, email: string): Promise<{ signup: EarlyAccessSignup }> {
+    async requestEarlyAccessSignup(name: string, email: string): Promise<{ accepted: true }> {
       const res = await fetch(`${basePath}/early-access/signup`, {
         method: "POST",
         headers: headers(),
         body: JSON.stringify({ name, email })
       });
-      return (await readJsonOrThrow(res)) as { signup: EarlyAccessSignup };
+      return (await readJsonOrThrow(res)) as { accepted: true };
     },
     async validateMembershipCode(membershipCode: string): Promise<{ valid: true; signup: EarlyAccessSignup }> {
       const res = await fetch(`${basePath}/early-access/validate`, {
@@ -4590,10 +4615,10 @@ export function apiClient(basePath = "/api"): Readonly<{
       });
       return (await readJsonOrThrow(res)) as { profiles: ReadonlyArray<PublicProfile> };
     },
-    async getPublicProfile(userId: string, sessionToken?: string): Promise<{ profile: PublicProfile }> {
+    async getPublicProfile(userId: string, sessionToken?: string, showExplicitContent?: boolean): Promise<{ profile: PublicProfile }> {
       const res = await fetch(`${basePath}/profile/public/${encodeURIComponent(userId)}`, {
         method: "GET",
-        headers: headers(sessionToken)
+        headers: { ...headers(sessionToken), ...(showExplicitContent ? { "x-explicit-content-consent": "show" } : {}) }
       });
       return (await readJsonOrThrow(res)) as { profile: PublicProfile };
     },
@@ -4776,9 +4801,9 @@ export function apiClient(basePath = "/api"): Readonly<{
       });
       return (await readJsonOrThrow(res)) as { action: { spotId: string; actorKey: string; markedAtMs: number } };
     },
-    async listCruisingSpotCheckIns(spotId: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }> {
+    async listCruisingSpotCheckIns(spotId: string, sessionToken: string): Promise<{ checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> }> {
       const res = await fetch(`${basePath}/cruise-spots/${encodeURIComponent(spotId)}/check-ins`, {
-        method: "GET"
+        method: "GET", headers: headers(sessionToken)
       });
       return (await readJsonOrThrow(res)) as { checkIns: ReadonlyArray<{ spotId: string; actorKey: string; checkedInAtMs: number }> };
     },

@@ -41,12 +41,10 @@ describe("cruisingSpotsService", () => {
     expect(res.value.creatorUserId).toBe("session:guest_tok");
   });
 
-  it("Given a guest without age verification When creating a spot Then creation still succeeds", () => {
+  it("Given a guest without age verification When creating a spot Then requires age verification", () => {
     const svc = createCruisingSpotsService();
     const res = svc.create({ userType: "guest", sessionToken: "guest_tok_2", ageVerified: false }, { name: "x2", address: "a2", lat: 1, lng: 2, description: "y2" });
-    expect(res.ok).toBe(true);
-    if (!res.ok) throw new Error("unreachable");
-    expect(res.value.creatorUserId).toBe("session:guest_tok_2");
+    expect(res).toMatchObject({ ok: false, error: { code: "AGE_GATE_REQUIRED" } });
   });
 
   it("Given a created spot When checking in Then the latest check-in is listed", () => {

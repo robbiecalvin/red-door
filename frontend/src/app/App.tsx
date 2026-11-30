@@ -119,17 +119,6 @@ function safeSessionStorageRemove(key: string): void {
   }
 }
 
-function tokenFromLocationSearch(): string | null {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get("st");
-    const token = typeof raw === "string" ? raw.trim() : "";
-    return token.length > 0 ? token : null;
-  } catch {
-    return null;
-  }
-}
-
 function tokenFromWindowName(): string | null {
   try {
     const raw = typeof window.name === "string" ? window.name : "";
@@ -146,8 +135,6 @@ function initialSessionToken(): string | null {
   if (local) return local;
   const session = safeSessionStorageGet(SESSION_TOKEN_KEY);
   if (session) return session;
-  const searchToken = tokenFromLocationSearch();
-  if (searchToken) return searchToken;
   return tokenFromWindowName();
 }
 
@@ -188,12 +175,7 @@ function requestLocationPermission(): void {
       (pos) => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lng = Number(pos.coords.longitude.toFixed(6));
-        try {
-          localStorage.setItem("reddoor_travel_center", JSON.stringify({ enabled: true, lat, lng }));
-        } catch {
-          // storage may be unavailable in strict privacy mode
-        }
-        window.dispatchEvent(new CustomEvent("rd:location-updated", { detail: { lat, lng } }));
+        window.dispatchEvent(new CustomEvent("rd:location-updated", { detail: { lat, lng, source: "device" } }));
       },
       () => {
         // deny/error is handled later by map presence fallbacks
@@ -270,13 +252,12 @@ function hashForTab(tab: TopTab, discoverScreen: DiscoverScreen): string {
   return discoverScreen === "map" ? "#/discover-map" : "#/discover-chat";
 }
 
-function urlForTab(tab: TopTab, sessionToken?: string | null): string {
+function urlForTab(tab: TopTab): string {
   const path = window.location.pathname;
   const slash = path.lastIndexOf("/");
   const baseDir = slash >= 0 ? path.slice(0, slash + 1) : "/";
   const fileName = tab === DEFAULT_TAB ? "index.html" : `${tab}.html`;
-  const token = typeof sessionToken === "string" ? sessionToken.trim() : "";
-  return token.length > 0 ? `${baseDir}${fileName}?st=${encodeURIComponent(token)}` : `${baseDir}${fileName}`;
+  return `${baseDir}${fileName}`;
 }
 
 function parseOptionalInt(value: string): number | undefined {
@@ -347,6 +328,11 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
 
   const [sessionToken, setSessionToken] = useState<string | null>(() => initialSessionToken());
   const [session, setSession] = useState<Session | null>(null);
+  const activeToken = useRef(sessionToken);
+  function changeSessionToken(token: string | null) {
+    activeToken.current = token;
+    setSessionToken(token);
+  }
   const initialToken = useRef(sessionToken);
   const liveState = useLiveState(api, session);
   useEffect(() => {
@@ -441,38 +427,33 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, []);
 
   useEffect(() => {
-    const fromQuery = tokenFromLocationSearch();
-    if (fromQuery) persistSessionToken(fromQuery);
-    if (window.location.search.includes("st=")) {
-      const cleanUrl = `${window.location.pathname}${window.location.hash}`;
-      window.history.replaceState(null, "", cleanUrl);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("st")) {
+      url.searchParams.delete("st");
+      window.history.replaceState(null, "", url);
     }
-  }, [persistSessionToken]);
-
-  const refreshSession = useCallback(
-    async (token: string): Promise<void> => {
-      const res = await api.getSession(token);
-      setSession(res.session);
-    },
-    [api]
-  );
+  }, []);
 
   useEffect(() => {
-    if (!sessionToken) return;
-    if (session?.sessionToken === sessionToken) return;
+    if (!sessionToken || session?.sessionToken === sessionToken) return;
+    const token = sessionToken;
+    let cancelled = false;
     setLastError(null);
-    refreshSession(sessionToken)
-      .catch((e) => {
-        if (session) {
-          setLastError(normalizeUiError(e, "Session refresh failed. Keeping current session."));
-          return;
-        }
-        setLastError(normalizeUiError(e, "Session error."));
-        clearPersistedSessionToken();
-        setSessionToken(null);
-        setSession(null);
-      });
-  }, [clearPersistedSessionToken, refreshSession, session, sessionToken]);
+    void api.getSession(token).then(result => {
+      if (!cancelled && activeToken.current === token) setSession(result.session);
+    }).catch(error => {
+      if (cancelled || activeToken.current !== token) return;
+      if (session) {
+        setLastError(normalizeUiError(error, "Session refresh failed. Keeping current session."));
+        return;
+      }
+      setLastError(normalizeUiError(error, "Session error."));
+      clearPersistedSessionToken();
+      changeSessionToken(null);
+      setSession(null);
+    });
+    return () => { cancelled = true; };
+  }, [api, clearPersistedSessionToken, session, sessionToken]);
 
   useEffect(() => {
     if (!session) {
@@ -641,7 +622,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   function onLogout(): void {
     if(session?.userId)void disablePush(api,session).catch(()=>{});
     clearPersistedSessionToken();
-    setSessionToken(null);
+    changeSessionToken(null);
     setSession(null);
     setUnreadChatCount(0);
     setLastError(null);
@@ -668,7 +649,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     try {
       const res = await api.createGuest();
       persistSessionToken(res.session.sessionToken);
-      setSessionToken(res.session.sessionToken);
+      changeSessionToken(res.session.sessionToken);
       setSession(res.session);
     } catch (e) {
       setLastError(normalizeUiError(e, "Auth failed."));
@@ -768,7 +749,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       const preferredAge = Number.isFinite(ageFromRegister) ? ageFromRegister : undefined;
       const nextSession = await autoVerifyAgeForRegisteredSession(res.session, preferredAge);
       persistSessionToken(res.session.sessionToken);
-      setSessionToken(res.session.sessionToken);
+      changeSessionToken(res.session.sessionToken);
       setSession(nextSession);
     } catch (e) {
       setLastError(normalizeUiError(e, "Email verification failed."));
@@ -800,7 +781,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   async function completeLogin(signedInSession: Session, preferredAge?: number): Promise<void> {
     const nextSession = await autoVerifyAgeForRegisteredSession(signedInSession, preferredAge);
     persistSessionToken(signedInSession.sessionToken);
-    setSessionToken(signedInSession.sessionToken);
+    changeSessionToken(signedInSession.sessionToken);
     setSession(nextSession);
     setLoginSequence(n => n + 1);
   }
@@ -955,7 +936,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
 
   const setTabAndRoute = useCallback((tab: TopTab, nextDiscoverScreen?: DiscoverScreen): void => {
     if (FULL_PAGE_TAB_NAV) {
-      const nextUrl = urlForTab(tab, sessionToken);
+      const nextUrl = urlForTab(tab);
       const currentPath = window.location.pathname;
       const currentSlash = currentPath.lastIndexOf("/");
       const currentBase = currentSlash >= 0 ? currentPath.slice(0, currentSlash + 1) : "/";
@@ -1036,10 +1017,24 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, [session?.freePlus]);
   useEffect(() => {
     if (!session) return;
-    const refresh = () => { void api.getSession(session.sessionToken).then(r => setSession(r.session)).catch(e => { if (e?.code === "INVALID_SESSION" || e?.code === "SESSION_NOT_FOUND") onLogout(); }); };
+    const token = session.sessionToken;
+    let cancelled = false;
+    const refresh = () => {
+      void api.getSession(token).then(result => {
+        if (!cancelled && activeToken.current === token) setSession(result.session);
+      }).catch(error => {
+        if (!cancelled && activeToken.current === token && (error?.code === "INVALID_SESSION" || error?.code === "SESSION_NOT_FOUND")) onLogout();
+      });
+    };
     const timer = window.setInterval(refresh, 30_000);
-    window.addEventListener("focus", refresh);window.addEventListener("rd:plus-changed",refresh);
-    return () => { clearInterval(timer); window.removeEventListener("focus", refresh);window.removeEventListener("rd:plus-changed",refresh); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("rd:plus-changed", refresh);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("rd:plus-changed", refresh);
+    };
   }, [api, session?.sessionToken]);
   const topAvatar = topAvatarUrl ?? avatarForSeed(session?.userId ?? session?.sessionToken ?? "guest");
   const mobileFramedShell = isMobile && Boolean(session && session.ageVerified === true);
@@ -1517,7 +1512,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
               </section>
             ) : (
             <Suspense fallback={<section className="rd-card"><div className="rd-card-body">Loading screen...</div></section>}>
-              <LiveContext.Provider value={liveState}><Router
+              <LiveContext.Provider value={liveState}><Router key={session.sessionToken}
                 api={api}
                 session={session}
                 setSession={setSession}

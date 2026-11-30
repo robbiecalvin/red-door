@@ -36,6 +36,11 @@ export async function enablePush(api:Api,session:Session) {
   return subscription;
 }
 export async function disablePush(api:Api,session:Session) {
-  if(!("serviceWorker" in navigator))return;const registration=await navigator.serviceWorker.getRegistration(new URL("./",document.baseURI).href),subscription=await registration?.pushManager.getSubscription();if(!subscription)return;
-  await api.memberRequest(session.sessionToken,"/notifications/push",{endpoint:subscription.endpoint},"DELETE");await subscription.unsubscribe();
+  const subscription = await getPushSubscription();
+  if (!subscription) return;
+  try {
+    await subscription.unsubscribe();
+  } finally {
+    await api.memberRequest(session.sessionToken, "/notifications/push", { endpoint: subscription.endpoint }, "DELETE");
+  }
 }

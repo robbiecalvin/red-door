@@ -1,3 +1,5 @@
+import { readPhotoResponse, readWhileAuthorized } from "./services/authorizedRead";
+import { approximateCoordinate } from "../../shared/locationPrivacy";
 import { erasePrivateInboxUser, installPrivateInboxRoutes } from "./routes/privateInboxRoutes";
 import { configureAdultCatalog } from "./repositories/adultCatalog";
 import { adultProfileFavorites, installAdultLibraryRoutes } from "./routes/adultLibraryRoutes";
@@ -47,7 +49,7 @@ import { createMatchingService, type ServiceError as MatchingError } from "./ser
 import { createPresenceService, type ServiceError as PresenceError } from "./services/presenceService";
 import { createDatingFeedService } from "./services/datingFeedService";
 import { createFavoritesService, type ServiceError as FavoritesError } from "./services/favoritesService";
-import { createMediaService, type ServiceError as MediaError } from "./services/mediaService";
+import { maxSizeBytesFor, createMediaService, type ServiceError as MediaError } from "./services/mediaService";
 import { createProfileService, googlePlayProfileRepository, type ServiceError as ProfileError } from "./services/profileService";
 import { createPublicPostingsService, type ServiceError as PublicPostingsError } from "./services/publicPostingsService";
 import { createReportService } from "./services/reportService";
@@ -667,7 +669,7 @@ async function main(): Promise<void> {
     if (origin !== "" && isOriginAllowed(origin, allowedOrigins)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Session-Token");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Session-Token,X-Explicit-Content-Consent");
     }
     if (req.method === "OPTIONS") {
       return res.status(204).end();
@@ -1093,7 +1095,14 @@ async function main(): Promise<void> {
       const profile = await profileService.adminGetProfile(userId);
       return profile.ok ? profile.value.displayName : undefined;
     },
-    async persist() { await authPersistQueue; if (authPersistenceError) throw new Error("Consent persistence failed."); },
+    async persist() {
+      await authPersistQueue;
+      if (authPersistenceError) {
+        queueAuthStateSave(authService.snapshotState());
+        await authPersistQueue;
+      }
+      if (authPersistenceError) throw new Error("Consent persistence failed.");
+    },
     send: emailSender ? async message => {
       const result = await emailSender.sendMail({ ...message, ...brandedEmail(message.subject, message.text), from: process.env.MARKETING_FROM?.trim() });
       if (!result.accepted.length) throw new Error("SMTP did not accept the message.");
@@ -1472,29 +1481,43 @@ async function main(): Promise<void> {
     const expires = Number(req.query.expires);
     const signature = String(req.query.signature ?? "");
     if (!owner || !user || !user.ageVerified || user.bannedAtMs || owner.bannedAtMs || !validAlbumAccess(jwtSecret!, owner.id, viewer, req.params.mediaId, expires, signature) || blockService.isBlocked(`user:${owner.id}`, `user:${viewer}`) || (owner.id !== viewer && !owner.plusData?.albumSharedWith?.includes(viewer)) || !owner.plusData?.privateMediaIds?.includes(req.params.mediaId)) return res.status(403).end();
-    if (playMediaReview) {
-      const session = authService.getSession(getSessionToken(req) ?? "");
-      if (!session.ok || session.value.userId !== viewer || !session.value.ageVerified) return res.status(403).end();
-      const bytes = await playMediaReview.readApprovedPhoto(req.params.mediaId, owner.id, "private-album");
-      const latestOwner = authService.getUser(owner.id);
+    function accessStillAllowed() {
+      const latestOwner = authService.getUser(req.params.userId);
       const latestViewer = authService.getUser(viewer);
-      if (!bytes || !latestOwner || latestOwner.bannedAtMs || !latestViewer?.ageVerified || latestViewer.bannedAtMs ||
-          expires <= Date.now() || blockService.isBlocked(`user:${owner.id}`, `user:${viewer}`) ||
+      if (!latestOwner || latestOwner.bannedAtMs || !latestViewer?.ageVerified || latestViewer.bannedAtMs ||
+          expires <= Date.now() || blockService.isBlocked(`user:${req.params.userId}`, `user:${viewer}`) ||
           !latestOwner.plusData?.privateMediaIds?.includes(req.params.mediaId) ||
-          (owner.id !== viewer && !latestOwner.plusData?.albumSharedWith?.includes(viewer))) return res.status(404).end();
+          (req.params.userId !== viewer && !latestOwner.plusData?.albumSharedWith?.includes(viewer))) return false;
+      if (!playMediaReview) return true;
+      const session = authService.getSession(getSessionToken(req) ?? "");
+      return session.ok && session.value.userId === viewer && session.value.ageVerified;
+    }
+    if (playMediaReview) {
+      if (!accessStillAllowed()) return res.status(403).end();
+      const bytes = await readWhileAuthorized(
+        () => playMediaReview.readApprovedPhoto(req.params.mediaId, owner.id, "private-album"), accessStillAllowed
+      );
+      if (!bytes || !accessStillAllowed()) return res.status(404).end();
       return res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" })
         .type("image/jpeg").send(bytes);
     }
     const media = await mediaRepo.getById(req.params.mediaId);
-    if (!media || media.kind !== "photo_private" || media.userId !== owner.id) return res.status(404).end();
-    res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
-    if (mediaStorageMode === "s3") {
-      const url = await mediaStorage.presignGetObject({ bucket: s3Bucket, key: media.objectKey, expiresInSeconds: Math.max(1, Math.floor((expires - Date.now()) / 1000)) });
-      return res.redirect(url);
-    }
-    const object = mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(media.objectKey) : await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);
-    if (!object) return res.status(404).end();
-    res.setHeader("Content-Type", object.mimeType); return res.send(object.data);
+    if (!media || media.kind !== "photo_private" || media.userId !== owner.id || !accessStillAllowed()) return res.status(404).end();
+    res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" });
+    const object = await readWhileAuthorized(async () => {
+      if (mediaStorageMode === "s3") {
+        const url = await mediaStorage.presignGetObject({ bucket: s3Bucket, key: media.objectKey, expiresInSeconds: 30 });
+        if (!accessStillAllowed()) return null;
+        const remote = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) }).catch(() => null);
+        if (!remote?.ok) return null;
+        const bytes = await readPhotoResponse(remote, accessStillAllowed, maxSizeBytesFor("photo_private"));
+        return bytes ? { data: bytes, mimeType: media.mimeType } : null;
+      }
+      return mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(media.objectKey)
+        : await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);
+    }, accessStillAllowed);
+    if (!object || !accessStillAllowed()) return res.status(404).end();
+    return res.type(object.mimeType).send(object.data);
   });
   const checkoutInProgress = new Set<string>();
   const checkoutHandler:express.RequestHandler = async (req,res) => {
@@ -1543,8 +1566,12 @@ async function main(): Promise<void> {
       if (priorCheckoutId) {
         const prior = await stripeRequest(`checkout/sessions/${encodeURIComponent(priorCheckoutId)}`);
         if (prior.status === "open") {
-          if ((prior.metadata?.membershipProgram ?? "standard") === (founder ? "founder" : referral ? "priority-referral" : "standard") &&
-            (!referral || actor.user.plusData?.priorityReferralOwnerId === referralOwnerId)) return res.json({ url: prior.url });
+          const sameFlow = deferred
+            ? prior.mode === "setup" && prior.metadata?.flow === "launch-renewal"
+            : prior.mode === "subscription" &&
+              (prior.metadata?.membershipProgram ?? "standard") === (founder ? "founder" : referral ? "priority-referral" : "standard") &&
+              (!referral || actor.user.plusData?.priorityReferralOwnerId === referralOwnerId);
+          if (sameFlow && prior.client_reference_id === actor.user.id && prior.url) return res.json({ url: prior.url });
           await stripeRequest(`checkout/sessions/${encodeURIComponent(prior.id)}/expire`, new URLSearchParams());
         }
         if (prior.status === "complete" && !actor.user.plusData?.stripeSubscriptionId && !actor.user.plusData?.stripeScheduleId) return res.status(409).json({ message: "Payment is being confirmed. Refresh your subscription status shortly." });
@@ -1638,7 +1665,9 @@ async function main(): Promise<void> {
   app.post("/auth/google/challenge", (_req, res) => {
     res.set("Cache-Control", "no-store");
     if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
-    return res.json(googleSignIn.challenge());
+    const challenge = googleSignIn.challenge();
+    if (!challenge) return res.status(429).json({ message: "Sign-in is busy. Try again shortly." });
+    return res.json(challenge);
   });
 
   app.post("/auth/google", async (req, res) => {
@@ -1777,15 +1806,13 @@ async function main(): Promise<void> {
   app.post("/early-access/signup", async (req, res) => {
     const result = await earlyAccessService.registerInterest((req.body as any)?.name, (req.body as any)?.email);
     if (!result.ok) return sendError(res, result.error);
-    if (earlyAccessWebhook.isEnabled() && result.value.existing !== true) {
-      try {
-        await earlyAccessWebhook.notifySignup(result.value);
-      } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : String(e);
-        console.error(`[Badehaus X] Failed to sync early access signup to Google Sheets: ${message}`);
-      }
+    if (earlyAccessWebhook.isEnabled() && !result.value.existing) {
+      void earlyAccessWebhook.notifySignup(result.value).catch(() => {
+        console.error("[Badehaus X] Failed to sync early access signup to Google Sheets.");
+      });
     }
-    return res.status(200).json({ signup: result.value });
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({ accepted: true });
   });
 
   app.post("/early-access/validate", async (req, res) => {
@@ -1804,7 +1831,7 @@ async function main(): Promise<void> {
     if (!result.ok) return sendError(res, result.error);
     const media = (await playMediaReview?.profileMediaByOwner())?.get(result.value.userId);
     const profile = enrichProfile({ ...result.value, ...media });
-    const favorites = googlePlayEdition ? [] : await adultProfileFavorites(communityRepository, authService.getUser(profile.userId)?.plusData?.adultVideoFavorites, bulkCatalogPage).catch(() => []);
+    const favorites = googlePlayEdition || req.get("x-explicit-content-consent") !== "show" ? [] : await adultProfileFavorites(communityRepository, authService.getUser(profile.userId)?.plusData?.adultVideoFavorites, bulkCatalogPage).catch(() => []);
     return res.status(200).json({ profile: favorites.length ? { ...profile, adultVideoFavorites: favorites } : profile });
   });
 
@@ -1822,7 +1849,7 @@ async function main(): Promise<void> {
     const media = (await playMediaReview?.profileMediaByOwner())?.get(userId);
     const signedInAdult = viewer.ok && Boolean(viewer.value.userId) && viewer.value.ageVerified;
     const profile = enrichProfile({ ...result.value, ...media }, signedInAdult);
-    const favorites = !googlePlayEdition && signedInAdult
+    const favorites = !googlePlayEdition && signedInAdult && req.get("x-explicit-content-consent") === "show"
       ? await adultProfileFavorites(communityRepository, target?.plusData?.adultVideoFavorites, bulkCatalogPage).catch(() => []) : [];
     return res.status(200).json({ profile: favorites.length ? { ...profile, adultVideoFavorites: favorites } : profile });
   });
@@ -2237,9 +2264,14 @@ async function main(): Promise<void> {
   });
 
   app.get("/cruise-spots/:spotId/check-ins", (req, res) => {
-    const result = cruisingSpotsService.listCheckIns((req.params as any)?.spotId);
+    const actor = authService.getSession(getSessionToken(req) ?? "");
+    if (!actor.ok) return sendError(res, actor.error);
+    if (!actor.value.ageVerified) return sendError(res, { code: "AGE_GATE_REQUIRED", message: "You must be 18 or older." });
+    const result = cruisingSpotsService.listCheckIns(req.params.spotId);
     if (!result.ok) return sendError(res, result.error);
-    return res.status(200).json({ checkIns: result.value });
+    const key = sessionKeyFromSession(domainSession(actor.value));
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({ checkIns: result.value.filter(row => !blockService.isBlocked(key, row.actorKey)) });
   });
 
   app.post("/cruise-spots/:spotId/action", (req, res) => {
@@ -2323,9 +2355,12 @@ async function main(): Promise<void> {
     const userType = (req.body as any)?.userType;
     const tier = (req.body as any)?.tier;
     const role = (req.body as any)?.role;
-    const result = authService.adminCreateUser(email, password, phoneE164, userType, tier, role);
+    const result = authService.adminCreateUser(email, password, phoneE164, userType, tier, role, { requireEmailVerification: true });
     if (!result.ok) return sendError(res, result.error);
-    return res.status(201).json({ user: result.value });
+    const { id, email: createdEmail, userType: createdType, tier: createdTier, role: createdRole,
+      ageVerified, emailVerified, createdAtMs } = result.value;
+    return res.status(201).json({ user: { id, email: createdEmail, userType: createdType, tier: createdTier,
+      role: createdRole, ageVerified, emailVerified, createdAtMs } });
   });
 
   app.get("/admin/cruise-spots", (req, res) => {
@@ -2531,13 +2566,17 @@ async function main(): Promise<void> {
       }
       if (type === "call_signal") return Boolean(data && !isPlayRestrictedChatPeer(data.fromKey) && !isPlayRestrictedChatPeer(data.toKey) && (data.fromKey === actor || data.toKey === actor) && !blockService.isBlocked(data.fromKey, data.toKey));
       if (type === "presence_update") return typeof data?.key === "string" && auth.mode !== "date" && !(googlePlayEdition && isAnonymousIdentity(data.key)) && !hiddenPresence(data.key) && !blockService.isBlocked(actor, data.key);
-      if(type === "presence_removed")return typeof data?.key==="string" && auth.mode!=="date";
+      if (type === "presence_removed") return typeof data?.key === "string" && auth.mode !== "date" &&
+        (data.viewerKey === undefined || data.viewerKey === actor);
       if(type === "chat_read")return Boolean(data && !isPlayRestrictedChatPeer(data.actorKey) && !isPlayRestrictedChatPeer(data.otherKey) && (data.actorKey===actor || data.otherKey===actor) && !blockService.isBlocked(data.actorKey,data.otherKey));
       return false;
     }
   });
 
-  const scheduledDiscoveryTimer = setInterval(() => refreshScheduledDiscovery(), 5_000);
+  const scheduledDiscoveryTimer = setInterval(() => {
+    refreshScheduledDiscovery();
+    cruisingSpotsService.pruneExpiredCheckIns();
+  }, 5_000);
   scheduledDiscoveryTimer.unref();
 
   const autoReplyTimer = setInterval(() => {
@@ -2559,7 +2598,7 @@ async function main(): Promise<void> {
   // Standalone release: the preserved bridge module is deliberately not registered.
   app.use(["/md", "/integrations/md", "/api/md", "/api/integrations/md"], (_req, res) => res.status(404).json({ code: "FEATURE_DISABLED", message: "This feature is unavailable in the standalone release." }));
   installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>!authPersistenceError&&!chatPersistenceError&&!safetyPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
-  const shutdownLive = installLiveRoutes(app, {
+  const live = installLiveRoutes(app, {
     disabled: googlePlayEdition,
     session: (req, res) => plusUser(req, res)?.session ?? null,
     admin: requireAdminSession,
@@ -2641,7 +2680,11 @@ async function main(): Promise<void> {
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
     const { lat, lng, status } = req.body as any;
-    const result = presenceService.updatePresence(domainSession(sessionResult.value), { lat, lng, status });
+    const result = presenceService.updatePresence(domainSession(sessionResult.value), {
+      lat: typeof lat === "number" && Math.abs(lat) <= 90 ? approximateCoordinate(lat) : lat,
+      lng: typeof lng === "number" && Math.abs(lng) <= 180 ? approximateCoordinate(lng) : lng,
+      status
+    });
     if (!result.ok) return sendError(res, result.error);
     const user = sessionResult.value.userId ? authService.getUser(sessionResult.value.userId) : undefined;
     const key = result.value.key;
@@ -2659,8 +2702,11 @@ async function main(): Promise<void> {
     const token = getSessionToken(req);
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
+    const allProfiles = await profileRepo.listAll();
+    const currentSession = authService.getSession(token ?? "");
+    if (!currentSession.ok) return sendError(res, currentSession.error);
     const banned = bannedUserIds();
-    const viewerKey=sessionKeyFromSession(domainSession(sessionResult.value));
+    const viewerKey=sessionKeyFromSession(domainSession(currentSession.value));
     const now = Date.now();
     // The authenticated presence poll also signals guest activity without GPS.
     if (!googlePlayEdition && sessionResult.value.userType === "guest" && sessionResult.value.ageVerified) {
@@ -2682,7 +2728,6 @@ async function main(): Promise<void> {
     });
     
     // Get users with travel mode enabled
-    const allProfiles = await profileRepo.listAll();
     const travelModeUsers = allProfiles.flatMap(profile => {
       const key = `user:${profile.userId}`;
       if (banned.has(profile.userId) || hiddenPresence(key) || blockService.isBlocked(viewerKey, key)) return [];
@@ -2691,7 +2736,7 @@ async function main(): Promise<void> {
       const point = schedule?.length ? scheduled : profile.travelMode?.enabled ? profile.travelMode : undefined;
       if (!point || point.lat === undefined || point.lng === undefined) return [];
       return [{
-        key, userType: "registered" as const, userId: profile.userId, lat: point.lat, lng: point.lng,
+        key, userType: "registered" as const, userId: profile.userId, lat: approximateCoordinate(point.lat), lng: approximateCoordinate(point.lng),
         status: scheduled ? `Around ${scheduled.area}` : "Travel mode",
         updatedAtMs: scheduled ? Date.now() : profile.updatedAtMs,
       }];
@@ -2833,7 +2878,16 @@ async function main(): Promise<void> {
     const result = chatService.listMessages(domainSession(sessionResult.value), chatKind as any, otherKey as any);
     if (!result.ok) return sendError(res, result.error);
     const approved = result.value.some(message => message.media) ? await playMediaReview?.approvedPhotos("chat-photo") : undefined;
-    return res.status(200).json({ messages: result.value.map(message => chatMessageForEdition(message, approved)) });
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({ messages: result.value.map(message => {
+      if (message.toKey.startsWith("spot:") && message.fromKey.startsWith("session:") &&
+          !/^session:[a-f0-9]{64}$/.test(message.fromKey)) {
+        const { media: legacyMedia, ...safe } = message;
+        return chatMessageForEdition({ ...safe, fromKey: `session:${publicGuestId(message.fromKey.slice(8))}`,
+          text: safe.text || "Attachment unavailable" }, approved);
+      }
+      return chatMessageForEdition(message, approved);
+    }) });
   });
 
   app.get("/chat/threads", async (req, res) => {
@@ -3055,6 +3109,18 @@ async function main(): Promise<void> {
     const { targetKey } = req.body as any;
     const result = blockService.block(domainSession(sessionResult.value), targetKey);
     if (!result.ok) return sendError(res, result.error);
+    const { blockerKey, blockedKey } = result.value;
+    safeBroadcast(gateway.broadcast, "presence_removed", { key: blockedKey, viewerKey: blockerKey, hideProfile: true });
+    safeBroadcast(gateway.broadcast, "presence_removed", { key: blockerKey, viewerKey: blockedKey, hideProfile: true });
+    const blockerId = sessionResult.value.userId;
+    if (blockerId && result.value.blockedKey.startsWith("user:")) {
+      try {
+        await live.revokeBlockedViewers(blockerId, result.value.blockedKey.slice(5));
+      } catch {
+        await safetyPersistence;
+        return res.status(503).json({ message: "Unable to confirm live broadcast closure. Please retry." });
+      }
+    }
     await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ block: result.value });
   });
@@ -3231,7 +3297,7 @@ async function main(): Promise<void> {
     stopGrowth();
     clearInterval(autoReplyTimer);
     clearInterval(scheduledDiscoveryTimer);
-    await Promise.allSettled([authPersistQueue, chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, favoritesPersistence, communityRepository.flush(), shutdownLive(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
+    await Promise.allSettled([authPersistQueue, chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, favoritesPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
     if (postgresPool) {
       await postgresPool.end();
     }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { OAuth2Client } from "google-auth-library";
 import type { GoogleIdentity } from "./authService";
 
+const maxOutstandingChallenges = 10_000;
 const challengeLifetimeMs = 15 * 60 * 1000;
 
 export function createGoogleSignIn(clientId: string) {
@@ -12,8 +13,10 @@ export function createGoogleSignIn(clientId: string) {
     challenge() {
       const now = Date.now();
       for (const [nonce, expiresAt] of challenges) {
-        if (expiresAt <= now) challenges.delete(nonce);
+        if (expiresAt > now) break;
+        challenges.delete(nonce);
       }
+      if (challenges.size >= maxOutstandingChallenges) return null;
       const nonce = randomUUID();
       challenges.set(nonce, now + challengeLifetimeMs);
       return { clientId, nonce };

@@ -1,3 +1,4 @@
+import { approximateCoordinate } from "../../../shared/locationPrivacy";
 import { parseProfileDetails } from "../../../shared/profileDetails";
 import type { Pool } from "pg";
 
@@ -21,8 +22,8 @@ function parseTravelMode(value: unknown): Profile["travelMode"] {
   if (typeof value !== "object" || value === null) return undefined;
   const raw = value as Record<string, unknown>;
   const enabled = raw.enabled === true;
-  const lat = typeof raw.lat === "number" ? raw.lat : undefined;
-  const lng = typeof raw.lng === "number" ? raw.lng : undefined;
+  const lat = enabled && typeof raw.lat === "number" ? approximateCoordinate(raw.lat) : undefined;
+  const lng = enabled && typeof raw.lng === "number" ? approximateCoordinate(raw.lng) : undefined;
   return { enabled, lat, lng };
 }
 
@@ -96,7 +97,7 @@ export function createPostgresProfileRepository(pool: Pool): ProfileRepository {
           profile.bio,
           JSON.stringify(profile.stats ?? {}),
           profile.discreetMode === true,
-          profile.travelMode ? JSON.stringify(profile.travelMode) : null,
+          profile.travelMode ? JSON.stringify(parseTravelMode(profile.travelMode)) : null,
           profile.mainPhotoMediaId ?? null,
           JSON.stringify(profile.galleryMediaIds ?? []),
           profile.videoMediaId ?? null,

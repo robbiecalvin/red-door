@@ -1,0 +1,38 @@
+import express from "express";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { createInMemoryProfileRepository } from "../backend/src/repositories/inMemoryProfileRepository";
+import { installCustomerImportRoutes } from "../backend/src/routes/customerImportRoutes";
+import { createAuthService, type Session } from "../backend/src/services/authService";
+import { createProfileService } from "../backend/src/services/profileService";
+
+it("stores approximate imported schedules and does not activate member travel mode", async () => {
+  const auth = createAuthService({ jwtSecret: "import-fixture", initialState: { users: [], sessions: [] } });
+  const repo = createInMemoryProfileRepository();
+  const app = express();
+  app.use(express.json());
+  installCustomerImportRoutes(app, { auth, profiles: createProfileService({ repo }),
+    admin: () => ({ role: "admin" } as Session), persist: async () => {} });
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const email = "phase01-import@example.com";
+    const schedule = JSON.stringify([{ area: "Fixture", start: "08:00", end: "10:00",
+      approx_latitude: 49.282734, approx_longitude: -123.120735 }]);
+    const csv = [
+      "email,display_name,age,hide_location,location_consent_at,online_hours_per_day,scheduled_locations_json,approx_latitude,approx_longitude",
+      `${email},Fixture import,27,false,2026-11-01T00:00:00Z,2,"${schedule.replace(/"/g, '""')}",49.234567,-123.234567`
+    ].join("\n");
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/admin/customer-import/apply`, {
+      method: "POST", headers: { "content-type": "application/json", connection: "close" }, body: JSON.stringify({ csv })
+    });
+    expect(await response.json()).toMatchObject({ results: [{ status: "imported" }] });
+    const imported = auth.snapshotState().users.find(row => row.email === email);
+    expect(imported?.plusData?.customerImport?.scheduledLocations).toMatchObject([{ area: "Fixture", lat: 49.28, lng: -123.12 }]);
+    const profile = await repo.getByUserId(imported!.id);
+    expect(profile).toMatchObject({ displayName: "Fixture import" });
+    expect(profile?.travelMode).toBeUndefined();
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});

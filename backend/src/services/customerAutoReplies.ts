@@ -172,9 +172,9 @@ export function createCustomerAutoReplies(
         return [...ready].sort((a, b) => a.dueAt - b.dueAt || (a.sequence ?? 0) - (b.sequence ?? 0));
       });
       for (const job of due) {
+        const progress = await repository.readSetting<Record<string, ReplyProgress>>("customerAutoReplyWindow");
         const recipient = auth.getUser(job.recipientId);
         const sender = auth.getUser(job.fromKey.slice(5));
-        const progress = await repository.readSetting<Record<string, ReplyProgress>>("customerAutoReplyWindow");
         const reply = now() <= job.expiresAt && recipient && !recipient.bannedAtMs && sender?.emailVerified && !sender.bannedAtMs &&
           !progress?.[job.key]?.stopped && recipient.plusData?.customerImport?.autoReplies &&
           (job.intent !== "rightNow" || visibleOnSchedule(recipient.id))

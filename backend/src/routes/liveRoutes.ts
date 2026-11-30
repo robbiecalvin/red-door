@@ -19,6 +19,7 @@ type Broadcast = {
   ending: boolean;
   created: boolean;
   viewers: Map<string, Admission>;
+  issuedViewers: Set<string>;
 };
 
 export function installLiveRoutes(app: Express, deps: {
@@ -39,7 +40,7 @@ export function installLiveRoutes(app: Express, deps: {
   const enabled = !deps.disabled && process.env.LIVE_BETA_ENABLED === "true" && secureUrl && key && secret;
   if (!enabled || !url || !key || !secret) {
     app.get("/live", (_req, res) => res.set("Cache-Control", "no-store").json({ enabled: false, broadcasts: [] }));
-    return async () => {};
+    return { shutdown: async () => {}, revokeBlockedViewers: async (_a: string, _b: string) => {} };
   }
   const provider = new RoomServiceClient(url.replace(/^ws/, "http"), key, secret, { requestTimeout: 5 });
   const broadcasts = new Map<string, Broadcast>();
@@ -156,7 +157,7 @@ export function installLiveRoutes(app: Express, deps: {
     const item: Broadcast = {
       id: prefix + randomUUID(), hostId: user.userId, sessionToken: user.sessionToken,
       expiresAt: now + broadcastLimitMs, pendingUntil: now + connectionGraceMs,
-      live: false, ending: false, created: false, viewers: new Map()
+      live: false, ending: false, created: false, viewers: new Map(), issuedViewers: new Set()
     };
     broadcasts.set(item.id, item);
     try {
@@ -171,12 +172,19 @@ export function installLiveRoutes(app: Express, deps: {
   }));
   app.post("/live/:id/watch", wrap(async (req, res, user) => {
     const item = broadcasts.get(req.params.id);
-    if (!item || !visible(item, user.userId) || item.hostId === user.userId) throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
+    if (!item || !visible(item, user.userId) || !deps.eligible(user.userId, user.sessionToken) || item.hostId === user.userId) throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
     if (!item.viewers.has(user.userId) && item.viewers.size >= viewerLimit) {
       throw new MemberError("LIVE_CAPACITY", "This broadcast is full. Try again shortly.", 429);
     }
     item.viewers.set(user.userId, { sessionToken: user.sessionToken, holdUntil: Date.now() + connectionGraceMs });
-    return res.json(await credentials(item, user.userId, false));
+    const access = await credentials(item, user.userId, false);
+    if (!visible(item, user.userId) || !deps.eligible(user.userId, user.sessionToken) ||
+        item.viewers.get(user.userId)?.sessionToken !== user.sessionToken) {
+      item.viewers.delete(user.userId);
+      throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
+    }
+    item.issuedViewers.add(user.userId);
+    return res.json(access);
   }));
   app.delete("/live/:id", wrap(async (req, res, user) => {
     const item = broadcasts.get(req.params.id);
@@ -195,8 +203,20 @@ export function installLiveRoutes(app: Express, deps: {
     if (!item || !visible(item, user.userId) || item.hostId === user.userId) throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
     return res.status(201).json({ reportId: await deps.report(user, item.id, item.hostId, text(req.body?.reason, 500, "Report reason")) });
   }));
-  return async () => {
-    clearInterval(timer);
-    await Promise.allSettled([...broadcasts.values()].map(stop));
+  return {
+    async revokeBlockedViewers(a: string, b: string) {
+      await Promise.all([...broadcasts.values()].flatMap(item => {
+        const viewer = item.hostId === a ? b : item.hostId === b ? a : undefined;
+        if (!viewer) return [];
+        item.viewers.delete(viewer);
+        if (!item.issuedViewers.has(viewer)) return [];
+        // A signed credential can outlive admission. Close this room and require a fresh room ID.
+        return [stop(item)];
+      }));
+    },
+    async shutdown() {
+      clearInterval(timer);
+      await Promise.allSettled([...broadcasts.values()].map(stop));
+    }
   };
 }

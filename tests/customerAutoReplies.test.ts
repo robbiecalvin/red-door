@@ -66,3 +66,51 @@ test("imported customers can follow up on a plan and stop after twelve incoming 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("rechecks the recipient after reading queued reply state", async () => {
+  const auth = createAuthService({ jwtSecret: "automatic-reply-test", initialState: { users: [], sessions: [] } });
+  const sender = auth.adminCreateUser("queued-sender@example.com", "Sender-test123!", null, "registered", "premium", "user");
+  const recipient = auth.adminCreateUser("queued-recipient@example.com", "Recipient-test123!", null, "registered", "free", "user", {
+    data: { customerImport: { sourceId: "import-2", completed: true, autoReplies: true, city: "Vancouver" } }
+  });
+  if (!sender.ok || !recipient.ok) throw new Error("Unable to create test members.");
+
+  const directory = await mkdtemp(join(tmpdir(), "queued-customer-reply-"));
+  try {
+    const repository = await createCommunityRepository(null, join(directory, "community.json"));
+    let now = 10_000;
+    let withdrawDuringRead = false;
+    const chat = createChatService({ nowMs: () => now });
+    const worker = createCustomerAutoReplies(auth, chat, {
+      ...repository,
+      async readSetting<T>(key: string) {
+        const value = await repository.readSetting<T>(key);
+        if (withdrawDuringRead && key === "customerAutoReplyWindow") {
+          const user = auth.getUser(recipient.value.id)!;
+          const settings = user.plusData?.customerImport;
+          if (!settings) throw new Error("Expected fixture import settings");
+          auth.updatePlus(user.id, { plusData: { ...user.plusData, customerImport: { ...settings, autoReplies: false } } });
+        }
+        return value;
+      }
+    }, { now: () => now, random: () => 0 });
+    const sent = chat.sendMessage({
+      sessionToken: "sender", userId: sender.value.id, userType: "subscriber", ageVerified: true, mode: "cruise", tier: "premium"
+    }, { toKey: `user:${recipient.value.id}`, text: "Hello", chatKind: "cruise" });
+    if (!sent.ok) throw new Error(sent.error.message);
+    await worker.schedule(sent.value);
+
+    const deliver = jest.fn();
+    const markRead = jest.fn();
+    now += 15_000;
+    await worker.drain(deliver, markRead);
+    expect(markRead).toHaveBeenCalledTimes(1);
+    now += 5_000;
+    withdrawDuringRead = true;
+    await worker.drain(deliver, markRead);
+    expect(auth.getUser(recipient.value.id)?.plusData?.customerImport?.autoReplies).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
