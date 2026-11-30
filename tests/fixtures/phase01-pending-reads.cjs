@@ -26,7 +26,13 @@ const targets = {
 Module._load = function (request, ...args) {
   const source = load.call(this, request, ...args);
   if (request.endsWith("/services/googleSignIn")) return {
-    ...source, createGoogleSignIn: () => ({ challenge: () => null })
+    ...source, createGoogleSignIn: () => ({
+      challenge: () => null,
+      async verify(credential) {
+        if (credential === "fixture-outage") throw new Error("Synthetic private provider detail.");
+        return null;
+      }
+    })
   };
   if (request.endsWith("/repositories/communityRepository")) return {
     ...source, async createCommunityRepository(...params) {

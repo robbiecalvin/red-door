@@ -89,3 +89,9 @@ The two outstanding production conditions still apply. Keep Live disabled on unv
 CR-P02-005 removes the duplicate verification-attempt cache and uses authoritative attempt state after reconciliation. CR-P02-006 keeps auth-backed requests gated until storage recovery completes. Local PostgreSQL HTTP tests verified these changes. The correction remains at the independent review gate.
 
 CR-P02-007 confirms that B006 and B039 remain production release blockers. Synthetic coarsening and migration evidence verifies local behavior. Production compliance requires evidence from an authorized production process. The hosted LiveKit revocation condition also remains open.
+
+## Phase 03 local implementation
+
+B028 and B031 were reverified against their existing regression coverage. Phase 03 also covers expired sessions, Google failures, password-reset durability, revoked sockets and automated-reply erasure. The coordinator and deletion regressions passed against disposable PostgreSQL. The hosted LiveKit condition and the authorized and verified legacy privacy migration and backup condition remain open. Mandatory privacy requirements continue to gate production release.
+
+[Phase 03 implementation report](../phase-03-hardening-report.md)

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createCommunityRepository } from "../backend/src/repositories/communityRepository";
 import { createAuthService } from "../backend/src/services/authService";
 import { createChatService, type ChatMessage } from "../backend/src/services/chatService";
-import { createCustomerAutoReplies } from "../backend/src/services/customerAutoReplies";
+import { createCustomerAutoReplies, eraseCustomerAutoReplyData } from "../backend/src/services/customerAutoReplies";
 
 test("imported customers can follow up on a plan and stop after twelve incoming messages", async () => {
   const dir = await mkdtemp(join(tmpdir(), "customer-auto-replies-"));
@@ -113,4 +113,23 @@ test("rechecks the recipient after reading queued reply state", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("deletion removes reply data for either participant and preserves unrelated work", () => {
+  const received = "cruise::user:peer::user:target:target";
+  const sent = "cruise::user:peer::user:target:peer";
+  const unrelated = "cruise::user:other::user:target-similar:other";
+  const settings = {
+    customerAutoReplyQueue: [
+      { key: received, fromKey: "user:peer", recipientId: "target" },
+      { key: sent, fromKey: "user:target", recipientId: "peer" },
+      { key: unrelated, fromKey: "user:target-similar", recipientId: "other" }
+    ],
+    customerAutoReplyWindow: { [received]: {}, [sent]: {}, [unrelated]: {} },
+    customerAutoReplyIntents: { [received]: [], [sent]: [], [unrelated]: [] }
+  };
+  eraseCustomerAutoReplyData(settings, "target");
+  expect(settings.customerAutoReplyQueue.map(job => job.key)).toEqual([unrelated]);
+  expect(Object.keys(settings.customerAutoReplyWindow)).toEqual([unrelated]);
+  expect(Object.keys(settings.customerAutoReplyIntents)).toEqual([unrelated]);
 });

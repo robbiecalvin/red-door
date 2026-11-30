@@ -62,9 +62,14 @@ export function GoogleSignInButton({ api, register = false, disabled, onCredenti
     let resizeObserver: ResizeObserver | undefined;
 
     async function renderButton() {
-      const challenge = await api.getGoogleSignInChallenge().catch(() => null);
-      if (!active || !challenge || !host) return;
+      if (!host) return;
       try {
+        const challenge = await api.getGoogleSignInChallenge();
+        if (!active) return;
+        if (!challenge) {
+          setStatus("hidden");
+          return;
+        }
         const google = await loadGoogleIdentity();
         if (!active) return;
         google.initialize({

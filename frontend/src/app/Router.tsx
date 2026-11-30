@@ -6249,6 +6249,7 @@ function SettingsPanel({
     userId: string;
     displayName: string;
     position: { lat: number; lng: number };
+    createdUserId?: string;
   } | null>(null);
 
   async function refreshAdmin(): Promise<void> {
@@ -6413,6 +6414,7 @@ function SettingsPanel({
   }
 
   async function adminCreateUserAndProfile(): Promise<void> {
+    if (adminPendingUserPlacement) return;
     if (!adminCreateUserEmail.trim() || !adminCreateUserPassword.trim() || !adminCreateProfileDisplayName.trim()) {
       setAdminStatus("Email, password, and display name are required.");
       return;
@@ -6463,19 +6465,23 @@ function SettingsPanel({
     setAdminStatus("Creating user and profile...");
     
     try {
-      // Create the user
-      const userResult = await api.adminCreateUser(session.sessionToken, {
-        email: adminCreateUserEmail.trim(),
-        password: adminCreateUserPassword.trim(),
-        phoneE164: adminCreateUserPhone.trim() || undefined,
-        userType: adminCreateUserType,
-        tier: adminCreateUserTier,
-        role: adminCreateUserRole
-      });
-      
-      const userId = userResult.user.id;
-      setAdminCreatedUserId(userId);
-      
+      let userId = adminPendingUserPlacement.createdUserId;
+      if (!userId) {
+        const userResult = await api.adminCreateUser(session.sessionToken, {
+          email: adminCreateUserEmail.trim(),
+          password: adminCreateUserPassword.trim(),
+          phoneE164: adminCreateUserPhone.trim() || undefined,
+          userType: adminCreateUserType,
+          tier: adminCreateUserTier,
+          role: adminCreateUserRole
+        });
+        userId = userResult.user.id;
+        const createdUserId = userId;
+        setAdminPendingUserPlacement(current => current?.userId === adminPendingUserPlacement.userId
+          ? { ...current, createdUserId } : current);
+        setAdminCreatedUserId(userId);
+      }
+
       // Upload photos if provided
       let mainPhotoMediaId: string | undefined;
       let galleryMediaIds: string[] = [];
@@ -6939,7 +6945,7 @@ function SettingsPanel({
                 <button
                   type="button"
                   style={buttonSecondary(adminBusy)}
-                  disabled={adminBusy}
+                  disabled={adminBusy || Boolean(adminPendingUserPlacement)}
                   onClick={() => void adminCreateUserAndProfile()}
                 >
                   CREATE USER & POSITION ON MAP

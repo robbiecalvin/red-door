@@ -129,7 +129,12 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
     if (!auth) return null;
     if (!auth.sessionToken) return null;
     const current = deps.authService.getSession(auth.sessionToken);
-    if (!current.ok) { authBySocket.delete(ws); closePolicy(ws); return null; }
+    if (!current.ok) {
+      authBySocket.delete(ws);
+      sendError(ws, current.error);
+      closePolicy(ws);
+      return null;
+    }
     const refreshed = { ...auth, ...current.value };
     authBySocket.set(ws, refreshed); return refreshed;
   }

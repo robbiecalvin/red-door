@@ -1467,6 +1467,18 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect(fs.existsSync(file(rows.find(row => row.name === "reported")!.id))).toBe(true);
   });
 
+  it("uses distinct safe error contracts for rejected Google credentials and provider failure", async () => {
+    for (const route of ["/auth/google", "/auth/google/register"]) {
+      const fixture = { nonce: "fixture", age: 25, ageDeclaration: true };
+      expect(await request(route, { ...fixture, credential: "fixture-rejected" }, undefined, "POST", 401)).toEqual({
+        code: "INVALID_GOOGLE_CREDENTIAL", message: "Google sign-in could not be verified. Please try again."
+      });
+      expect(await request(route, { ...fixture, credential: "fixture-outage" }, undefined, "POST", 503)).toEqual({
+        code: "SERVICE_UNAVAILABLE", message: "Google sign-in is temporarily unavailable. Please try again."
+      });
+    }
+  });
+
   it("confirms Play account deletion by email and removes account data while keeping held evidence", async () => {
     backend.kill("SIGTERM");
     await once(backend, "exit");

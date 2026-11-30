@@ -397,8 +397,16 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   const [ageYears, setAgeYears] = useState<string>("");
   const [ageDeclared, setAgeDeclared] = useState(false);
   const [profileSetupDraft, setProfileSetupDraft] = useState<ProfileSetupDraft>(() => emptyProfileSetupDraft());
-  const [profileSetupRequired, setProfileSetupRequired] = useState<boolean>(false);
-  const [profileSetupChecking, setProfileSetupChecking] = useState<boolean>(false);
+  const [profileSetup, setProfileSetup] = useState<{ token: string; status: "checking" | "required" | "ready" | "failed" } | null>(null);
+  const [profileCheckAttempt, setProfileCheckAttempt] = useState(0);
+  const profileSetupToken = session?.ageVerified && session.userType !== "guest" ? session.sessionToken : null;
+  const activeProfileToken = useRef(profileSetupToken);
+  activeProfileToken.current = profileSetupToken;
+  const profileStatus = profileSetupToken
+    ? profileSetup?.token === profileSetupToken ? profileSetup.status : "checking"
+    : "ready";
+  const profileSetupRequired = profileStatus === "required" || profileStatus === "failed";
+  const profileSetupChecking = profileStatus === "checking";
   const [topAvatarUrl, setTopAvatarUrl] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState<number>(0);
   const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
@@ -456,7 +464,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, [api, clearPersistedSessionToken, session, sessionToken]);
 
   useEffect(() => {
-    if (!session) {
+    if (!session || profileStatus !== "ready") {
       setTopAvatarUrl(null);
       return;
     }
@@ -493,7 +501,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       window.clearInterval(id);
       window.removeEventListener("rd:profile-media-updated", onProfileMediaUpdated as EventListener);
     };
-  }, [api, session]);
+  }, [api, session, profileStatus]);
 
   useEffect(() => {
     if (!session || session.ageVerified !== true) {
@@ -636,8 +644,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     setAgeDeclared(false);
     setPendingVerificationEmail(null);
     setVerificationCode("");
-    setProfileSetupRequired(false);
-    setProfileSetupChecking(false);
+    setProfileSetup(null);
     setProfileSetupDraft(emptyProfileSetupDraft());
   }
 
@@ -830,11 +837,8 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }
 
   async function submitProfileSetup(): Promise<void> {
-    if (!session) return;
-    if (session.userType === "guest") {
-      setProfileSetupRequired(false);
-      return;
-    }
+    const token = profileSetupToken;
+    if (!token || profileStatus !== "required") return;
     const displayName = profileSetupDraft.displayName.trim();
     const ageNum = Number(profileSetupDraft.age);
     if (displayName.length < 2 || displayName.length > 32) {
@@ -848,7 +852,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     setBusy(true);
     setLastError(null);
     try {
-      await api.upsertMyProfile(session.sessionToken, {
+      await api.upsertMyProfile(token, {
         displayName,
         age: ageNum,
         bio: profileSetupDraft.bio.trim(),
@@ -859,9 +863,9 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
           position: profileSetupDraft.position || undefined
         }
       });
-      setProfileSetupRequired(false);
+      if (activeProfileToken.current === token) setProfileSetup({ token, status: "ready" });
     } catch (e) {
-      setLastError(normalizeUiError(e, "Profile setup failed."));
+      if (activeProfileToken.current === token) setLastError(normalizeUiError(e, "Profile setup failed."));
     } finally {
       setBusy(false);
     }
@@ -894,45 +898,29 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, [unreadChatCount]);
 
   useEffect(() => {
-    if (!session || session.userType === "guest" || session.ageVerified !== true) {
-      setProfileSetupChecking(false);
-      setProfileSetupRequired(false);
-      return;
-    }
+    const token = profileSetupToken;
+    if (!token) return;
     let cancelled = false;
-    setProfileSetupChecking(true);
-    api
-      .getMyProfile(session.sessionToken)
-      .then((res) => {
-        if (cancelled) return;
-        if (res.profile.displayName.trim().length >= 2 && Number.isInteger(res.profile.age) && res.profile.age >= 18 && res.profile.age <= 120) {
-          setProfileSetupRequired(false);
-          return;
-        }
-        setProfileSetupRequired(true);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        const err = e as ServiceError;
-        if (err?.code === "PROFILE_NOT_FOUND") {
-          setProfileSetupRequired(true);
-          setProfileSetupDraft((prev) => ({
-            ...prev,
-            displayName: prev.displayName || registerDisplayName.trim(),
-            age: prev.age || registerAge.trim() || ageYears.trim()
-          }));
-          return;
-        }
-        setLastError(normalizeUiError(e, "Unable to load profile status."));
-        setProfileSetupRequired(false);
-      })
-      .finally(() => {
-        if (!cancelled) setProfileSetupChecking(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, ageYears, registerAge, registerDisplayName, session?.sessionToken, session?.ageVerified, session?.userType, session?.userId]);
+    setProfileSetup({ token, status: "checking" });
+    api.getMyProfile(token).then(({ profile }) => {
+      if (cancelled) return;
+      const valid = profile.displayName.trim().length >= 2 && Number.isInteger(profile.age) && profile.age >= 18 && profile.age <= 120;
+      setProfileSetup({ token, status: valid ? "ready" : "required" });
+    }).catch((error: ServiceError) => {
+      if (cancelled) return;
+      if (error?.code === "PROFILE_NOT_FOUND") {
+        setProfileSetupDraft(prev => ({
+          ...prev, displayName: prev.displayName || registerDisplayName.trim(),
+          age: prev.age || registerAge.trim() || ageYears.trim()
+        }));
+        setProfileSetup({ token, status: "required" });
+      } else {
+        setLastError(normalizeUiError(error, "Unable to load profile status."));
+        setProfileSetup({ token, status: "failed" });
+      }
+    });
+    return () => { cancelled = true; };
+  }, [api, ageYears, registerAge, registerDisplayName, profileSetupToken, profileCheckAttempt]);
 
   const setTabAndRoute = useCallback((tab: TopTab, nextDiscoverScreen?: DiscoverScreen): void => {
     if (FULL_PAGE_TAB_NAV) {
@@ -1074,7 +1062,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     </>
   );
 
-  const passwordRecovery = (recoveryOpen ? <PasswordRecovery api={api} token={recoveryToken} onClose={() => { setRecoveryOpen(false); setRecoveryToken(""); }} onComplete={() => { onLogout(); setRecoveryOpen(false); setRecoveryToken(""); setAuthView("login"); setAuthInfo("Password updated. Sign in with your new password."); }} /> : null);
+  const passwordRecovery = (recoveryOpen ? <PasswordRecovery key={recoveryToken} api={api} token={recoveryToken} onClose={() => { setRecoveryOpen(false); setRecoveryToken(""); }} onComplete={() => { onLogout(); setRecoveryOpen(false); setRecoveryToken(""); setAuthView("login"); setAuthInfo("Password updated. Sign in with your new password."); }} /> : null);
   const authentication = (
     <section className="rd-card rd-auth-hero" aria-label="Authentication">
       <div className="rd-tabs" role="tablist" aria-label="Authentication tabs">
@@ -1419,6 +1407,12 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
                   ) : null}
                   {profileSetupChecking ? (
                     <div style={{ color: "var(--muted)", marginBottom: 12 }}>Checking profile status...</div>
+                  ) : profileStatus === "failed" ? (
+                    <button type="button" className="rd-btn" onClick={() => {
+                      if (profileSetupToken) setProfileSetup({ token: profileSetupToken, status: "checking" });
+                      setLastError(null);
+                      setProfileCheckAttempt(attempt => attempt + 1);
+                    }}>Retry profile check</button>
                   ) : (
                     <>
                       <div style={{ color: "var(--muted)", marginBottom: 12 }}>

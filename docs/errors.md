@@ -94,6 +94,10 @@ EMAIL_VERIFICATION_REQUIRED
 
 INVALID_VERIFICATION_CODE
 
+INVALID_GOOGLE_CREDENTIAL (HTTP 401 for a rejected Google sign-in credential)
+
+SERVICE_UNAVAILABLE (HTTP 503 when an authentication provider or required service is unavailable)
+
 Implementations may add additional error codes ONLY if documented here.
 
 4. Frontend Handling Rules

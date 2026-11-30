@@ -43,8 +43,8 @@ describe("Google credential verification", () => {
   it("Given a Google credential for another client or issuer When verifying it Then Google authentication rejects it", async () => {
     const google = createGoogleSignIn(clientId);
     const { nonce } = google.challenge()!;
-    await expect(google.verify(credential(nonce, { aud: "different-client" }), nonce)).rejects.toThrow(/audience/i);
-    await expect(google.verify(credential(nonce, { iss: "https://example.com" }), nonce)).rejects.toThrow(/issuer/i);
+    await expect(google.verify(credential(nonce, { aud: "different-client" }), nonce)).resolves.toBeNull();
+    await expect(google.verify(credential(nonce, { iss: "https://example.com" }), nonce)).resolves.toBeNull();
   });
 
   it("Given a wrong challenge, an unverified email or a non-Google-managed address When verifying it Then no identity is returned", async () => {
@@ -55,6 +55,17 @@ describe("Google credential verification", () => {
     await expect(google.verify(credential(nonce, { email: "member@example.com" }), nonce)).resolves.toBeNull();
     await expect(google.verify(credential(nonce, { email: "member@example.com", hd: "example.com" }), nonce))
       .resolves.toEqual({ email: "member@example.com", subject: "google-member" });
+  });
+
+  it("propagates signing certificate and unexpected verifier faults", async () => {
+    const google = createGoogleSignIn(clientId);
+    const { nonce } = google.challenge()!;
+    const error = new Error("synthetic certificate service unavailable");
+    jest.mocked(OAuth2Client.prototype.getFederatedSignonCertsAsync).mockRejectedValueOnce(error);
+    await expect(google.verify(credential(nonce), nonce)).rejects.toBe(error);
+    jest.spyOn(OAuth2Client.prototype, "verifySignedJwtWithCertsAsync").mockRejectedValueOnce(error);
+    await expect(google.verify(credential(nonce), nonce)).rejects.toBe(error);
+    await expect(google.verify(credential(nonce), nonce)).resolves.toMatchObject({ subject: "google-member" });
   });
 
   it("bounds outstanding challenges and makes room when they expire", () => {

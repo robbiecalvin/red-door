@@ -121,6 +121,7 @@ export type AuthService = Readonly<{
   getUser(userId: string): StoredUser | undefined;
   updatePlus(userId: string, update: { phoneE164?: string; tier?: SubscriptionTier; plusExpiresAtMs?: number; plusData?: PlusData }): Result<StoredUser>;
   persistLocalUsers(): void;
+  pruneExpiredSessions(): void;
   snapshotState(): AuthStateSnapshot;
   replaceState(state: AuthStateSnapshot): void;
   eraseUser(userId: string): void;
@@ -1097,6 +1098,16 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       usersById.set(userId, next); usersByEmail.set(next.email, next);
       persistUsers(); notifyStateChanged();
       return ok(next);
+    },
+    pruneExpiredSessions() {
+      const now = nowMs();
+      let changed = false;
+      for (const [token, session] of sessionsByToken) {
+        if (session.expiresAtMs > now) continue;
+        sessionsByToken.delete(token);
+        changed = true;
+      }
+      if (changed) notifyStateChanged();
     },
     persistLocalUsers: persistUsers,
     replaceState(state) {

@@ -1040,3 +1040,20 @@ it("uses reconciled verification attempt state and expires its fifteen-minute wi
   expect(auth.verifyEmail(email, "000000")).toMatchObject({ error: { code: "INVALID_VERIFICATION_CODE" } });
   expect(auth.snapshotState().users[0]).toMatchObject({ verificationAttemptCount: 1, verificationAttemptStartedAtMs: now });
 });
+
+it("prunes expired sessions without token reuse and publishes only one changed snapshot", () => {
+  let now = 1000;
+  const onStateChanged = jest.fn();
+  const auth = createAuthService({ jwtSecret: "fixture", nowMs: () => now, guestSessionLifetimeMinutes: 1,
+    initialState: { users: [], sessions: [] }, onStateChanged });
+  const expired = auth.createGuestSession();
+  now += 30_000;
+  const active = auth.createGuestSession();
+  if (!expired.ok || !active.ok) throw new Error("Expected fixture sessions.");
+  now += 30_000;
+  onStateChanged.mockClear();
+  auth.pruneExpiredSessions();
+  auth.pruneExpiredSessions();
+  expect(onStateChanged).toHaveBeenCalledTimes(1);
+  expect(auth.snapshotState().sessions).toEqual([active.value.session]);
+});

@@ -88,6 +88,22 @@ type PendingReply = {
 };
 const queueKey = "customerAutoReplyQueue";
 
+export function eraseCustomerAutoReplyData(settings: Record<string, unknown>, userId: string): void {
+  const actor = `user:${userId}`;
+  const pending = settings[queueKey] as PendingReply[] | undefined;
+  if (pending) settings[queueKey] = pending.filter(job => job.recipientId !== userId && job.fromKey !== actor);
+  const belongsToUser = (key: string) => {
+    const suffix = key.lastIndexOf(":");
+    return key.slice(suffix + 1) === userId || key.slice(0, suffix).split("::").slice(1).includes(actor);
+  };
+  for (const setting of ["customerAutoReplyWindow", "customerAutoReplyIntents"]) {
+    const entries = settings[setting] as Record<string, unknown> | undefined;
+    for (const key of Object.keys(entries ?? {})) {
+      if (belongsToUser(key)) delete entries![key];
+    }
+  }
+}
+
 function recipientSession(recipient: StoredUser) {
   return {
     sessionToken: recipient.id, userId: recipient.id, userType: recipient.userType, ageVerified: recipient.ageVerified,
@@ -119,6 +135,11 @@ export function createCustomerAutoReplies(
     const configured = !protectedIntent && customRule(recipient, question) ? "custom" : matched;
     const key = `${message.chatId}:${recipient.id}`;
     await repository.update(state => {
+      const currentRecipient = auth.getUser(recipient.id);
+      const currentSender = auth.getUser(sender.id);
+      if (!currentRecipient || currentRecipient.bannedAtMs || !currentSender?.emailVerified || currentSender.bannedAtMs) return;
+      const jobs = state.settings.accountDeletionJobs as Record<string, unknown> | undefined;
+      if (jobs?.[recipient.id] || jobs?.[sender.id]) return;
       const progress = (state.settings.customerAutoReplyWindow ??= {}) as Record<string, ReplyProgress>;
       const pending = (state.settings[queueKey] ??= []) as PendingReply[];
       const legacy = (state.settings.customerAutoReplyIntents as Record<string, Intent[]> | undefined)?.[key] ?? [];
@@ -185,12 +206,13 @@ export function createCustomerAutoReplies(
             const readAtMs = now();
             if (readAtMs + (job.readGapMs ?? 5_000) <= job.expiresAt &&
                 chat.markRead(session, "cruise", job.fromKey).ok) {
-              await repository.update(state => {
-                const byThread = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress>;
-                if (byThread[job.key]?.stopped) return;
+              const queued = await repository.update(state => {
+                const byThread = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
+                if (!byThread?.[job.key] || byThread[job.key].stopped) return false;
                 (state.settings[queueKey] as PendingReply[]).push({ ...job, readAtMs });
+                return true;
               });
-              notifyRead(`user:${recipient.id}`, job.fromKey);
+              if (queued) notifyRead(`user:${recipient.id}`, job.fromKey);
               continue;
             }
           } else {
@@ -202,8 +224,8 @@ export function createCustomerAutoReplies(
           }
         }
         if (job.intent === "photo") await repository.update(state => {
-          const progress = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress>;
-          if (progress[job.key]) progress[job.key].photoSent = false;
+          const progress = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
+          if (progress?.[job.key]) progress[job.key].photoSent = false;
         });
       }
     } finally {

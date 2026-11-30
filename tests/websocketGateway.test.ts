@@ -531,7 +531,7 @@ describe("websocketGateway", () => {
   });
 
   it("Given an authenticated and an unauthenticated client When broadcast is called Then only the authenticated client receives the message", async () => {
-    const now = 1_700_000_000_000;
+    let now = 1_700_000_000_000;
     const authService = createAuthService({ jwtSecret: "test_secret", nowMs: () => now });
     const guest = authService.createGuestSession();
     if (!guest.ok) throw new Error("unreachable");
@@ -565,9 +565,12 @@ describe("websocketGateway", () => {
       unauthed.close();
       await waitForClose(unauthed);
 
-      // Also cover readyState branch (closed sockets are skipped).
-      authed.close();
-      await waitForClose(authed);
+      now = guest.value.session.expiresAtMs;
+      const expired = waitForMessage(authed);
+      const closed = waitForClose(authed);
+      gateway.broadcast("notice", { text: "must remain private" });
+      expect(await expired).toMatchObject({ type: "error", payload: { code: "INVALID_SESSION", message: "Session expired." } });
+      await closed;
       expect(() => gateway.broadcast("notice", { text: "hi" })).not.toThrow();
     } finally {
       authed.close();

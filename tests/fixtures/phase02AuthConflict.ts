@@ -125,7 +125,9 @@ async function run() {
         ...user, passwordResetTokenHash: createHash("sha256").update(user.id === other.id ? reset : ambiguousReset).digest("hex"),
         passwordResetExpiresAtMs: Date.now() + 900000
       } : user), { ...verifyRow, verificationLastSentAtMs: Date.now() - 120000 }],
-      sessions: initial.sessions
+      sessions: [...initial.sessions, {
+        ...initial.sessions[0], sessionToken: "fixture-expired-without-reuse", expiresAtMs: Date.now() - 60000
+      }]
     });
     const a = await start("phase02-a");
     const b = await start("phase02-b");
@@ -136,6 +138,7 @@ async function run() {
       "A stale account write must not poison the next unrelated operation.");
     assert.equal((await request(b.base, "/account/privacy", first.token)).body.analyticsConsent, true);
     const firstResult = await repo.loadState();
+    assert.ok(!firstResult.sessions.some(session => session.sessionToken === "fixture-expired-without-reuse"));
     assert.equal(firstResult.users.find(row => row.id === first.id)?.plusData?.analyticsConsent, true);
     assert.equal(firstResult.users.find(row => row.id === other.id)?.plusData?.analyticsConsent, true);
 
@@ -339,8 +342,24 @@ async function run() {
     assert.equal((await request(play.base, "/admin/account-deletion", normalDeletion.token)).status, 403);
     assert.equal((await request(play.base, "/account-deletion/confirm", "", { confirmation: "DELETE", code: "x".repeat(32) }, "POST")).status, 400);
     assert.equal(await deletionJob(normalDeletion.id), null);
+    const replyKey = `cruise::user:${normalDeletion.id}::user:${other.id}:${other.id}`;
+    const preservedKey = `cruise::user:${first.id}::user:${other.id}:${other.id}`;
+    const scheduled = Date.now() + 600000;
+    await pool.query(`UPDATE community_state SET data = jsonb_set(data, '{settings}', (data->'settings') || $1::jsonb)
+      WHERE id = 'main'`, [JSON.stringify({
+      customerAutoReplyQueue: [
+        { key: replyKey, fromKey: `user:${normalDeletion.id}`, recipientId: other.id, dueAt: scheduled, expiresAt: scheduled },
+        { key: preservedKey, fromKey: `user:${first.id}`, recipientId: other.id, dueAt: scheduled, expiresAt: scheduled }
+      ],
+      customerAutoReplyWindow: { [replyKey]: {}, [preservedKey]: {} },
+      customerAutoReplyIntents: { [replyKey]: [], [preservedKey]: [] }
+    })]);
     assert.equal((await confirmDeletion(normalDeletion)).body.status, "deleted");
     assert.ok((await deletionJob(normalDeletion.id))?.completedAt);
+    const settings = (await pool.query("SELECT data->'settings' AS settings FROM community_state WHERE id = 'main'")).rows[0].settings;
+    assert.deepEqual(settings.customerAutoReplyQueue.map((job: { key: string }) => job.key), [preservedKey]);
+    assert.deepEqual(Object.keys(settings.customerAutoReplyWindow), [preservedKey]);
+    assert.deepEqual(Object.keys(settings.customerAutoReplyIntents), [preservedKey]);
 
     assert.equal((await confirmDeletion(lostAckDeletion, "after")).status, 202);
     assert.equal((await deletionJob(lostAckDeletion.id))?.completedAt, undefined);

@@ -38,3 +38,7 @@ The supplied review of `5325582` covered 12 files and reported one major finding
 ## Fourth Phase 02 review and closure
 
 The fourth review had one trivial test finding and no other findings. The CR-P02-009 test caught removal of the session predicate in a temporary checkout and passed with the predicate intact on disposable PostgreSQL. Phase 02 is closed after full local verification. The test-only addition did not require another independent review.
+
+## Phase 03 implementation gate
+
+The Phase 03 implementation branch starts at Phase 02 closure checkpoint `5c3653e`. The [Phase 03 report](../phase-03-hardening-report.md) records local evidence and finding dispositions. Independent review is pending. No source was transmitted for this phase.

@@ -10,7 +10,7 @@ import { isAnonymousIdentity } from "../../shared/identity";
 import { selectScheduledDiscovery, type ScheduledDiscoveryState } from "./services/scheduledDiscovery";
 import { customerScheduledLocation, isCustomerScheduledOnline } from "./services/customerSchedule";
 import { installCustomerImportRoutes } from "./routes/customerImportRoutes";
-import { createCustomerAutoReplies } from "./services/customerAutoReplies";
+import { createCustomerAutoReplies, eraseCustomerAutoReplyData } from "./services/customerAutoReplies";
 import { installBackroomRoutes } from "./routes/backroomRoutes";
 import { brandedEmail } from "./services/brandedEmail";
 import { createResendEmail, ResendDeliveryError } from "./services/resendEmail";
@@ -666,6 +666,12 @@ async function main(): Promise<void> {
   chatService.purgeExpired();
   const chatCleanupTimer = setInterval(() => { try { chatService.purgeExpired(); } catch { console.error("[Badehaus X] Chat retention cleanup failed."); } }, 3600000);
   chatCleanupTimer.unref();
+  function pruneExpiredAuthSessions() {
+    if (authPersistence?.healthy() === false) return;
+    authService.pruneExpiredSessions();
+  }
+  pruneExpiredAuthSessions();
+  const authSessionCleanupTimer = setInterval(pruneExpiredAuthSessions, 60_000).unref();
   const metricsCleanupTimer = setInterval(() => recordMetric(() => metrics.cleanup()), 86400000);
   metricsCleanupTimer.unref();
   function cohortFor(user: NonNullable<ReturnType<typeof authService.getUser>>): AnalyticsCohort {
@@ -1688,11 +1694,23 @@ async function main(): Promise<void> {
     return res.json(challenge);
   });
 
+  async function verifyGoogleCredential(req: Request, res: Response, provider: ReturnType<typeof createGoogleSignIn>) {
+    try {
+      const identity = await provider.verify(req.body?.credential, req.body?.nonce);
+      if (identity) return identity;
+      res.status(401).json({ code: "INVALID_GOOGLE_CREDENTIAL", message: "Google sign-in could not be verified. Please try again." });
+    } catch {
+      console.error("[Badehaus X] Google credential verification is temporarily unavailable.");
+      res.status(503).json({ code: "SERVICE_UNAVAILABLE", message: "Google sign-in is temporarily unavailable. Please try again." });
+    }
+    return null;
+  }
+
   app.post("/auth/google", async (req, res) => {
     res.set("Cache-Control", "no-store");
     if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
-    const identity = await googleSignIn.verify(req.body?.credential, req.body?.nonce).catch(() => null);
-    if (!identity) return res.status(401).json({ message: "Google sign-in could not be verified. Please try again." });
+    const identity = await verifyGoogleCredential(req, res, googleSignIn);
+    if (!identity) return;
     const result = authService.loginWithGoogle(identity);
     if (!result.ok) return sendError(res, result.error);
     if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your session. Please try again." });
@@ -1728,8 +1746,8 @@ async function main(): Promise<void> {
       accepted: true as const, termsVersion: policy.terms.version, privacyVersion: policy.privacy.version
     } : undefined;
     if (usingGoogle && googleSignIn) {
-      const identity = await googleSignIn.verify(req.body?.credential, req.body?.nonce).catch(() => null);
-      if (!identity) return res.status(401).json({ message: "Google sign-in could not be verified. Please try again." });
+      const identity = await verifyGoogleCredential(req, res, googleSignIn);
+      if (!identity) return;
       const result = authService.registerWithGoogle(identity, age, phoneE164, req.body?.promoCode,
         req.body?.analyticsConsent === true, req.body?.marketingConsent === true, accepted);
       if (!result.ok) return sendError(res, result.error);
@@ -3289,6 +3307,7 @@ async function main(): Promise<void> {
       blockService.eraseActor(`user:${userId}`);
       await communityRepository.update(state => {
         erasePrivateInboxUser(state.settings, userId);
+        eraseCustomerAutoReplyData(state.settings, userId);
         type Group = { creatorId: string; members: string[]; accepted: string[]; read: Record<string, number>; messages: { authorId: string }[] };
         const groups = state.settings.groupConversations as Group[] | undefined;
         if (groups) state.settings.groupConversations = groups.flatMap(group => {
@@ -3344,6 +3363,7 @@ async function main(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     clearInterval(metricsCleanupTimer);
     clearInterval(chatCleanupTimer);
+    clearInterval(authSessionCleanupTimer);
     if (privateInboxCleanup) clearInterval(privateInboxCleanup);
     clearInterval(priorityCleanup);
     stopGrowth();
