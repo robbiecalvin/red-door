@@ -164,6 +164,7 @@ export function installGrowthRoutes(app: Express, deps: {
         try {
           suppressed = (await pendingOptOuts())[person.id];
         } catch {
+          console.error("[Badehaus X] Could not check marketing suppression. Will retry.");
           try {
             await change(rows => {
               const checks = rows.find(item => item.id === due.id)?.suppressionChecks;

@@ -106,7 +106,10 @@ it.each([false, true])("retries suppression failures without duplicating sends (
     const failed = (await rows())![0];
     expect(failed.deliveries).toEqual({});
     expect(Boolean(failed.suppressionChecks?.[member.value.id])).toBe(failsRelease);
-    expect(diagnostic).toHaveBeenCalledTimes(failsRelease ? 1 : 0);
+    expect(diagnostic.mock.calls).toEqual([
+      ["[Badehaus X] Could not check marketing suppression. Will retry."],
+      ...(failsRelease ? [["[Badehaus X] Could not release an unsent marketing reservation. Will retry."]] : [])
+    ]);
     stops.push(install()); // Both workers compete for the same due recipient on the next tick.
     await jest.advanceTimersByTimeAsync(90_000);
     expect(send.mock.calls.map(([message]) => message.subject)).toEqual(["Fixture", "Later"]);

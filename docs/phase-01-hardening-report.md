@@ -81,3 +81,7 @@ The second CodeRabbit review compared `88364c4` with `85a7898`. Source inspectio
 Production release conditions remain unchanged. Verify the intended hosted LiveKit provider with the room-closure admission check before enabling Live. Separately approve the handling of legacy coordinates, actor-linked venue history, browser state and backups. All startup-write and migration rehearsals used synthetic stores.
 
 The final corrective validation passed 422 tests across 50 suites with the coverage gates met. The focused regression and migration command passed 14 tests across six suites, and the API smoke suite exercised reviewed photo reads through the album, group and chat endpoints. Typechecking, both edition builds, the Chromium checks and Git whitespace checks passed. The dependency audit found zero vulnerabilities. A disposable LiveKit v1.9.12 instance disconnected its admitted viewer and rejected both used and unused credentials after closure.
+
+## Closure
+
+The third independent review reported one minor finding and zero major, critical or security findings. CR-P01-019 adds a fixed diagnostic for a failed suppression lookup. Both reservation cleanup paths log the lookup failure and preserve retry behavior without logging recipient or provider data. All three tests passed with `npm test -- --coverage=false tests/growthConsent.test.ts`. See the [closure register](hardening/PHASE_01_REVIEW_FINDINGS.csv).
