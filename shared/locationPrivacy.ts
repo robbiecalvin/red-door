@@ -5,11 +5,28 @@ export function approximateCoordinate(value: number): number {
 
 export const ACTIVE_SPOT_CHECK_IN_MS = 60 * 60 * 1000;
 
-export function approximateLocationMessage(text: string): string {
+export function normalizeTravelMode(value: unknown) {
+  if (!value || typeof value !== "object") return undefined;
+  const { enabled, lat, lng } = value as Record<string, unknown>;
+  if (enabled !== true) return { enabled: false };
+  return {
+    enabled: true,
+    lat: typeof lat === "number" && Math.abs(lat) <= 90 ? approximateCoordinate(lat) : undefined,
+    lng: typeof lng === "number" && Math.abs(lng) <= 180 ? approximateCoordinate(lng) : undefined
+  };
+}
+
+export function parseLocationMessage(text: string) {
   const fields = text.split("|");
-  if (fields.length !== 3 || fields[0] !== "LOCATION" || !fields[1].trim() || !fields[2].trim()) return text;
+  if (fields.length !== 3 || fields[0] !== "LOCATION" || !fields[1].trim() || !fields[2].trim()) return null;
   const lat = Number(fields[1]);
   const lng = Number(fields[2]);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return text;
-  return `LOCATION|${approximateCoordinate(lat)}|${approximateCoordinate(lng)}`;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { lat: approximateCoordinate(lat), lng: approximateCoordinate(lng) };
+}
+
+export function approximateLocationMessage(text: string): string | null {
+  if (!text.startsWith("LOCATION|")) return text;
+  const point = parseLocationMessage(text);
+  return point ? `LOCATION|${point.lat}|${point.lng}` : null;
 }

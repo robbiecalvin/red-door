@@ -1,6 +1,7 @@
 const { randomUUID } = require("node:crypto");
 const { AccessToken, RoomServiceClient } = require("livekit-server-sdk");
 const WebSocket = require("ws");
+const { SignalResponse } = require("@livekit/protocol");
 
 const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
 
@@ -17,11 +18,28 @@ function join(url, token, keepConnected = false) {
       reject(new Error("Could not start the signaling check."));
       return;
     }
-    socket.once("open", () => {
-      if (keepConnected) resolve(socket);
-      else { socket.terminate(); resolve(true); }
+    const deadline = setTimeout(() => {
+      reject(new Error("Inconclusive signaling admission timeout."));
+      socket.terminate();
+    }, 5000);
+    socket.once("close", () => {
+      clearTimeout(deadline);
+      reject(new Error("Inconclusive signaling connection closed before admission."));
+    });
+    socket.on("message", data => {
+      try {
+        const signal = SignalResponse.fromBinary(data);
+        if (signal.message.case !== "join") return;
+        clearTimeout(deadline);
+        if (keepConnected) resolve(socket);
+        else { resolve(true); socket.terminate(); }
+      } catch {
+        reject(new Error("Inconclusive signaling admission response."));
+        socket.terminate();
+      }
     });
     socket.once("unexpected-response", (_request, response) => {
+      clearTimeout(deadline);
       response.resume();
       if ([401, 403, 404].includes(response.statusCode)) resolve(false);
       else reject(new Error(`Inconclusive signaling response (HTTP ${response.statusCode}).`));
@@ -48,24 +66,33 @@ async function main() {
     const room = `badehaus-close-check-${randomUUID()}`;
     const label = joinFirst ? "Previously used token" : "Unused token issued before room closure";
     let connectedViewer;
+    let failure;
     try {
       await provider.createRoom({ name: room, maxParticipants: 1, emptyTimeout: 20, departureTimeout: 5 });
       const ticket = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { identity: "close-check", ttl: 30 });
       ticket.addGrant({ room, roomJoin: true, canPublish: false, canSubscribe: true, canPublishData: false });
       const token = await ticket.toJwt();
       if (joinFirst) {
-        connectedViewer = await join(signal, token, true);
-        if (!connectedViewer) throw new Error("LiveKit rejected the initial join. The room closure check is inconclusive.");
-      }
-      await provider.deleteRoom(room);
-      if (connectedViewer) {
-        const removed = await new Promise(resolve => {
-          if (connectedViewer.readyState === WebSocket.CLOSED) return resolve(true);
-          const timeout = setTimeout(() => resolve(false), 5000);
-          connectedViewer.once("close", () => { clearTimeout(timeout); resolve(true); });
+        const viewer = await join(signal, token, true);
+        if (!viewer) throw new Error("LiveKit rejected the initial join. The room closure check is inconclusive.");
+        connectedViewer = viewer;
+        const participant = await provider.getParticipant(room, "close-check");
+        if (participant.identity !== "close-check" || viewer.readyState !== WebSocket.OPEN) {
+          throw new Error("Inconclusive signaling viewer disconnected before room closure.");
+        }
+        // Subscribe before requesting deletion so a fast provider response cannot race the assertion.
+        let timeout;
+        const removed = new Promise(resolve => {
+          timeout = setTimeout(() => resolve(false), 5000);
+          viewer.once("close", () => resolve(true));
         });
-        if (!removed) throw new Error("Keep Live disabled until room closure disconnects its active viewer.");
-        console.log("PASS: Room closure disconnected the active viewer.");
+        try {
+          await provider.deleteRoom(room);
+          if (!(await removed)) throw new Error("Keep Live disabled until room closure disconnects its active viewer.");
+        } finally { clearTimeout(timeout); }
+        console.log("PASS: Room closure disconnected the admitted viewer.");
+      } else {
+        await provider.deleteRoom(room);
       }
       if (await join(signal, token)) {
         console.error(`FAIL: ${label} was accepted after room closure.`);
@@ -73,9 +100,16 @@ async function main() {
         console.log(`PASS: ${label} was rejected after room closure.`);
         rejected++;
       }
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      connectedViewer?.terminate();
-      if ((await provider.listRooms([room])).some(item => item.name === room)) await provider.deleteRoom(room);
+      if (connectedViewer) connectedViewer.terminate();
+      try {
+        if ((await provider.listRooms([room])).some(item => item.name === room)) await provider.deleteRoom(room);
+      } catch (error) {
+        if (!failure) throw error;
+      }
     }
   }
   if (rejected < 2) throw new Error("Keep Live disabled until both room closure checks pass.");

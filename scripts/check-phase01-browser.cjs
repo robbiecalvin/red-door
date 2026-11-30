@@ -55,6 +55,7 @@ async function main() {
     await page.waitForFunction(() => window.phase01.stops === 1);
     assert.equal(await page.evaluate(() => window.phase01.sends), 1);
     await page.evaluate(() => window.phase01.checkLocalStorage());
+    await page.evaluate(() => window.phase01.checkVenueExpiry());
     await page.evaluate(() => window.phase01.checkPushLogout());
     let previewRequests = 0;
     let requestConsent;

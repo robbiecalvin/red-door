@@ -248,7 +248,7 @@ export function createPublicPostingsService(
     const initial = deps?.initialState;
     if (initial && Array.isArray(initial.posts)) {
       posts.splice(0, posts.length, ...initial.posts);
-      loadDiscussions(initial.groupDiscussions);
+      if (loadDiscussions(initial.groupDiscussions)) persistState();
       return;
     }
     if (!persistenceFilePath) return;
@@ -258,14 +258,19 @@ export function createPublicPostingsService(
     const parsed = JSON.parse(raw) as { version?: unknown; posts?: unknown; groupDiscussions?: PublicPostingsState["groupDiscussions"] };
     if (parsed.version !== 1 || !Array.isArray(parsed.posts)) return;
     posts.splice(0, posts.length, ...(parsed.posts as Posting[]));
-    loadDiscussions(parsed.groupDiscussions);
+    if (loadDiscussions(parsed.groupDiscussions)) persistState();
   }
 
-  function loadDiscussions(stored?: PublicPostingsState["groupDiscussions"]): void {
+  function loadDiscussions(stored?: PublicPostingsState["groupDiscussions"]): boolean {
+    let pruned = false;
     for (const posting of posts) {
       const messages = stored?.[posting.postingId];
-      if (posting.type === "event" && Array.isArray(messages)) groupDiscussions.set(posting.postingId, recentDiscussion(messages));
+      if (posting.type !== "event" || !Array.isArray(messages)) continue;
+      const recent = recentDiscussion(messages);
+      if (recent.length < messages.length) pruned = true;
+      groupDiscussions.set(posting.postingId, recent);
     }
+    return pruned;
   }
 
   function isEventExpired(posting: Posting): boolean {

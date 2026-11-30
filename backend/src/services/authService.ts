@@ -120,6 +120,7 @@ export type AuthService = Readonly<{
   adminCreateUser(email: string, password: string, phoneE164: string | null, userType: UserType, tier: SubscriptionTier, role: UserRole, provisioning?: { createdAtMs?: number; data?: PlusData; requireEmailVerification?: true }): Result<StoredUser>;
   getUser(userId: string): StoredUser | undefined;
   updatePlus(userId: string, update: { phoneE164?: string; tier?: SubscriptionTier; plusExpiresAtMs?: number; plusData?: PlusData }): Result<StoredUser>;
+  persistLocalUsers(): void;
   snapshotState(): AuthStateSnapshot;
   eraseUser(userId: string): void;
 }>;
@@ -1088,6 +1089,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       persistUsers(); notifyStateChanged();
       return ok(next);
     },
+    persistLocalUsers: persistUsers,
     snapshotState(): AuthStateSnapshot {
       return snapshotStateInternal();
     }

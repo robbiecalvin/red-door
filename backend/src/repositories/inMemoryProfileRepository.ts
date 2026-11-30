@@ -1,3 +1,4 @@
+import { normalizeTravelMode } from "../../../shared/locationPrivacy";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -36,7 +37,7 @@ export function createInMemoryProfileRepository(options: ProfileRepoOptions = {}
     }
     for (const candidate of parsed.profiles) {
       if (!isProfileLike(candidate)) continue;
-      byUserId.set(candidate.userId, candidate);
+      byUserId.set(candidate.userId, { ...candidate, travelMode: normalizeTravelMode(candidate.travelMode) });
     }
   }
 
@@ -62,7 +63,7 @@ export function createInMemoryProfileRepository(options: ProfileRepoOptions = {}
       return Array.from(byUserId.values());
     },
     async upsert(profile: Profile): Promise<void> {
-      byUserId.set(profile.userId, profile);
+      byUserId.set(profile.userId, { ...profile, travelMode: normalizeTravelMode(profile.travelMode) });
       // Persist only registered/subscriber profiles; guest profiles remain session-ephemeral.
       if (!profile.userId.startsWith("guest:")) {
         persist();

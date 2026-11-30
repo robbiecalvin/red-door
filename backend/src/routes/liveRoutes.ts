@@ -176,11 +176,12 @@ export function installLiveRoutes(app: Express, deps: {
     if (!item.viewers.has(user.userId) && item.viewers.size >= viewerLimit) {
       throw new MemberError("LIVE_CAPACITY", "This broadcast is full. Try again shortly.", 429);
     }
-    item.viewers.set(user.userId, { sessionToken: user.sessionToken, holdUntil: Date.now() + connectionGraceMs });
+    const admission = { sessionToken: user.sessionToken, holdUntil: Date.now() + connectionGraceMs };
+    item.viewers.set(user.userId, admission);
     const access = await credentials(item, user.userId, false);
     if (!visible(item, user.userId) || !deps.eligible(user.userId, user.sessionToken) ||
-        item.viewers.get(user.userId)?.sessionToken !== user.sessionToken) {
-      item.viewers.delete(user.userId);
+        item.viewers.get(user.userId) !== admission) {
+      if (item.viewers.get(user.userId) === admission) item.viewers.delete(user.userId);
       throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
     }
     item.issuedViewers.add(user.userId);

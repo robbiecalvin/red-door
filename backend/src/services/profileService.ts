@@ -1,4 +1,4 @@
-import { approximateCoordinate } from "../../../shared/locationPrivacy";
+import { approximateCoordinate, normalizeTravelMode } from "../../../shared/locationPrivacy";
 import { parseProfileDetails, type ProfileDetails } from "../../../shared/profileDetails";
 import { hasPlus, limits } from "../../../shared/plus";
 import { containsDisallowedKidVariation } from "./contentPolicy";
@@ -315,7 +315,7 @@ export function createProfileService(deps: ProfileServiceDeps): Readonly<{
       const userId = auth.value.userId;
       const existing = await deps.repo.getByUserId(userId);
       const discreetMode = update.discreetMode === undefined ? existing?.discreetMode === true : update.discreetMode === true;
-      let travelMode = existing?.travelMode;
+      let travelMode = normalizeTravelMode(existing?.travelMode);
       if (update.travelMode !== undefined) {
         if ((update.travelMode as any)?.enabled === true && !hasPlus(session)) return err("INVALID_INPUT", "Travel mode requires Badehaus X Plus.");
         if (!isObject(update.travelMode)) return err("INVALID_INPUT", "travelMode must be an object.");
@@ -478,7 +478,7 @@ export function createProfileService(deps: ProfileServiceDeps): Readonly<{
 
       const existing = await deps.repo.getByUserId(userId.trim());
       const discreetMode = update.discreetMode === undefined ? existing?.discreetMode === true : update.discreetMode === true;
-      let travelMode = existing?.travelMode;
+      let travelMode = normalizeTravelMode(existing?.travelMode);
       if (update.travelMode !== undefined) {
         if (!isObject(update.travelMode)) return err("INVALID_INPUT", "travelMode must be an object.");
         const enabled = (update.travelMode as Record<string, unknown>).enabled === true;

@@ -1492,32 +1492,38 @@ async function main(): Promise<void> {
       const session = authService.getSession(getSessionToken(req) ?? "");
       return session.ok && session.value.userId === viewer && session.value.ageVerified;
     }
-    if (playMediaReview) {
-      if (!accessStillAllowed()) return res.status(403).end();
-      const bytes = await readWhileAuthorized(
-        () => playMediaReview.readApprovedPhoto(req.params.mediaId, owner.id, "private-album"), accessStillAllowed
-      );
-      if (!bytes || !accessStillAllowed()) return res.status(404).end();
-      return res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" })
-        .type("image/jpeg").send(bytes);
-    }
-    const media = await mediaRepo.getById(req.params.mediaId);
-    if (!media || media.kind !== "photo_private" || media.userId !== owner.id || !accessStillAllowed()) return res.status(404).end();
-    res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" });
-    const object = await readWhileAuthorized(async () => {
-      if (mediaStorageMode === "s3") {
-        const url = await mediaStorage.presignGetObject({ bucket: s3Bucket, key: media.objectKey, expiresInSeconds: 30 });
-        if (!accessStillAllowed()) return null;
-        const remote = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) }).catch(() => null);
-        if (!remote?.ok) return null;
-        const bytes = await readPhotoResponse(remote, accessStillAllowed, maxSizeBytesFor("photo_private"));
-        return bytes ? { data: bytes, mimeType: media.mimeType } : null;
+    try {
+      if (playMediaReview) {
+        if (!accessStillAllowed()) return res.status(403).end();
+        const bytes = await readWhileAuthorized(
+          () => playMediaReview.readApprovedPhoto(req.params.mediaId, owner.id, "private-album"), accessStillAllowed
+        );
+        if (!bytes || !accessStillAllowed()) return res.status(404).end();
+        return res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" })
+          .type("image/jpeg").send(bytes);
       }
-      return mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(media.objectKey)
-        : await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);
-    }, accessStillAllowed);
-    if (!object || !accessStillAllowed()) return res.status(404).end();
-    return res.type(object.mimeType).send(object.data);
+      const media = await mediaRepo.getById(req.params.mediaId);
+      if (!media || media.kind !== "photo_private" || media.userId !== owner.id || !accessStillAllowed()) return res.status(404).end();
+      res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" });
+      const object = await readWhileAuthorized(async () => {
+        if (mediaStorageMode === "s3") {
+          const url = await mediaStorage.presignGetObject({ bucket: s3Bucket, key: media.objectKey, expiresInSeconds: 30 });
+          if (!accessStillAllowed()) return null;
+          const remote = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+          const bytes = await readPhotoResponse(remote, accessStillAllowed, maxSizeBytesFor("photo_private"));
+          return bytes ? { data: bytes, mimeType: media.mimeType } : null;
+        }
+        return mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(media.objectKey)
+          : await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);
+      }, accessStillAllowed);
+      if (!object || !accessStillAllowed()) return res.status(404).end();
+      return res.type(object.mimeType).send(object.data);
+    } catch {
+      if (!accessStillAllowed()) return res.status(404).end();
+      console.error("[Badehaus X] Private album storage read failed.");
+      return res.set("Cache-Control", "private, no-store").status(503)
+        .json({ code: "STORAGE_ERROR", message: "Album photo is temporarily unavailable." });
+    }
   });
   const checkoutInProgress = new Set<string>();
   const checkoutHandler:express.RequestHandler = async (req,res) => {
@@ -1666,7 +1672,7 @@ async function main(): Promise<void> {
     res.set("Cache-Control", "no-store");
     if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
     const challenge = googleSignIn.challenge();
-    if (!challenge) return res.status(429).json({ message: "Sign-in is busy. Try again shortly." });
+    if (!challenge) return res.status(429).json({ code: "RATE_LIMITED", message: "Sign-in is busy. Try again shortly." });
     return res.json(challenge);
   });
 

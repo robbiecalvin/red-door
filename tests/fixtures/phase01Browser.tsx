@@ -27,6 +27,26 @@ const state = {
     await disablePush(api, { sessionToken: "fixture" } as Session).catch(() => {});
     if (!unsubscribed) throw new Error("Expected browser push subscription to be removed.");
   },
+  async checkVenueExpiry() {
+    const clock = Date.now;
+    let now = clock();
+    Date.now = () => now;
+    try {
+      const local = apiClient("__local__");
+      const { session } = await local.createGuest();
+      await local.verifyAge(session.sessionToken, 25, true);
+      const create = (name: string) => local.createCruisingSpot(session.sessionToken, { name, address: "Fixture address", description: "Fixture venue" });
+      const [{ spot: a }, { spot: b }] = await Promise.all([create("Fixture A"), create("Fixture B")]);
+      await local.checkInCruisingSpot(session.sessionToken, a.spotId);
+      await local.checkInCruisingSpot(session.sessionToken, a.spotId);
+      const count = async (id: string) => (await local.listCruisingSpots()).spots.find(spot => spot.spotId === id)?.checkInCount;
+      if (await count(a.spotId) !== 1) throw new Error("Duplicate check-in affected the count.");
+      now += 60 * 60 * 1000;
+      if (await count(a.spotId) !== 0) throw new Error("Expired check-in stayed visible before another venue write.");
+      await local.checkInCruisingSpot(session.sessionToken, b.spotId);
+      if (await count(a.spotId) !== 0 || await count(b.spotId) !== 1) throw new Error("Venue counts disagree after cross-venue pruning.");
+    } finally { Date.now = clock; }
+  },
   async checkLocalStorage() {
     const key = "reddoor_local_state_v1";
     localStorage.setItem(key, JSON.stringify({

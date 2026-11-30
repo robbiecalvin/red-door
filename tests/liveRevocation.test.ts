@@ -20,7 +20,7 @@ it("closes the provider room on block, refuses further watch access and retries 
     { identity: "host", tracks: [{ source: TrackSource.CAMERA, muted: false }] }
   ] as never);
   const close = jest.spyOn(RoomServiceClient.prototype, "deleteRoom").mockImplementation(async name => { rooms.delete(name); });
-  jest.spyOn(AccessToken.prototype, "toJwt").mockResolvedValue("synthetic-credential");
+  const sign = jest.spyOn(AccessToken.prototype, "toJwt").mockResolvedValue("synthetic-credential");
   const callbacks: Array<() => void> = [];
   const interval = jest.spyOn(global, "setInterval").mockImplementation((handler: () => void) => {
     callbacks.push(handler);
@@ -45,6 +45,22 @@ it("closes the provider room on block, refuses further watch access and retries 
     const { id } = await started.json();
     callbacks[0]();
     await new Promise<void>(resolve => setImmediate(resolve));
+    let release!: (token: string) => void;
+    let entered!: () => void;
+    const signing = new Promise<void>(resolve => { entered = resolve; });
+    sign.mockImplementationOnce(() => new Promise(resolve => { release = resolve; entered(); }));
+    const stale = request(`/live/${id}/watch`, "viewer");
+    await signing;
+    let releaseNew!: (token: string) => void;
+    let enteredNew!: () => void;
+    const signingNew = new Promise<void>(resolve => { enteredNew = resolve; });
+    sign.mockImplementationOnce(() => new Promise(resolve => { releaseNew = resolve; enteredNew(); }));
+    const newer = request(`/live/${id}/watch`, "viewer");
+    await signingNew;
+    release("fixture-stale");
+    expect((await stale).status).toBe(404);
+    releaseNew("fixture-newer");
+    expect(await (await newer).json()).toMatchObject({ token: "fixture-newer" });
     const watch = await request(`/live/${id}/watch`, "viewer");
     expect(watch.status).toBe(200);
     await watch.json();

@@ -3082,12 +3082,14 @@ function createLocalApiClient(): Readonly<{
       if (containsDisallowedKidVariation(text)) {
         throw { code: "UNAUTHORIZED_ACTION", message: "Message rejected." } as ServiceError;
       }
+      const messageText = approximateLocationMessage(text.trim());
+      if (messageText === null) throw { code: "UNAUTHORIZED_ACTION", message: "Invalid location message." };
       const msg: LocalChatMessage = {
         messageId: randomId("msg"),
         chatKind,
         fromKey,
         toKey: normalizedToKey,
-        text: approximateLocationMessage(text),
+        text: messageText,
         media,
         createdAtMs: nowMs(),
         deliveredAtMs: nowMs()
@@ -3733,7 +3735,11 @@ function createLocalApiClient(): Readonly<{
     },
     async listCruisingSpots(_sessionToken?: string): Promise<{ spots: ReadonlyArray<CruisingSpot> }> {
       const state = readState();
-      return { spots: clone(state.cruisingSpots) };
+      const cutoff = nowMs() - ACTIVE_SPOT_CHECK_IN_MS;
+      const active = state.spotCheckIns.filter(row => row.checkedInAtMs > cutoff);
+      return { spots: clone(state.cruisingSpots.map(spot => ({
+        ...spot, checkInCount: active.filter(row => row.spotId === spot.spotId).length
+      }))) };
     },
     async createCruisingSpot(
       sessionToken: string,
@@ -3779,7 +3785,7 @@ function createLocalApiClient(): Readonly<{
       const checkIn = { spotId, actorKey, checkedInAtMs: ts };
       const checkIns = state.spotCheckIns.filter(row => row.checkedInAtMs > ts - ACTIVE_SPOT_CHECK_IN_MS &&
         (row.spotId !== spotId || row.actorKey !== actorKey)).concat(checkIn);
-      const spots = state.cruisingSpots.map((spot) => (spot.spotId === spotId ? { ...spot, checkInCount: checkIns.filter(row => row.spotId === spotId).length } : spot));
+      const spots = state.cruisingSpots.map((spot) => ({ ...spot, checkInCount: checkIns.filter(row => row.spotId === spot.spotId).length }));
       writeState({
         ...state,
         spotCheckIns: checkIns,

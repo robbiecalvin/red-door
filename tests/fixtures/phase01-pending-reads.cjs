@@ -25,6 +25,9 @@ const targets = {
 };
 Module._load = function (request, ...args) {
   const source = load.call(this, request, ...args);
+  if (request.endsWith("/services/googleSignIn")) return {
+    ...source, createGoogleSignIn: () => ({ challenge: () => null })
+  };
   const target = Object.entries(targets).find(([suffix]) => request.endsWith(suffix))?.[1];
   if (!target) return source;
   const [factory, method, kind] = target;

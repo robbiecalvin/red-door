@@ -58,3 +58,13 @@ Vite retains its existing large-bundle warning. Tests used loopback Stripe and S
 - B004 and B018 still cover competing auth writers and snapshot redesign. F083 and F084 require reconsideration only if MD returns. No Phase 02 work was performed.
 
 No push, merge, deployment, production data change, live payment transaction or destructive production migration was performed.
+
+## Independent review corrections
+
+The complete checkpoint review of `85a7898` contained 14 findings. Source inspection confirmed all 14. The separate `PHASE_01_REVIEW_FINDINGS.csv` links the original IDs and records evidence and tests. The original 179-finding register is unchanged. Consent durability and its error contract were addressed together, as were provider error handling and pending-stream coverage. The two LiveKit verification findings share the corrected admission and cleanup path.
+
+The corrected disposable LiveKit check confirmed the protocol join response and provider-side admission, observed an open viewer immediately before room deletion, then verified disconnection and rejection of both earlier credentials. Hosted provider configuration remains a release condition. Location migration rehearsals remain synthetic. The consent journal keeps an accepted opt-out intent effective across restart while the account file is unavailable. If intent storage itself is unavailable, the request fails with HTTP 503 and must be retried.
+
+The corrections also normalize legacy file-backed travel state on load and write, use the same structured location parser in the backend and browser, persist expired group discussion cleanup at startup, and keep demo check-in counts current across venues. Fixture cases verify both adult-content consent mutation routes and use isolated import storage.
+
+The correction run passed 419 tests in 49 suites with coverage thresholds met, typechecking, both edition builds, Chromium regressions, the disposable LiveKit v1.9.12 check, and Git whitespace inspection. The audit reported zero vulnerabilities. The PostgreSQL and venue migration rehearsals passed again in the complete suite. One earlier suite attempt hit a loopback port collision during smoke startup. The complete rerun passed without a test change for the collision.

@@ -89,6 +89,15 @@ it("limits profile favorites to three catalog videos and restricts catalog editi
     }
     const selected = [ids[2], ids[0], ids[1]];
     expect((await request("/adult-library/favorites", "member", "PUT", { ids: selected })).status).toBe(200);
+    for (const [route, body] of [
+      ["/adult-library/favorite", { id: ids[2], saved: false }],
+      ["/adult-library/favorites", { ids: [ids[3]] }]
+    ] as const) {
+      const denied = await request(route, "member", "PUT", body, false);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ code: "EXPLICIT_CONTENT_CONSENT_REQUIRED" });
+      expect(favorites).toEqual(selected);
+    }
     const response = await request("/adult-library");
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toMatchObject({ videos, favorites: selected });

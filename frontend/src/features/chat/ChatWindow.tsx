@@ -1,4 +1,4 @@
-import { approximateCoordinate } from "../../../../shared/locationPrivacy";
+import { approximateCoordinate, parseLocationMessage } from "../../../../shared/locationPrivacy";
 import { ApprovedPhotoPicker } from "../../app/ApprovedPhotoPicker";
 import { ReportProfileMediaButton } from "../../app/MemberPanels";
 import type { apiClient, Session } from "../../app/api";
@@ -26,12 +26,8 @@ function formatTime(ms: number): string {
 }
 
 function parseLocationPayload(text: string): { lat: number; lng: number; link: string } | null {
-  if (!text.startsWith("LOCATION|")) return null;
-  const [, latRaw, lngRaw] = text.split("|");
-  const lat = Number(latRaw);
-  const lng = Number(lngRaw);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-  return { lat, lng, link: `https://maps.google.com/?q=${lat},${lng}` };
+  const point = parseLocationMessage(text);
+  return point ? { ...point, link: `https://maps.google.com/?q=${point.lat},${point.lng}` } : null;
 }
 
 function displayMessageText(text: string): string {

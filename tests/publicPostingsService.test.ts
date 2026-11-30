@@ -305,3 +305,25 @@ describe("publicPostingsService", () => {
     expect(listed.value).toHaveLength(0);
   });
 });
+
+it("persists startup expiration, preserves unexpired messages, and fails startup if the cleaned state cannot be written", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "review-discussions-"));
+  const persistenceFilePath = path.join(dir, "postings.json");
+  const obstruction = persistenceFilePath + ".tmp";
+  const now = CHAT_RETENTION_MS + 2000;
+  const old = { messageId: "old", authorUserId: "host", text: "Expired fixture body", createdAtMs: 1000 };
+  const fresh = { messageId: "new", authorUserId: "host", text: "Fresh fixture body", createdAtMs: now - 1 };
+  fs.writeFileSync(persistenceFilePath, JSON.stringify({ version: 1, posts: [{ type: "event", postingId: "fixture" }],
+    groupDiscussions: { fixture: [old, fresh] } }));
+  try {
+    fs.mkdirSync(obstruction);
+    expect(() => createPublicPostingsService({ persistenceFilePath, nowMs: () => now })).toThrow();
+    expect(fs.readFileSync(persistenceFilePath, "utf8")).toContain(old.text);
+    fs.rmdirSync(obstruction);
+    createPublicPostingsService({ persistenceFilePath, nowMs: () => now });
+    const saved = JSON.parse(fs.readFileSync(persistenceFilePath, "utf8"));
+    expect(saved.groupDiscussions.fixture).toEqual([fresh]);
+    createPublicPostingsService({ persistenceFilePath, nowMs: () => now });
+    expect(JSON.parse(fs.readFileSync(persistenceFilePath, "utf8"))).toEqual(saved);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

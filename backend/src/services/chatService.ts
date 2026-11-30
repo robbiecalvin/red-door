@@ -458,6 +458,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       }
 
       const text = typeof input.text === "string" ? approximateLocationMessage(sanitizeText(input.text)) : "";
+      if (text === null) return err("UNAUTHORIZED_ACTION", "Invalid location message.");
       if (containsDisallowedKidVariation(text)) {
         return err("UNAUTHORIZED_ACTION", "Message rejected.");
       }

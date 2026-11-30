@@ -6,7 +6,8 @@ export async function readWhileAuthorized<T>(read: () => Promise<T>, allowed: ()
 }
 
 export async function readPhotoResponse(response: Response, allowed: () => boolean, maxBytes: number): Promise<Buffer | null> {
-  if (!response.ok || !response.body) return null;
+  if (!allowed() || response.status === 404) return null;
+  if (!response.ok || !response.body) throw new Error("Private photo provider returned an invalid response.");
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let bytes = 0;
@@ -21,7 +22,8 @@ export async function readPhotoResponse(response: Response, allowed: () => boole
     }
     return null;
   } catch {
-    return null;
+    if (!allowed()) return null;
+    throw new Error("Private photo provider stream failed.");
   } finally {
     await reader.cancel().catch(() => {});
   }
