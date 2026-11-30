@@ -43,6 +43,7 @@ import { WebSocketServer } from "ws";
 import nodemailer from "nodemailer";
 
 import { createAuthService, type AuthService, type AuthStateSnapshot, type Mode, type ServiceError as AuthError, type Session as AuthSession } from "./services/authService";
+import { createAuthPersistence } from "./services/authPersistence";
 import { createBlockService } from "./services/blockService";
 import { createChatService, type ChatPersistenceChange, type ChatPersistenceState, type ServiceError as ChatError } from "./services/chatService";
 import { createMatchingService, type ServiceError as MatchingError } from "./services/matchingService";
@@ -423,19 +424,8 @@ async function main(): Promise<void> {
   const chatStateRepo = postgresPool ? createPostgresChatStateRepository(postgresPool) : null;
   let initialAuthState: AuthStateSnapshot | undefined;
   let initialChatState: ChatPersistenceState | undefined;
-  let authPersistQueue: Promise<void> = Promise.resolve();
-  let authPersistenceError: unknown = null;
   let chatPersistQueue: Promise<void> = Promise.resolve();
   let chatPersistenceError: unknown = null;
-  const queueAuthStateSave = (state: AuthStateSnapshot): void => {
-    if (!authStateRepo) return;
-    authPersistQueue = authPersistQueue
-      .then(async () => { await authStateRepo.saveState(state); authPersistenceError = null; })
-      .catch((e: unknown) => {
-        authPersistenceError = e;
-        console.error("[Badehaus X] Failed to persist auth state.");
-      });
-  };
   const queueChatStateSave = (change: ChatPersistenceChange): void => {
     if (!chatStateRepo) return;
     chatPersistQueue = chatPersistQueue
@@ -455,6 +445,7 @@ async function main(): Promise<void> {
   }
 
   const freePlus = process.env.FREE_PLUS_ENABLED !== "false";
+  let authPersistence: ReturnType<typeof createAuthPersistence> | undefined;
   const rawAuthService = createAuthService({
     jwtSecret,
     freePlus,
@@ -462,15 +453,26 @@ async function main(): Promise<void> {
     adminEmails: parseAdminEmails(process.env.ADMIN_EMAILS),
     onVerificationCodeIssued: verificationCodeSender,
     initialState: initialAuthState,
-    onStateChanged: authStateRepo ? queueAuthStateSave : undefined
+    onStateChanged: authStateRepo ? state => authPersistence?.enqueue(state) : undefined
   });
+  if (authStateRepo && initialAuthState) {
+    authPersistence = createAuthPersistence(authStateRepo, rawAuthService.snapshotState(), state => {
+      rawAuthService.replaceState(state);
+      return rawAuthService.snapshotState();
+    });
+  }
+  const waitForAuthSave = () => authPersistence?.flush() ?? Promise.resolve("saved" as const);
 
   const publicGuestId=(token:string)=>createHmac("sha256",jwtSecret!).update(`guest-public-v2:${token}`).digest("hex");
   let securedGuests=new Map<string,number>();
   let guestPersistQueue:Promise<unknown>=Promise.resolve(),guestPersistError:unknown=null;
   let persistGuests=()=>{};
   const authService:AuthService={...rawAuthService,
-    getSession(token){const result=rawAuthService.getSession(token);if(result.ok && result.value.userId && rawAuthService.getUser(result.value.userId)?.emailVerified!==true)return {ok:false,error:{code:"EMAIL_VERIFICATION_REQUIRED",message:"Verify your email before continuing."}};if(result.ok && result.value.userType==="guest" && !securedGuests.has(publicGuestId(token)))return {ok:false,error:{code:"INVALID_SESSION",message:"Start a fresh guest session to continue."}};return result;},
+    resolveJWT(token) {
+      if (authPersistence?.recovering()) return { ok: false, error: { code: "INVALID_SESSION", message: "Session validation is temporarily unavailable." } };
+      return rawAuthService.resolveJWT(token);
+    },
+    getSession(token){if(authPersistence?.recovering())return {ok:false,error:{code:"INVALID_SESSION",message:"Session validation is temporarily unavailable."}};const result=rawAuthService.getSession(token);if(result.ok && result.value.userId && rawAuthService.getUser(result.value.userId)?.emailVerified!==true)return {ok:false,error:{code:"EMAIL_VERIFICATION_REQUIRED",message:"Verify your email before continuing."}};if(result.ok && result.value.userType==="guest" && !securedGuests.has(publicGuestId(token)))return {ok:false,error:{code:"INVALID_SESSION",message:"Start a fresh guest session to continue."}};return result;},
     createGuestSession(){const result=rawAuthService.createGuestSession();if(result.ok){securedGuests.set(publicGuestId(result.value.session.sessionToken),result.value.session.expiresAtMs);persistGuests();}return result;}
   };
   const domainSession=(session:AuthSession):AuthSession=>session.userType==="guest"?{...session,sessionToken:publicGuestId(session.sessionToken)}:session;
@@ -690,6 +692,11 @@ async function main(): Promise<void> {
     }
     next();
   });
+  app.use(async (req, res, next) => {
+    if (req.path === "/health" || !authPersistence?.recovering() || await authPersistence.recoverForRequest()) return next();
+    return res.status(503).json({ code: "STORAGE_ERROR", message: "Account storage is temporarily unavailable. Please retry." });
+  });
+
   async function finishRenewalSetup(checkoutId:string){
     if (freePlus) return;
     const checkout=await stripeRequest(`checkout/sessions/${encodeURIComponent(checkoutId)}`);
@@ -709,7 +716,7 @@ async function main(): Promise<void> {
       const subscription=await stripeRequest("subscriptions",new URLSearchParams({customer:checkout.customer,default_payment_method:method,"items[0][price]":process.env.STRIPE_PLUS_PRICE_ID!,"metadata[userId]":user.id,"metadata[renewalConsent]":"stripe-hosted-setup",payment_behavior:"default_incomplete"}),`reddoor-renewal:${setup.id}`);
       authService.updatePlus(user.id,{plusData:{...authService.getUser(user.id)!.plusData,stripePaymentMethodSaved:true,stripeAutoRenew:["active","trialing"].includes(subscription.status),stripeSubscriptionId:subscription.id,stripeSubscriptionStatus:subscription.status,stripeProcessedSetupIds:[...(current.plusData?.stripeProcessedSetupIds ?? []),setup.id]}});
     }
-    await authPersistQueue;if(authPersistenceError)throw new Error("Renewal persistence failed.");
+    if ((await waitForAuthSave()) !== "saved")throw new Error("Renewal persistence failed.");
   }
   app.post("/billing/webhook", express.raw({ type: "application/json", limit: "256kb" }), async (req, res) => {
     if (!process.env.STRIPE_WEBHOOK_SECRET?.trim()) return res.status(503).json({ message: "Billing is not configured." });
@@ -741,12 +748,12 @@ async function main(): Promise<void> {
         if(!user || user.plusData?.stripeScheduleId!==schedule.id)return res.status(400).json({message:"Unknown renewal schedule."});
         const subscriptionId=typeof schedule.subscription==="string"?schedule.subscription:schedule.subscription?.id;
         authService.updatePlus(user.id,{plusData:{...user.plusData,stripeScheduleStatus:schedule.status,stripeAutoRenew:schedule.status==="released"?user.plusData?.stripeAutoRenew===true:!["canceled","aborted"].includes(schedule.status)&&user.plusData?.stripePaymentMethodSaved===true,...(subscriptionId?{stripeSubscriptionId:subscriptionId}:{} )}});
-        await authPersistQueue;if(authPersistenceError)throw new Error("Renewal persistence failed.");return res.json({received:true});
+        if ((await waitForAuthSave()) !== "saved")throw new Error("Renewal persistence failed.");return res.json({received:true});
       }
 
       if(object.object==="customer"){
         const owner=authService.snapshotState().users.find(u=>u.plusData?.stripeCustomerId===object.id);
-        if(owner && !owner.plusData?.stripeSubscriptionId){const customer=await stripeRequest(`customers/${encodeURIComponent(object.id)}`),saved=Boolean(!customer.deleted&&customer.invoice_settings?.default_payment_method),current=authService.getUser(owner.id)!;authService.updatePlus(owner.id,{plusData:{...current.plusData,stripePaymentMethodSaved:saved,stripeAutoRenew:saved&&Boolean(current.plusData?.stripeScheduleId)&&!["canceled","aborted","completed"].includes(current.plusData?.stripeScheduleStatus ?? "")}});await authPersistQueue;if(authPersistenceError)throw new Error("Persistence failed.");return res.json({received:true});}
+        if(owner && !owner.plusData?.stripeSubscriptionId){const customer=await stripeRequest(`customers/${encodeURIComponent(object.id)}`),saved=Boolean(!customer.deleted&&customer.invoice_settings?.default_payment_method),current=authService.getUser(owner.id)!;authService.updatePlus(owner.id,{plusData:{...current.plusData,stripePaymentMethodSaved:saved,stripeAutoRenew:saved&&Boolean(current.plusData?.stripeScheduleId)&&!["canceled","aborted","completed"].includes(current.plusData?.stripeScheduleStatus ?? "")}});if ((await waitForAuthSave()) !== "saved")throw new Error("Persistence failed.");return res.json({received:true});}
       }
       const subscriptionId = object.object === "subscription" ? object.id : object.object === "customer" ? authService.snapshotState().users.find(u=>u.plusData?.stripeCustomerId===object.id)?.plusData?.stripeSubscriptionId : object.subscription ?? object.parent?.subscription_details?.subscription;
       if (typeof subscriptionId !== "string") return res.json({ received: true });
@@ -800,8 +807,7 @@ async function main(): Promise<void> {
         // Cancellation stops renewal; already paid or complimentary time remains available.
         authService.updatePlus(userId, { plusData });
       }
-      await authPersistQueue;
-      if (authPersistenceError) throw new Error("Subscription persistence failed.");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Subscription persistence failed.");
       if (grantPaidPeriod && periodEnd > Date.now()) recordMetric(() => metrics.billing(price.livemode === true ? "subscription_activated" : "test_paid_period_confirmed", `${subscription.id}:${periodEnd}`, user.id));
       if (event.type === "invoice.payment_failed") recordMetric(() => { if (price.livemode === true) metrics.billing("payment_failed", event.id); });
       if (subscription.status === "canceled" || subscription.cancel_at_period_end === true) recordMetric(() => { if (price.livemode === true) metrics.billing("subscription_canceled", subscription.id); });
@@ -1110,12 +1116,9 @@ async function main(): Promise<void> {
       return profile.ok ? profile.value.displayName : undefined;
     },
     async persist() {
-      await authPersistQueue;
-      if (authPersistenceError) {
-        queueAuthStateSave(authService.snapshotState());
-        await authPersistQueue;
-      }
-      if (authPersistenceError) throw new Error("Consent persistence failed.");
+      let outcome = await waitForAuthSave();
+      if (outcome === "retryable") outcome = await authPersistence?.retry() ?? "saved";
+      if (outcome !== "saved") throw new Error("Consent persistence failed.");
     },
     send: emailSender ? async message => {
       const result = await emailSender.sendMail({ ...message, ...brandedEmail(message.subject, message.text), from: process.env.MARKETING_FROM?.trim() });
@@ -1162,8 +1165,7 @@ async function main(): Promise<void> {
     if (typeof req.body.analyticsConsent !== "boolean") return res.status(400).json({ message: "Choose whether to share usage statistics." });
     const consent = req.body.analyticsConsent;
     authService.updatePlus(actor.user.id, { plusData: { ...actor.user.plusData, analyticsConsent: consent } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save privacy preference." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save privacy preference." });
     recordMetric(() => metrics.consent(actor.user.id, consent, cohortFor(actor.user), actor.user.createdAtMs));
     await metricsQueue;
     if (metricsWriteError) return res.status(503).json({ message: "Privacy preference saved, but measurement cleanup could not finish. Please retry." });
@@ -1183,15 +1185,14 @@ async function main(): Promise<void> {
     try {const code=promoCode(req.body?.code),expires=launchGrant(code)!;const user=authService.getUser(actor.user.id)!;if(user.plusData?.redeemedPromoCodes?.includes(code))return res.status(409).json({message:"You already used this promo code."});
       const permanent=user.tier==="premium"&&user.plusExpiresAtMs===undefined;
       authService.updatePlus(user.id,{tier:"premium",...(permanent?{}:{plusExpiresAtMs:Math.max(user.plusExpiresAtMs ?? 0,expires)}),plusData:{...user.plusData,redeemedPromoCodes:[...(user.plusData?.redeemedPromoCodes ?? []),code]}});
-      await authPersistQueue;if(authPersistenceError)return res.status(503).json({message:"Unable to save this promotion. Please retry."});return res.json({ok:true,providerTutorial:false,expiresAtMs:expires});
+      if ((await waitForAuthSave()) !== "saved")return res.status(503).json({message:"Unable to save this promotion. Please retry."});return res.json({ok:true,providerTutorial:false,expiresAtMs:expires});
     }catch(e){return res.status(400).json({message:(e as Error).message});}
   });
   let priorityRadiusKm = await communityRepository.readSetting<number>("priorityRadiusKm") ?? DEFAULT_PRIORITY_RADIUS_KM;
   const recentPriority = new Map<string, { lat: number; lng: number; updatedAtMs: number }>();
   const membershipChange = async (id: string, data: PlusData) => {
     authService.updatePlus(id, { plusData: data });
-    await authPersistQueue;
-    if (authPersistenceError) throw new Error("Membership update could not be saved.");
+    if ((await waitForAuthSave()) !== "saved") throw new Error("Membership update could not be saved.");
   };
   if (!googlePlayEdition) {
     installAdultLibraryRoutes(app, {
@@ -1376,8 +1377,7 @@ async function main(): Promise<void> {
       return res.status(403).json({ message: "Approve a private album request to grant access." });
     }
     authService.updatePlus(actor.user.id, { plusData: { ...latest, ...data } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save preferences. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save preferences. Please retry." });
     return res.json({ ok: true });
   });
   function albumPeer(viewerId: string, peerId: string) {
@@ -1427,8 +1427,7 @@ async function main(): Promise<void> {
     if (!pending.has(actor.user.id) && pending.size >= 100) return res.status(409).json({ message: "This member has too many pending requests." });
     pending.add(actor.user.id);
     authService.updatePlus(owner.id, { plusData: { ...data, albumRequests: [...pending] } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save the request. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save the request. Please retry." });
     return res.json({ status: "pending" });
   });
   app.post("/plus/album-requests/:memberId/respond", async (req, res) => {
@@ -1449,8 +1448,7 @@ async function main(): Promise<void> {
     if (action === "revoke") access.delete(id);
     pending.delete(id);
     authService.updatePlus(actor.user.id, { plusData: { ...data, albumRequests: [...pending], albumSharedWith: [...access] } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save the response. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save the response. Please retry." });
     return res.json({ ok: true });
   });
   app.get("/plus/albums/:userId", async (req, res) => {
@@ -1607,10 +1605,10 @@ async function main(): Promise<void> {
       }
       if(deferred){
         let customer=actor.user.plusData?.stripeCustomerId;
-        if(!customer){const created=await stripeRequest("customers",new URLSearchParams({email:actor.user.email,"metadata[userId]":actor.user.id}),`reddoor-customer:${actor.user.id}`);customer=created.id;authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCustomerId:customer}});await authPersistQueue;if(authPersistenceError)throw new Error("Unable to save customer.");}
+        if(!customer){const created=await stripeRequest("customers",new URLSearchParams({email:actor.user.email,"metadata[userId]":actor.user.id}),`reddoor-customer:${actor.user.id}`);customer=created.id;authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCustomerId:customer}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save customer.");}
         const setupParams=new URLSearchParams({mode:"setup",customer:customer!,currency:"cad",client_reference_id:actor.user.id,"metadata[userId]":actor.user.id,"metadata[flow]":"launch-renewal","setup_intent_data[metadata][userId]":actor.user.id,success_url:appUrl+"?billing=success",cancel_url:appUrl+"?billing=cancelled","custom_text[submit][message]":"Save your payment method and enroll in Badehaus X Plus: CAD $7.99 monthly starting January 1, 2027 (Pacific time), until you cancel. No charge today."});
         const checkout=await stripeRequest("checkout/sessions",setupParams,`reddoor-enroll:${actor.user.id}:${priorCheckoutId ?? "initial"}`);
-        authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCheckoutSessionId:checkout.id}});await authPersistQueue;if(authPersistenceError)throw new Error("Unable to save checkout.");return res.json({url:checkout.url});
+        authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCheckoutSessionId:checkout.id}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save checkout.");return res.json({url:checkout.url});
       }
       const params = new URLSearchParams({ mode: "subscription", "line_items[0][price]": priceId, "line_items[0][quantity]": "1", "subscription_data[metadata][userId]": actor.user.id, client_reference_id: actor.user.id, success_url: appUrl + "?billing=success", cancel_url: appUrl + "?billing=cancelled" });
       if (founder) {
@@ -1639,8 +1637,7 @@ async function main(): Promise<void> {
       const checkout = await stripeRequest("checkout/sessions", params, `reddoor-plus:${actor.user.id}:${deferred?"renewal":founder?"founder":referral?"referral":"paid"}:${priorCheckoutId ?? "initial"}`);
       const latestUser = authService.getUser(actor.user.id)!;
       authService.updatePlus(actor.user.id, { plusData: { ...latestUser.plusData, stripeCheckoutSessionId: checkout.id, ...(referral ? { priorityReferralOwnerId: referralOwnerId } : {}) } });
-      await authPersistQueue;
-      if (authPersistenceError) return res.status(503).json({ message: "Unable to save checkout. Please retry." });
+      if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save checkout. Please retry." });
       recordMetric(() => metrics.billing(price.livemode === true ? "checkout_started" : "test_checkout_started", checkout.id));
       return res.json({ url: checkout.url });
     } catch (e) { return res.status(502).json({ message: (e as Error).message }); }
@@ -1648,7 +1645,7 @@ async function main(): Promise<void> {
   };
   app.post("/billing/checkout",checkoutHandler);
   app.post("/billing/enroll",checkoutHandler);
-  app.post("/billing/enrollment/cancel",async(req,res)=>{const actor=plusUser(req,res);if(!actor)return;const id=actor.user.plusData?.stripeScheduleId;if(!id)return res.status(400).json({message:"No scheduled renewal."});try{await stripeRequest(`subscription_schedules/${encodeURIComponent(id)}/cancel`,new URLSearchParams());authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeAutoRenew:false,stripeScheduleStatus:"canceled"}});await authPersistQueue;if(authPersistenceError)throw new Error("Unable to save cancellation.");return res.json({ok:true});}catch{return res.status(502).json({message:"Unable to cancel the scheduled renewal. Please retry."});}});
+  app.post("/billing/enrollment/cancel",async(req,res)=>{const actor=plusUser(req,res);if(!actor)return;const id=actor.user.plusData?.stripeScheduleId;if(!id)return res.status(400).json({message:"No scheduled renewal."});try{await stripeRequest(`subscription_schedules/${encodeURIComponent(id)}/cancel`,new URLSearchParams());authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeAutoRenew:false,stripeScheduleStatus:"canceled"}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save cancellation.");return res.json({ok:true});}catch{return res.status(502).json({message:"Unable to cancel the scheduled renewal. Please retry."});}});
   app.post("/billing/portal", async (req, res) => {
     const actor = plusUser(req, res); if (!actor) return;
     const customer = actor.user.plusData?.stripeCustomerId;
@@ -1661,7 +1658,10 @@ async function main(): Promise<void> {
   app.post("/auth/guest", async (_req, res) => {
     const result = authService.createGuestSession();
     if (!result.ok) return sendError(res, result.error);
-    await guestPersistQueue;if(guestPersistError)return res.status(503).json({message:"Unable to create a guest session. Please retry."});
+    const [outcome] = await Promise.all([waitForAuthSave(), guestPersistQueue]);
+    if (outcome !== "saved" || guestPersistError) {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to create a guest session. Please retry." });
+    }
     return res.status(200).json({...result.value,session:clientSession(result.value.session)});
   });
 
@@ -1697,8 +1697,7 @@ async function main(): Promise<void> {
     if (!identity) return res.status(401).json({ message: "Google sign-in could not be verified. Please try again." });
     const result = authService.loginWithGoogle(identity);
     if (!result.ok) return sendError(res, result.error);
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save your session. Please try again." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your session. Please try again." });
     return res.json(result.value);
   });
 
@@ -1736,8 +1735,7 @@ async function main(): Promise<void> {
       const result = authService.registerWithGoogle(identity, age, phoneE164, req.body?.promoCode,
         req.body?.analyticsConsent === true, req.body?.marketingConsent === true, accepted);
       if (!result.ok) return sendError(res, result.error);
-      await authPersistQueue;
-      if (authPersistenceError) return res.status(503).json({ message: "Unable to save your registration. Please try again." });
+      if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your registration. Please try again." });
       const user = authService.getUser(result.value.user.id);
       if (user) {
         recordMetric(() => metrics.registration(user.id, cohortFor(user), user.plusData?.analyticsConsent === true));
@@ -1749,6 +1747,7 @@ async function main(): Promise<void> {
     const result = authService.register(email, password, phoneE164, req.body?.promoCode,
       req.body?.analyticsConsent === true, req.body?.marketingConsent === true, accepted);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const created = authService.listUsers().find(user => user.email === result.value.email);
     const user = created ? authService.getUser(created.id) : undefined;
     if (user) recordMetric(() => metrics.registration(user.id, cohortFor(user), user.plusData?.analyticsConsent === true));
@@ -1756,11 +1755,12 @@ async function main(): Promise<void> {
     return res.json({ ...registration, emailDeliveryAccepted: await delivery });
   });
 
-  app.post("/auth/verify-email", (req, res) => {
+  app.post("/auth/verify-email", async (req, res) => {
     const email = (req.body as any)?.email;
     const code = (req.body as any)?.code;
     const result = authService.verifyEmail(email, code);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const ownerId = result.value.session?.userId ? authService.getUser(result.value.session.userId)?.plusData?.priorityReferralOwnerId : undefined;
     if (ownerId) notifyReferral(ownerId, "Badehaus X verified referral", "Someone verified their account after registering with your referral code.");
     return res.status(200).json(result.value);
@@ -1771,6 +1771,7 @@ async function main(): Promise<void> {
     const email = (req.body as any)?.email;
     const result = authService.resendVerificationCode(email);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const { delivery, ...registration } = result.value;
     if (await delivery === false) return res.status(503).json({
       code: "VERIFICATION_DELIVERY_FAILED", message: "The email provider could not send the code. Wait one minute and try again."
@@ -1786,8 +1787,8 @@ async function main(): Promise<void> {
     const reset = authService.requestPasswordReset(req.body?.email);
     if (reset) {
       resetBase.hash = `reset=${reset.token}`;
-      void authPersistQueue.then(() => {
-        if (authPersistenceError) throw new Error("Persistence unavailable");
+      void waitForAuthSave().then(outcome => {
+        if (outcome !== "saved") throw new Error("Persistence unavailable");
         return emailSender.sendMail({ from: transactionalFrom, to: reset.email, ...brandedEmail(
           "Reset your Badehaus X password",
           "This link expires in 15 minutes and can be used once. If you did not request this, ignore this email.",
@@ -1800,19 +1801,19 @@ async function main(): Promise<void> {
   app.post("/auth/password-reset/confirm", async (req, res) => {
     const result = authService.resetPassword(req.body?.token, req.body?.password);
     if (!result.ok) return sendError(res, result.error);
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save your password. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your password. Please retry." });
     return res.json({ ok: true });
   });
-  app.post("/auth/login", (req, res) => {
+  app.post("/auth/login", async (req, res) => {
     const email = (req.body as any)?.email;
     const password = (req.body as any)?.password;
     const result = authService.login(email, password);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json(result.value);
   });
 
-  app.post("/auth/verify-age", (req, res) => {
+  app.post("/auth/verify-age", async (req, res) => {
     const sessionToken = (req.body as any)?.sessionToken ?? getSessionToken(req);
     const ageYears = (req.body as any)?.ageYears;
     if (req.body?.ageDeclaration !== true) return res.status(400).json({
@@ -1820,6 +1821,7 @@ async function main(): Promise<void> {
     });
     const result = authService.verifyAge(sessionToken, ageYears);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ session: clientSession(result.value) });
   });
 
@@ -2026,7 +2028,7 @@ async function main(): Promise<void> {
       if (!result.ok) return sendError(res, result.error);
       return res.status(200).json({ favorites: result.value });
     } catch {
-      return res.status(503).json({ message: "Unable to load favorites. Please retry." });
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to load favorites. Please retry." });
     }
   });
 
@@ -2039,7 +2041,7 @@ async function main(): Promise<void> {
       if (!result.ok) return sendError(res, result.error);
       return res.status(200).json(result.value);
     } catch {
-      return res.status(503).json({ message: "Unable to save favorites. Please refresh before retrying." });
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save favorites. Please refresh before retrying." });
     }
   });
 
@@ -2354,12 +2356,13 @@ async function main(): Promise<void> {
     return res.status(200).json({ users: authService.listUsers() });
   });
 
-  app.post("/admin/users/:userId/ban", (req, res) => {
+  app.post("/admin/users/:userId/ban", async (req, res) => {
     const adminSessionResult = requireAdminSession(req, res);
     if (!adminSessionResult) return;
     const targetUserId = (req.params as any)?.userId;
     const result = authService.banUser(targetUserId, (req.body as any)?.reason);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ user: result.value });
   });
 
@@ -2370,18 +2373,18 @@ async function main(): Promise<void> {
     if (await accountDeletion?.inProgress(targetUserId)) return res.status(409).json({ message: "Account deletion is in progress." });
     const result = authService.unbanUser(targetUserId);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ user: result.value });
   });
 
   installCustomerImportRoutes(app, {
     auth: authService, profiles: profileService, admin: requireAdminSession,
     async persist() {
-      await authPersistQueue;
-      if (authPersistenceError) throw new Error("Account persistence unavailable.");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Account persistence unavailable.");
     },
   });
 
-  app.post("/admin/users/create", (req, res) => {
+  app.post("/admin/users/create", async (req, res) => {
     if (!requireAdminSession(req, res)) return;
     const email = (req.body as any)?.email;
     const password = (req.body as any)?.password;
@@ -2391,6 +2394,7 @@ async function main(): Promise<void> {
     const role = (req.body as any)?.role;
     const result = authService.adminCreateUser(email, password, phoneE164, userType, tier, role, { requireEmailVerification: true });
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const { id, email: createdEmail, userType: createdType, tier: createdTier, role: createdRole,
       ageVerified, emailVerified, createdAtMs } = result.value;
     return res.status(201).json({ user: { id, email: createdEmail, userType: createdType, tier: createdTier,
@@ -2564,20 +2568,22 @@ async function main(): Promise<void> {
     return res.status(200).json({ mode: sessionResult.value.mode });
   });
 
-  app.post("/mode/hybrid-opt-in", (req, res) => {
+  app.post("/mode/hybrid-opt-in", async (req, res) => {
     const token = getSessionToken(req);
     const optIn = (req.body as any)?.optIn;
     const result = authService.setHybridOptIn(token ?? "", optIn === true);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ session: clientSession(result.value) });
   });
 
-  app.post("/mode", (req, res) => {
+  app.post("/mode", async (req, res) => {
     const token = getSessionToken(req);
     const mode = getModeFromBody(req);
     if (!mode) return sendError(res, { code: "UNAUTHORIZED_ACTION", message: "Invalid mode." });
     const result = authService.setMode(token ?? "", mode);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ session: clientSession(result.value) });
   });
 
@@ -2631,7 +2637,7 @@ async function main(): Promise<void> {
 
   // Standalone release: the preserved bridge module is deliberately not registered.
   app.use(["/md", "/integrations/md", "/api/md", "/api/integrations/md"], (_req, res) => res.status(404).json({ code: "FEATURE_DISABLED", message: "This feature is unavailable in the standalone release." }));
-  installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>!authPersistenceError&&!chatPersistenceError&&!safetyPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
+  installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>(authPersistence?.healthy() ?? true)&&!chatPersistenceError&&!safetyPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
   const live = installLiveRoutes(app, {
     disabled: googlePlayEdition,
     session: (req, res) => plusUser(req, res)?.session ?? null,
@@ -2705,7 +2711,7 @@ async function main(): Promise<void> {
       safeBroadcast(gateway.broadcast, "presence_removed", { key, hideProfile });
     },
     member:plusUser,admin:requireAdminSession,
-    persist:async()=>{await authPersistQueue;if(authPersistenceError)throw new Error("Persistence unavailable");},push:pushService,
+    persist:async()=>{if ((await waitForAuthSave()) !== "saved")throw new Error("Persistence unavailable");},push:pushService,
     privatePhoto:async(media)=>{if(mediaStorageMode==="s3"){const url=await mediaStorage.presignGetObject({bucket:s3Bucket,key:media.objectKey,expiresInSeconds:30});const response=await fetch(url);if(!response.ok)return null;return {data:Buffer.from(await response.arrayBuffer()),mimeType:media.mimeType};}return mediaStorageMode==="local"?(mediaStorage as LocalObjectStorage).getObject(media.objectKey):await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);}
   });
   // Presence
@@ -3249,8 +3255,7 @@ async function main(): Promise<void> {
       const billing = user?.plusData;
       if (user) {
         authService.banUser(userId, "Account deletion in progress");
-        await authPersistQueue;
-        if (authPersistenceError) throw new Error("Unable to revoke account sessions");
+        if ((await waitForAuthSave()) !== "saved") throw new Error("Unable to revoke account sessions");
         safeBroadcast(gateway.broadcast, "presence_removed", { key: `user:${userId}`, hideProfile: true });
       }
       if (billing?.stripeCheckoutSessionId) {
@@ -3299,8 +3304,7 @@ async function main(): Promise<void> {
         for (const id of Object.keys(likes)) likes[id] = likes[id].filter(liker => liker !== userId);
       });
       authService.eraseUser(userId);
-      await authPersistQueue;
-      if (authPersistenceError) throw new Error("Account removal could not be persisted");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Account removal could not be persisted");
     }
   }) : null;
 
@@ -3339,7 +3343,7 @@ async function main(): Promise<void> {
     stopGrowth();
     clearInterval(autoReplyTimer);
     clearInterval(scheduledDiscoveryTimer);
-    await Promise.allSettled([authPersistQueue, chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
+    await Promise.allSettled([waitForAuthSave(), chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
     if (postgresPool) {
       await postgresPool.end();
     }

@@ -124,7 +124,9 @@ async function writeStore(filePath: string, store: PersistedStore): Promise<void
     await fs.writeFile(temporary, JSON.stringify(store, null, 2), { flag: "wx", mode: 0o600 });
     await fs.rename(temporary, filePath);
   } finally {
-    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    await fs.rm(temporary, { force: true }).catch(() => {
+      console.error("[Badehaus X] Could not remove a staged signup file.");
+    });
   }
 }
 

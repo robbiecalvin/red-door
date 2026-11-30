@@ -58,3 +58,25 @@ it("handles idle PostgreSQL errors without logging error data", async () => {
     await pool.end();
   }
 });
+
+
+it("reports failed signup staging cleanup and preserves the replacement error", async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "phase02-signup-cleanup-"));
+  const filePath = join(dir, "signups.json");
+  try {
+    const replacementError = new Error("synthetic replacement failure");
+    const service = createEarlyAccessService({ filePath, membershipCodeGenerator: () => "FIXTURE" });
+    jest.spyOn(fsp, "rename").mockRejectedValueOnce(replacementError);
+    jest.spyOn(fsp, "rm").mockRejectedValueOnce(new Error("private fixture path and email"));
+    const report = jest.spyOn(console, "error").mockImplementation(() => {});
+    await expect(service.registerInterest("Synthetic Member", "private@example.invalid")).rejects.toBe(replacementError);
+    expect(report.mock.calls).toEqual([["[Badehaus X] Could not remove a staged signup file."]]);
+    const files = fs.readdirSync(dir);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatch(/^signups\.json\..*\.tmp$/);
+    expect(fs.statSync(join(dir, files[0])).mode & 0o777).toBe(0o600);
+  } finally {
+    jest.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

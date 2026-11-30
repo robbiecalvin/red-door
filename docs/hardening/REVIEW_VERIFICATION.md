@@ -1,0 +1,28 @@
+# CodeRabbit verification
+
+After each coherent fix batch, run local tests first. From repository root, use `coderabbit usage` to check allowance, then `coderabbit review --deep --fresh --uncommitted --agent` for uncommitted changes, or `coderabbit review --deep --fresh --committed --base-commit <pre-fix-sha> --agent` for committed changes. Replace placeholder with actual SHA. Do not pass --use-credits. Additional context is limited to 16 KiB; omit broad folders. Save logs outside repository. Compare findings by behavior, not line number. A clean diff review is not proof of whole-repository safety. No old PRs need modification.
+
+Final gate: all 179 IDs accounted for, confirmed blockers resolved, tests passed, product decisions documented, residual risk and uncovered files reported. No automatic deployment.
+
+## Independent review corrections
+
+The complete checkpoint review of `85a7898` contained 14 findings. Source inspection confirmed all 14. The separate `PHASE_01_REVIEW_FINDINGS.csv` links the original IDs and records evidence and tests. The original 179-finding register is unchanged. Consent durability and its error contract were addressed together, as were provider error handling and pending-stream coverage. The two LiveKit verification findings share the corrected admission and cleanup path.
+
+The corrected disposable LiveKit check confirmed the protocol join response and provider-side admission, observed an open viewer immediately before room deletion, then verified disconnection and rejection of both earlier credentials. Hosted provider configuration remains a release condition. Location migration rehearsals remain synthetic. The consent journal keeps an accepted opt-out intent effective across restart while the account file is unavailable. If intent storage itself is unavailable, the request fails with HTTP 503 and must be retried.
+
+## Final corrective pass
+
+The second CodeRabbit review compared `88364c4` with `85a7898`. Source inspection confirmed all four findings, including the startup privacy finding. The correction register now has 18 entries and links the overlapping original findings. The original 179-entry register remains unchanged.
+
+- **CR-P01-015.** With the startup migration authorized, the file-backed profile repository flushes a staged file and atomically replaces the legacy snapshot before serving reads. A failed required write aborts initialization. Clean stores are left alone, and guest profiles are excluded from rewritten snapshots. The server setting `AUTHORIZE_PROFILE_STARTUP_PRIVACY_CLEANUP=true` is opt-in and must remain unset in production until the legacy migration is approved.
+- **CR-P01-016.** A pre-send suppression reservation is retryable. A failed suppression read prevents sending, and a failed release write emits a redacted diagnostic. On the next attempt, a worker can replace the stale reservation. Only the worker that still holds the reservation can record the durable send claim. Terminal outcomes and uncertain acceptance keep their existing handling.
+- **CR-P01-017.** Reviewed S3 reads distinguish absence from provider failure. Album, group, and chat callers recheck access and report authorized storage failures as redacted HTTP 503 responses with `STORAGE_ERROR`. Missing or revoked media remains unavailable. Direct review routes retain their 503 response and include the stable code.
+- **CR-P01-018.** Both deferred LiveKit signing promises are unconditionally released before settling pending requests and closing the test server. The concurrency and access assertions are intact.
+
+Production release conditions remain unchanged. Verify the intended hosted LiveKit provider with the room-closure admission check before enabling Live. Separately approve the handling of legacy coordinates, actor-linked venue history, browser state and backups. All startup-write and migration rehearsals used synthetic stores.
+
+## Phase 02 independent review correction
+
+The supplied Phase 02 review of the committed diff from `fce6bc3` covered 17 files and reported two minors, one unverified persistence concern, and zero confirmed major or critical findings. Independent local reproduction confirmed the persistence concern and both minors. The [Phase 02 review findings register](PHASE_02_REVIEW_FINDINGS.csv) records each disposition and links the original finding IDs.
+
+Local verification includes two complete backend processes sharing disposable PostgreSQL 17, a held row lock to queue overlapping requests, and a backend restart. The test reproduces the original queue failure and checks the fix through production HTTP handlers. The [Phase 02 implementation report](../phase-02-hardening-report.md) records the test and build results. The material auth correction requires an independent review before Phase 02 can close. No additional source was sent for review.

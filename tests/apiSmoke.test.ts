@@ -628,11 +628,17 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const stagedCommunity = path.join(root, "backend/.data/community.json.tmp");
     fs.mkdirSync(stagedCommunity);
     try {
-      await request("/favorites/toggle", {targetUserId:peer.id}, member.token, undefined, 503);
+      expect(await request("/favorites/toggle", {targetUserId:peer.id}, member.token, undefined, 503)).toEqual({
+        code: "STORAGE_ERROR", message: "Unable to save favorites. Please refresh before retrying."
+      });
       expect((await request("/favorites", undefined, member.token)).favorites).not.toContain(peer.id);
     } finally {
       fs.rmdirSync(stagedCommunity);
     }
+    await armRead("favorites-read-failure");
+    expect(await request("/favorites", undefined, member.token, undefined, 503)).toEqual({
+      code: "STORAGE_ERROR", message: "Unable to load favorites. Please retry."
+    });
     expect(await request("/favorites/toggle", {targetUserId:peer.id}, member.token)).toMatchObject({isFavorite:true});
     const sent=await request("/chat/send",{chatKind:"cruise",toKey:`user:${peer.id}`,text:"Persistent private conversation"},member.token);
 

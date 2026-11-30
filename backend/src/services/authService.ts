@@ -122,8 +122,14 @@ export type AuthService = Readonly<{
   updatePlus(userId: string, update: { phoneE164?: string; tier?: SubscriptionTier; plusExpiresAtMs?: number; plusData?: PlusData }): Result<StoredUser>;
   persistLocalUsers(): void;
   snapshotState(): AuthStateSnapshot;
+  replaceState(state: AuthStateSnapshot): void;
   eraseUser(userId: string): void;
 }>;
+
+export function revokesAuthSessions(before: StoredUser, after?: StoredUser): boolean {
+  return !after || before.passwordHashB64 !== after.passwordHashB64 ||
+    (typeof after.bannedAtMs === "number" && before.bannedAtMs !== after.bannedAtMs);
+}
 
 export type AuthStateSnapshot = Readonly<{
   users: ReadonlyArray<StoredUser>;
@@ -1090,6 +1096,12 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       return ok(next);
     },
     persistLocalUsers: persistUsers,
+    replaceState(state) {
+      usersByEmail.clear();
+      usersById.clear();
+      sessionsByToken.clear();
+      hydrateInitialState(state);
+    },
     snapshotState(): AuthStateSnapshot {
       return snapshotStateInternal();
     }

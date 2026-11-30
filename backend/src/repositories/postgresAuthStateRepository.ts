@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 
-import type { AuthStateSnapshot, Session, StoredUser } from "../services/authService";
+import { revokesAuthSessions, type AuthStateSnapshot, type Session, type StoredUser } from "../services/authService";
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -115,6 +115,12 @@ function parseSession(row: Record<string, unknown>): Session | null {
   };
 }
 
+export class AuthStateConflictError extends Error {
+  constructor() {
+    super("Stored authentication state changed in another writer.");
+  }
+}
+
 export type AuthStateRepository = Readonly<{
   loadState(): Promise<AuthStateSnapshot>;
   saveState(state: AuthStateSnapshot): Promise<void>;
@@ -136,23 +142,32 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
   ) {
     const result = await client.query(`SELECT xmin::text AS version FROM ${table} WHERE ${key} = $1 FOR UPDATE`, [id]);
     if (deleting && !result.rows.length) return;
-    if (result.rows[0]?.version !== version) throw new Error("Stored authentication state changed in another writer.");
+    if (result.rows[0]?.version !== version) throw new AuthStateConflictError();
   }
 
   return {
     async loadState(): Promise<AuthStateSnapshot> {
-      const [usersRes, sessionsRes] = await Promise.all([
-        pool.query(
+      const client = await pool.connect();
+      let usersRes, sessionsRes;
+      try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        usersRes = await client.query(
           `SELECT xmin::text AS version, id, email, phone_e164, user_type, tier, role, age_verified, email_verified, banned_at_ms, banned_reason,
                   verification_code_salt_b64, verification_code_hash_b64, verification_code_expires_at_ms,
                   password_salt_b64, password_hash_b64, created_at_ms, plus_expires_at_ms, plus_data, password_reset_token_hash, password_reset_expires_at_ms, verification_security
            FROM auth_users`
-        ),
-        pool.query(
+        );
+        sessionsRes = await client.query(
           `SELECT xmin::text AS version, session_token, user_type, tier, role, mode, user_id, age_verified, hybrid_opt_in, expires_at_ms
            FROM auth_sessions`
-        )
-      ]);
+        );
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
 
       const users: StoredUser[] = [];
       for (const row of usersRes.rows) {
@@ -259,7 +274,7 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
         for (const session of changedSessions) {
           if (session.userId) {
             const owner = nextUsers.get(session.userId);
-            if (!owner) throw new Error("Stored authentication session owner no longer exists.");
+            if (!owner) throw new AuthStateConflictError();
             await requireCurrent(client, "auth_users", "id", session.userId, owner.version);
           }
           const previous = sessionsBaseline.get(session.sessionToken);
@@ -295,14 +310,23 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
           nextSessions.set(session.sessionToken, { value: JSON.stringify(session), version: result.rows[0].version });
         }
 
-        for (const id of deletedUsers) {
-          await client.query("DELETE FROM auth_sessions WHERE user_id = $1", [id]);
+        const revokedOwners = [...deletedUsers];
+        for (const user of changedUsers) {
+          const previous = usersBaseline.get(user.id);
+          if (!previous) continue;
+          const before = JSON.parse(previous.value) as StoredUser;
+          if (revokesAuthSessions(before, user)) revokedOwners.push(user.id);
+        }
+        for (const id of revokedOwners) {
+          const revoked = await client.query("DELETE FROM auth_sessions WHERE user_id = $1 RETURNING session_token", [id]);
+          for (const row of revoked.rows) nextSessions.delete(row.session_token);
         }
         await client.query("COMMIT");
         usersBaseline = nextUsers;
         sessionsBaseline = nextSessions;
       } catch (e) {
         await client.query("ROLLBACK");
+        if ((e as { code?: string } | null)?.code === "23505") throw new AuthStateConflictError();
         throw e;
       } finally {
         client.release();

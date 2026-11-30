@@ -28,6 +28,17 @@ Module._load = function (request, ...args) {
   if (request.endsWith("/services/googleSignIn")) return {
     ...source, createGoogleSignIn: () => ({ challenge: () => null })
   };
+  if (request.endsWith("/repositories/communityRepository")) return {
+    ...source, async createCommunityRepository(...params) {
+      const repository = await source.createCommunityRepository(...params);
+      return { ...repository, readSetting(key) {
+        if (key === "favorites" && holds.delete("favorites-read-failure")) {
+          return Promise.reject(new Error("Synthetic favorites read failure."));
+        }
+        return repository.readSetting(key);
+      } };
+    }
+  };
   const target = Object.entries(targets).find(([suffix]) => request.endsWith(suffix))?.[1];
   if (!target) return source;
   const [factory, method, kind] = target;
