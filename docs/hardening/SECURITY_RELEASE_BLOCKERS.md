@@ -1,6 +1,8 @@
 # Proposed release blockers
 
-All entries require verification. If confirmed, block release until repaired or explicitly risk-accepted by owner. Review all security-classified findings, even outside phase 1.
+All entries require verification. Confirmed mandatory product security and privacy requirements must be satisfied before release. The owner may explicitly accept only discretionary residual risks. Review all security-classified findings, even outside Phase 01.
+
+B006 and B039 block production release until verification establishes compliance with the prohibition on storing exact GPS coordinates. Approval to run a production migration authorizes execution only. Compliance requires separate verification of the resulting production data handling. Acceptance of discretionary residual risk cannot substitute for either step. Production cleanup requires explicit authorization.
 
 - B002: Stop dropping unparsable rows on load. The next save deletes them permanently. (`backend/src/repositories/postgresAuthStateRepository.ts`)
 - B006: Exact travel coordinates are written to `travel_mode_json` without coarsening or randomization. (`backend/src/repositories/postgresProfileRepository.ts`)
@@ -81,3 +83,9 @@ CR-P02-001 confirmed that a stale auth mutation could poison subsequent saves ev
 The two outstanding production conditions still apply. Keep Live disabled on unverified hosted LiveKit configurations until credential revocation is verified. Obtain explicit approval before handling production legacy coordinates, actor-linked venue history, browser state or backups. B013 and B053 remain Phase 05 chat acknowledgment and recovery work.
 
 [Phase 02 review findings](PHASE_02_REVIEW_FINDINGS.csv)
+
+## Second Phase 02 review
+
+CR-P02-005 removes the duplicate verification-attempt cache and uses authoritative attempt state after reconciliation. CR-P02-006 keeps auth-backed requests gated until storage recovery completes. Local PostgreSQL HTTP tests verified these changes. The correction remains at the independent review gate.
+
+CR-P02-007 confirms that B006 and B039 remain production release blockers. Synthetic coarsening and migration evidence verifies local behavior. Production compliance requires evidence from an authorized production process. The hosted LiveKit revocation condition also remains open.

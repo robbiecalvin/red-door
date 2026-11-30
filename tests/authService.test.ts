@@ -1022,3 +1022,21 @@ describe("authService", () => {
     expect(badLogin.error.code).toBe("UNAUTHORIZED_ACTION");
   });
 });
+
+it("uses reconciled verification attempt state and expires its fifteen-minute window", () => {
+  let now = 1_800_000_000_000;
+  const auth = createAuthService({ jwtSecret: "verification-fixture", nowMs: () => now,
+    initialState: { users: [], sessions: [] }, emailOnlyVerification: true,
+    verificationCodeGenerator: () => "123456", onVerificationCodeIssued: () => undefined });
+  const email = "reconcile@example.invalid";
+  expect(auth.register(email, "Strong-Test123!", "").ok).toBe(true);
+  expect(auth.verifyEmail(email, "000000")).toMatchObject({ error: { code: "INVALID_VERIFICATION_CODE" } });
+  const before = auth.snapshotState().users[0];
+  auth.replaceState({ users: [{ ...before, verificationAttemptCount: 5 }], sessions: [] });
+  expect(auth.verifyEmail(email, "123456")).toMatchObject({ error: { code: "RATE_LIMITED" } });
+  expect(auth.snapshotState().users[0].verificationAttemptCount).toBe(5);
+  now += 900_001;
+  expect(auth.resendVerificationCode(email).ok).toBe(true);
+  expect(auth.verifyEmail(email, "000000")).toMatchObject({ error: { code: "INVALID_VERIFICATION_CODE" } });
+  expect(auth.snapshotState().users[0]).toMatchObject({ verificationAttemptCount: 1, verificationAttemptStartedAtMs: now });
+});

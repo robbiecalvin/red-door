@@ -24,14 +24,13 @@ function comparableSession(session?: Session) {
   return JSON.parse(JSON.stringify({ ...stored, role: stored.role ?? "user" }));
 }
 
-function changes<T>(before: readonly T[], after: readonly T[], keyOf: (row: T) => string,
-  project: (row?: T) => unknown): RowChange<T>[] {
+function changes<T>(before: readonly T[], after: readonly T[], keyOf: (row: T) => string): RowChange<T>[] {
   const previous = new Map(before.map(row => [keyOf(row), row]));
   const result: RowChange<T>[] = [];
   for (const row of after) {
     const key = keyOf(row);
     const old = previous.get(key);
-    if (old !== row && !isDeepStrictEqual(project(old), project(row))) result.push({ key, before: old, after: row });
+    if (old !== row) result.push({ key, before: old, after: row });
     previous.delete(key);
   }
   for (const [key, old] of previous) result.push({ key, before: old });
@@ -43,7 +42,9 @@ function apply<T>(rows: readonly T[], edits: RowChange<T>[], keyOf: (row: T) => 
   const next = new Map(rows.map(row => [keyOf(row), row]));
   for (const { key, before, after } of edits) {
     if (!isDeepStrictEqual(project(next.get(key)), project(before))) return null;
-    if (after) next.set(key, after);
+    if (after) {
+      if (!isDeepStrictEqual(project(before), project(after))) next.set(key, after);
+    }
     else next.delete(key);
   }
   return [...next.values()];
@@ -85,18 +86,50 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
           const sessions = apply(committed.sessions, operation.sessions, sessionKey, comparableSession);
           const validOwners = [...operation.owners].every(([id, before]) =>
             isDeepStrictEqual(comparableUser(committed.users.find(user => user.id === id)), comparableUser(before)));
+          const checkedUsers = operation.users.filter(({ before, after }) => before && after &&
+            isDeepStrictEqual(comparableUser(before), comparableUser(after))).map(({ key }) => key);
+          const checkedSessions = operation.sessions.filter(({ before, after }) => before && after &&
+            isDeepStrictEqual(comparableSession(before), comparableSession(after))).map(({ key }) => key);
+          const assertionOnly = checkedUsers.length + checkedSessions.length > 0 &&
+            checkedUsers.length === operation.users.length && checkedSessions.length === operation.sessions.length;
           try {
-            if (!users || !sessions || !validOwners) throw new AuthStateConflictError();
+            if (!users || !sessions || !validOwners || !(operation.users.length || operation.sessions.length)) {
+              throw new AuthStateConflictError();
+            }
             const revokedOwners = new Set(operation.users.filter(({ before, after }) =>
               before && revokesAuthSessions(before, after)).map(({ key }) => key));
             const next = { users, sessions: sessions.filter(session => !session.userId || !revokedOwners.has(session.userId)) };
-            await repository.saveState(next);
+            // A no-op still relies on a durable row. If only its SQL version
+            // moved, reload once and recheck the requested state without a write.
+            try {
+              await repository.saveState(next, { users: checkedUsers, sessions: checkedSessions });
+            } catch (error) {
+              if (!(error instanceof AuthStateConflictError) || !assertionOnly) throw error;
+              reloading = reconcile = true;
+              await recover();
+              if (!apply(committed.users, operation.users, userKey, comparableUser) ||
+                  !apply(committed.sessions, operation.sessions, sessionKey, comparableSession) ||
+                  ![...operation.owners].every(([id, before]) =>
+                    isDeepStrictEqual(comparableUser(committed.users.find(user => user.id === id)), comparableUser(before)))) {
+                throw error;
+              }
+              await repository.saveState(committed, { users: checkedUsers, sessions: checkedSessions });
+              pending.shift();
+              outcome = "saved";
+              if (operation === target) break;
+              continue;
+            }
             committed = next;
             outcome = "saved";
           } catch (error) {
-            if (!(error instanceof AuthStateConflictError)) throw error;
-            outcome = "rejected";
             reloading = reconcile = true;
+            if (!(error instanceof AuthStateConflictError)) {
+              // This request will return 503. Reload to resolve any uncertain
+              // commit, and never automatically submit its mutation again.
+              pending.shift();
+              throw error;
+            }
+            outcome = "rejected";
             console.error("[Badehaus X] Rejected a conflicting authentication change.");
           }
           pending.shift();
@@ -106,9 +139,13 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
         unhealthy = false;
         return outcome;
       } catch {
+        // A queued caller whose reload failed receives 503 as well. Its
+        // mutation must not be replayed later without that caller retrying.
+        const index = target ? pending.indexOf(target) : -1;
+        if (index >= 0) pending.splice(index, 1);
         unhealthy = true;
         console.error("[Badehaus X] Failed to persist or reconcile authentication state.");
-        return target && !pending.includes(target) && outcome === "rejected" ? outcome : "retryable";
+        return index < 0 && outcome === "rejected" ? outcome : "retryable";
       } finally {
         publishIfDrained();
       }
@@ -119,8 +156,8 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
 
   return {
     enqueue(state: AuthStateSnapshot): void {
-      const users = changes(observed.users, state.users, userKey, comparableUser);
-      const sessions = changes(observed.sessions, state.sessions, sessionKey, comparableSession);
+      const users = changes(observed.users, state.users, userKey);
+      const sessions = changes(observed.sessions, state.sessions, sessionKey);
       const previousUsers = new Map(observed.users.map(user => [user.id, user]));
       const owners = new Map<string, StoredUser | undefined>();
       for (const { after } of sessions) {
@@ -132,13 +169,11 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
       void schedule(operation);
     },
     flush: () => latest,
-    retry: () => schedule(pending[pending.length - 1]),
     healthy: () => !unhealthy && !reconcile,
-    recovering: () => reconcile,
     recoverForRequest() {
       if (!recovery) {
         recovery = schedule(pending[pending.length - 1])
-          .then(() => !reconcile)
+          .then(() => !unhealthy && !reconcile)
           .finally(() => { recovery = undefined; });
       }
       return recovery;

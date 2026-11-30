@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Pool } from "pg";
 import { createPostgresAuthStateRepository } from "../../backend/src/repositories/postgresAuthStateRepository";
 import { ensurePostgresSchema } from "../../backend/src/repositories/postgresCore";
+import { createHash } from "node:crypto";
+import { createTlsMail } from "./tlsMail";
 import { createAuthService } from "../../backend/src/services/authService";
 
 const fixtureUrl = process.env.PHASE02_FIXTURE_DATABASE;
@@ -32,32 +33,52 @@ async function run() {
   const pool = new Pool({ connectionString: fixtureUrl });
   const dir = await mkdtemp(join(tmpdir(), "phase02-auth-writers-"));
   const children: ChildProcess[] = [];
+  const mail = await createTlsMail(dir);
 
   async function start(label: string) {
-    const reservation = createServer().listen(0, "127.0.0.1");
-    await once(reservation, "listening");
-    const { port } = reservation.address() as AddressInfo;
-    await new Promise<void>((done, fail) => reservation.close(error => error ? fail(error) : done()));
-    const child = spawn(process.execPath, ["--import", require.resolve("tsx"), resolve(__dirname, "../../backend/src/server.ts")], {
-      cwd: dir, env: { PATH: process.env.PATH, DATABASE_URL: fixtureUrl, PORT: String(port),
+    const child = spawn(process.execPath, ["--import", require.resolve("tsx"), "--require", resolve(__dirname, "phase02-auth-controls.cjs"), resolve(__dirname, "../../backend/src/server.ts")], {
+      cwd: dir, env: { PATH: process.env.PATH, DATABASE_URL: fixtureUrl, PORT: "3012",
         JWT_SECRET: jwtSecret, DUALMODE_EDITION: "standalone", ANALYTICS_ENABLED: "false",
-        PGAPPNAME: label },
-      stdio: ["ignore", "pipe", "pipe"]
+        PGAPPNAME: label, SMTP_HOST: "127.0.0.1", SMTP_PORT: String(mail.port), SMTP_SECURE: "true",
+        SMTP_USER: "fixture-user", SMTP_PASS: "fixture-pass", SMTP_FROM: "fixture@example.invalid", NODE_EXTRA_CA_CERTS: mail.ca },
+      stdio: ["ignore", "pipe", "pipe", "ipc"]
     });
     children.push(child);
-    await new Promise<void>((done, fail) => {
+    const port = await new Promise<number>((done, fail) => {
       let out = "";
       const timer = setTimeout(() => fail(new Error("Backend startup timed out.")), 15_000);
-      child.stderr.on("data", chunk => { out += chunk; });
-      child.stdout.on("data", chunk => {
-        if (String(chunk).includes("backend listening")) {
+      child.stderr!.on("data", chunk => { out += chunk; });
+      child.stdout!.resume();
+      child.on("message", (message: { event?: string; port?: number }) => {
+        if (message.event === "listening" && message.port) {
           clearTimeout(timer);
-          done();
+          done(message.port);
         }
       });
       child.once("exit", code => { clearTimeout(timer); fail(new Error(`Backend exited (${code}): ${out}`)); });
     });
     return { child, base: `http://127.0.0.1:${port}` };
+  }
+
+  function event(child: ChildProcess, expected: string) {
+    return new Promise<void>((done, fail) => {
+      const listener = (message: { event?: string }) => {
+        if (message.event !== expected) return;
+        clearTimeout(timeout);
+        child.off("message", listener);
+        done();
+      };
+      const timeout = setTimeout(() => {
+        child.off("message", listener);
+        fail(new Error(`Timed out waiting for ${expected}.`));
+      }, 5000);
+      child.on("message", listener);
+    });
+  }
+  async function configure(child: ChildProcess, controls: object) {
+    const ready = event(child, "configured");
+    child.send({ configure: controls });
+    await ready;
   }
 
   async function request(base: string, route: string, token: string, body?: unknown, method = "PUT") {
@@ -86,7 +107,22 @@ async function run() {
     const first = account("phase02-first");
     const other = account("phase02-other");
     const removed = account("phase02-removed");
-    await repo.saveState(seed.snapshotState());
+    const ambiguous = account("phase02-ambiguous");
+    const verification = createAuthService({ jwtSecret, initialState: { users: [], sessions: [] },
+      emailOnlyVerification: true, verificationCodeGenerator: () => "123456", onVerificationCodeIssued: () => undefined });
+    const verifyAddress = "phase02-verify@example.invalid";
+    assert.ok(verification.register(verifyAddress, password, "").ok);
+    const verifyRow = verification.snapshotState().users[0];
+    const reset = "a".repeat(64);
+    const ambiguousReset = "b".repeat(64);
+    const initial = seed.snapshotState();
+    await repo.saveState({
+      users: [...initial.users.map(user => user.id === other.id || user.id === ambiguous.id ? {
+        ...user, passwordResetTokenHash: createHash("sha256").update(user.id === other.id ? reset : ambiguousReset).digest("hex"),
+        passwordResetExpiresAtMs: Date.now() + 900000
+      } : user), { ...verifyRow, verificationLastSentAtMs: Date.now() - 120000 }],
+      sessions: initial.sessions
+    });
     const a = await start("phase02-a");
     const b = await start("phase02-b");
 
@@ -132,10 +168,106 @@ async function run() {
     }
     assert.equal((await request(b.base, "/account/privacy", first.token)).body.analyticsConsent, true);
     assert.equal((await request(b.base, "/account/privacy", other.token)).body.analyticsConsent, false);
-    const concurrent = await repo.loadState();
+    let concurrent = await repo.loadState();
     assert.equal(concurrent.users.find(row => row.id === first.id)?.phoneE164, "+15550100100");
     assert.equal(concurrent.users.find(row => row.id === other.id)?.plusData?.analyticsConsent, false);
 
+    // Equal-valued requests both enter the queue before the SQL lock is released.
+    for (const scenario of [
+      { request: true, remote: null, statuses: [200, 200] },
+      { request: false, remote: true, statuses: [503, 503] },
+      { request: false, remote: false, statuses: [503, 200] }
+    ]) {
+      await configure(b.child, { observe: true });
+      const client = await pool.connect();
+      const inFlight: ReturnType<typeof request>[] = [];
+      let responses: Awaited<ReturnType<typeof request>>[];
+      try {
+        await client.query("BEGIN");
+        if (scenario.remote === null) {
+          await client.query("SELECT id FROM auth_users WHERE id = $1 FOR UPDATE", [other.id]);
+          // Exercise a genuine transition and an equal request behind it.
+          await client.query("ROLLBACK");
+          assert.equal((await request(b.base, "/account/privacy", other.token, { analyticsConsent: false })).status, 200);
+          await client.query("BEGIN");
+          await client.query("SELECT id FROM auth_users WHERE id = $1 FOR UPDATE", [other.id]);
+        } else {
+          await client.query("UPDATE auth_users SET plus_data = jsonb_set(plus_data, '{analyticsConsent}', to_jsonb($2::boolean)) WHERE id = $1",
+            [other.id, scenario.remote]);
+        }
+        for (let n = 0; n < 2; n++) {
+          const queued = event(b.child, "queued");
+          inFlight.push(request(b.base, "/account/privacy", other.token, { analyticsConsent: scenario.request }));
+          await queued;
+        }
+        if (scenario.remote === true) {
+          const queued = event(b.child, "queued");
+          inFlight.push(request(b.base, "/account/privacy", first.token, { analyticsConsent: false }));
+          await queued;
+        }
+        await client.query("COMMIT");
+        responses = await Promise.all(inFlight);
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+        await Promise.allSettled(inFlight);
+      }
+      assert.deepEqual(responses.map(response => response.status),
+        scenario.remote === true ? [...scenario.statuses, 200] : scenario.statuses);
+      const expected = scenario.remote ?? scenario.request;
+      for (const response of responses.slice(0, 2).filter(row => row.status === 200)) assert.equal(response.body.analyticsConsent, expected);
+      assert.equal((await request(b.base, "/account/privacy", other.token)).body.analyticsConsent, expected);
+      assert.equal((await repo.loadState()).users.find(row => row.id === other.id)?.plusData?.analyticsConsent, expected);
+    }
+    await configure(b.child, {});
+    assert.equal((await repo.loadState()).users.find(row => row.id === first.id)?.plusData?.analyticsConsent, false);
+    assert.equal((await request(b.base, "/account/privacy", first.token, { analyticsConsent: true })).status, 200);
+
+    // Unequal cache histories and serializable row checks must preserve the
+    // five-guess limit across independent HTTP processes.
+    const verify = (base: string, code = "000000") =>
+      request(base, "/auth/verify-email", "", { email: verifyAddress, code }, "POST");
+    assert.equal((await verify(b.base)).body.code, "INVALID_VERIFICATION_CODE");
+    assert.equal((await verify(a.base)).status, 503);
+    const guesses = await Promise.all([verify(a.base), verify(a.base), verify(a.base), verify(a.base), verify(a.base), verify(a.base)]);
+    assert.ok(guesses.every(result => result.status !== 200));
+    const locked = (await repo.loadState()).users.find(row => row.id === verifyRow.id)!;
+    assert.equal(locked.verificationAttemptCount, 5);
+    const resend = await request(b.base, "/auth/resend-verification", "", { email: verifyAddress }, "POST");
+    assert.equal(resend.status, 503);
+    assert.equal((await request(b.base, "/auth/resend-verification", "", { email: verifyAddress }, "POST")).status, 200);
+    assert.equal((await verify(b.base)).body.code, "RATE_LIMITED");
+    assert.equal((await repo.loadState()).users.find(row => row.id === verifyRow.id)?.verificationAttemptCount, 5);
+
+    const recoveredPassword = "Recovered-fixture-password789!";
+    const resetPassword = (value: string) => request(b.base, "/auth/password-reset/confirm", "", { token: reset, password: value }, "POST");
+    await configure(b.child, { saveFault: "before", failLoad: true });
+    assert.equal((await resetPassword(recoveredPassword)).status, 503);
+    assert.equal((await request(b.base, "/health", "")).status, 200);
+    const failedReads = await Promise.all([request(b.base, "/session", other.token), request(b.base, "/session", other.token)]);
+    assert.deepEqual(failedReads.map(result => result.status), [503, 503]);
+    assert.equal((await repo.loadState()).users.find(row => row.id === other.id)?.passwordResetTokenHash,
+      createHash("sha256").update(reset).digest("hex"));
+    await configure(b.child, { pauseLoad: true });
+    const loading = event(b.child, "loading");
+    const recoveredReads = [request(b.base, "/session", other.token), request(b.base, "/session", other.token)];
+    await loading;
+    b.child.send({ releaseLoad: true });
+    assert.deepEqual((await Promise.all(recoveredReads)).map(result => result.status), [200, 200]);
+    assert.equal((await resetPassword(recoveredPassword)).status, 200);
+    assert.equal((await request(b.base, "/session", other.token)).status, 401);
+    const confirmAmbiguous = (value: string) => request(b.base, "/auth/password-reset/confirm", "",
+      { token: ambiguousReset, password: value }, "POST");
+    await configure(b.child, { saveFault: "after" });
+    assert.equal((await confirmAmbiguous(recoveredPassword)).status, 503);
+    assert.equal((await request(b.base, "/session", ambiguous.token)).status, 401);
+    assert.notEqual((await confirmAmbiguous(password)).status, 200);
+    assert.equal((await request(b.base, "/auth/login", "", { email: ambiguous.email, password: recoveredPassword }, "POST")).status, 200);
+    const recoveredLogin = await request(b.base, "/auth/login", "", { email: other.email, password: recoveredPassword }, "POST");
+    assert.equal(recoveredLogin.status, 200);
+    other.token = recoveredLogin.body.session.sessionToken;
+
+    concurrent = await repo.loadState();
     // Another writer replaces credentials and erases a third user. A stale
     // session write must never recreate either database session.
     // A remains stale on the first account, so use the already reconciled B
@@ -170,9 +302,16 @@ async function run() {
     const restarted = await start("phase02-b-restarted");
     assert.equal((await request(restarted.base, "/account/privacy", other.token)).body.analyticsConsent, true);
     assert.equal((await request(restarted.base, "/account/privacy", replacementLogin.body.session.sessionToken)).body.analyticsConsent, true);
+    assert.equal((await verify(restarted.base)).body.code, "RATE_LIMITED");
+    await pool.query(`UPDATE auth_users SET verification_security = jsonb_set(verification_security,
+      '{verificationAttemptStartedAtMs}', to_jsonb($2::bigint)) WHERE id = $1`, [verifyRow.id, Date.now() - 901000]);
+    const afterWindow = await start("phase02-after-window");
+    assert.equal((await verify(afterWindow.base)).body.code, "INVALID_VERIFICATION_CODE");
+    assert.equal((await repo.loadState()).users.find(row => row.id === verifyRow.id)?.verificationAttemptCount, 1);
   } finally {
     await Promise.all(children.map(stop));
     await pool.end();
+    await mail.close();
     await rm(dir, { recursive: true, force: true });
   }
 }

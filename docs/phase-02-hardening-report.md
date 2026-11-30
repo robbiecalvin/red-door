@@ -65,3 +65,37 @@ Phase 02 remains at the independent review gate because the auth correction mate
 | `git diff --check` | Passed. |
 
 [Security release blockers](hardening/SECURITY_RELEASE_BLOCKERS.md) · [Review verification](hardening/REVIEW_VERIFICATION.md)
+
+## Second independent review corrections
+
+The supplied review of `cb0655c` covered 14 files and reported four major findings, including one security-classified finding, and zero critical findings. The [review register](hardening/PHASE_02_REVIEW_FINDINGS.csv) links CR-P02-004 through CR-P02-007 to the master register.
+
+| Finding | Disposition |
+| --- | --- |
+| CR-P02-004 | Confirmed. The reference checkpoint returned 503 for a stale privacy mutation and incorrectly returned 200 for a queued equal-value request when the database held a different value. Equal-value requests now retain their row dependencies and verify the PostgreSQL row version before acknowledging success. A row-version conflict on an assertion-only operation permits one authoritative reload and a read-only recheck. |
+| CR-P02-005 | Confirmed. The duplicate verification-attempt cache could survive replacement of the account snapshot. Verification now uses the persisted attempt fields. Incorrect codes wait for the associated save before returning the verification result. A valid code consumes the verification state and creates the session in one auth operation. The process-local password-reset cooldown remains additive, and a persisted outstanding link supplies the cooldown after a reload. |
+| CR-P02-006 | Confirmed. Both storage failure and pending reconciliation now block non-health request processing. Read-only requests can trigger a shared recovery attempt, and recovery succeeds only once the coordinator is healthy. A mutation that returned 503 is never automatically resubmitted. An authoritative reload distinguishes a pre-commit failure, which permits an explicit retry, from a committed reset, which leaves the token consumed and sessions revoked. |
+| CR-P02-007 | Confirmed. Mandatory GPS-storage compliance gates B006 and B039. Migration authorization, compliance verification and discretionary residual-risk acceptance serve distinct purposes. |
+
+### Coordinator invariant evidence
+
+- PostgreSQL row versions reject stale writes. The held-lock HTTP test verifies that rejected operations and dependent operations cannot acknowledge a conflicting durable value. Equal-value requests acknowledge success when their predecessor persisted or the authoritative row already matches. Independently valid concurrent changes still persist.
+- The PostgreSQL and in-process service tests exercise the persisted five-guess limit and 15-minute window, active lockout after a stale resend, and restart. The HTTP fixture also verifies that a legitimate expired window starts a new count.
+- The reset integration tests cover repeated recovery failure, concurrent read-only recovery, unauthenticated health availability, explicit retry after a definite failure and a failed acknowledgment after a successful commit. The latter leaves the durable password in effect and the original reset token and sessions unusable. Prior tests continue to cover account deletion and newer credentials through restart.
+- The coordinator conservatively compares complete touched rows. It does not synchronize authorization caches continuously across active backend replicas. The test evidence covers the recovery and acknowledgment lifecycle, including restart, against disposable PostgreSQL 17.
+
+Phase 02 remains at the independent review gate. B013 and B053 remain Phase 05 follow-ups. Hosted LiveKit verification and verified production GPS compliance under authorized data handling remain release conditions.
+
+### Second correction validation
+
+| Check | Result |
+| --- | --- |
+| Production HTTP multi-writer fixture on disposable PostgreSQL 17 | Passed. The prior checkpoint independently reproduced the equal-value false success. The corrected fixture passed with held PostgreSQL row locks, explicit queue signals, injected before- and after-commit failures, and backend restart. |
+| `npm test -- --coverage=false tests/authService.test.ts tests/postgresVerification.test.ts` | 49 tests passed across two suites. |
+| `npm run test:coverage` | 428 tests passed across 51 suites. All thresholds passed. Coverage reached 92.30% statements, 86.41% branches, 90.86% functions and 96.54% lines. |
+| `npm run typecheck` | Passed. |
+| Standalone and Google Play builds | Passed with the existing chunk-size warning. Play used inert API and WebSocket URLs. |
+| `npm audit --audit-level=low --fetch-retries=0` | Zero vulnerabilities reported. |
+| Git diff and register checks | No whitespace errors. The master register retains 179 entries, and the Phase 02 register records all seven review findings. |
+
+The integration fixture now binds directly to OS-assigned loopback ports after a test run encountered a port collision. The complete fixture passed after that correction. The test mail and PostgreSQL services used synthetic data.

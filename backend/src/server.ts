@@ -469,10 +469,10 @@ async function main(): Promise<void> {
   let persistGuests=()=>{};
   const authService:AuthService={...rawAuthService,
     resolveJWT(token) {
-      if (authPersistence?.recovering()) return { ok: false, error: { code: "INVALID_SESSION", message: "Session validation is temporarily unavailable." } };
+      if (authPersistence?.healthy() === false) return { ok: false, error: { code: "INVALID_SESSION", message: "Session validation is temporarily unavailable." } };
       return rawAuthService.resolveJWT(token);
     },
-    getSession(token){if(authPersistence?.recovering())return {ok:false,error:{code:"INVALID_SESSION",message:"Session validation is temporarily unavailable."}};const result=rawAuthService.getSession(token);if(result.ok && result.value.userId && rawAuthService.getUser(result.value.userId)?.emailVerified!==true)return {ok:false,error:{code:"EMAIL_VERIFICATION_REQUIRED",message:"Verify your email before continuing."}};if(result.ok && result.value.userType==="guest" && !securedGuests.has(publicGuestId(token)))return {ok:false,error:{code:"INVALID_SESSION",message:"Start a fresh guest session to continue."}};return result;},
+    getSession(token){if(authPersistence?.healthy() === false)return {ok:false,error:{code:"INVALID_SESSION",message:"Session validation is temporarily unavailable."}};const result=rawAuthService.getSession(token);if(result.ok && result.value.userId && rawAuthService.getUser(result.value.userId)?.emailVerified!==true)return {ok:false,error:{code:"EMAIL_VERIFICATION_REQUIRED",message:"Verify your email before continuing."}};if(result.ok && result.value.userType==="guest" && !securedGuests.has(publicGuestId(token)))return {ok:false,error:{code:"INVALID_SESSION",message:"Start a fresh guest session to continue."}};return result;},
     createGuestSession(){const result=rawAuthService.createGuestSession();if(result.ok){securedGuests.set(publicGuestId(result.value.session.sessionToken),result.value.session.expiresAtMs);persistGuests();}return result;}
   };
   const domainSession=(session:AuthSession):AuthSession=>session.userType==="guest"?{...session,sessionToken:publicGuestId(session.sessionToken)}:session;
@@ -693,7 +693,7 @@ async function main(): Promise<void> {
     next();
   });
   app.use(async (req, res, next) => {
-    if (req.path === "/health" || !authPersistence?.recovering() || await authPersistence.recoverForRequest()) return next();
+    if (req.path === "/health" || authPersistence?.healthy() !== false || await authPersistence.recoverForRequest()) return next();
     return res.status(503).json({ code: "STORAGE_ERROR", message: "Account storage is temporarily unavailable. Please retry." });
   });
 
@@ -1116,9 +1116,7 @@ async function main(): Promise<void> {
       return profile.ok ? profile.value.displayName : undefined;
     },
     async persist() {
-      let outcome = await waitForAuthSave();
-      if (outcome === "retryable") outcome = await authPersistence?.retry() ?? "saved";
-      if (outcome !== "saved") throw new Error("Consent persistence failed.");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Consent persistence failed.");
     },
     send: emailSender ? async message => {
       const result = await emailSender.sendMail({ ...message, ...brandedEmail(message.subject, message.text), from: process.env.MARKETING_FROM?.trim() });
@@ -1758,9 +1756,13 @@ async function main(): Promise<void> {
   app.post("/auth/verify-email", async (req, res) => {
     const email = (req.body as any)?.email;
     const code = (req.body as any)?.code;
+    const previous = authPersistence?.flush();
     const result = authService.verifyEmail(email, code);
+    const verificationSave = authPersistence?.flush();
+    if (verificationSave && verificationSave !== previous && await verificationSave !== "saved") {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
+    }
     if (!result.ok) return sendError(res, result.error);
-    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const ownerId = result.value.session?.userId ? authService.getUser(result.value.session.userId)?.plusData?.priorityReferralOwnerId : undefined;
     if (ownerId) notifyReferral(ownerId, "Badehaus X verified referral", "Someone verified their account after registering with your referral code.");
     return res.status(200).json(result.value);

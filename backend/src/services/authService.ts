@@ -535,7 +535,6 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
   }
 
   const resetRequests = new Map<string, number>();
-  const verificationAttempts = new Map<string, { startedAt: number; count: number }>();
 
   function signInUser(user: StoredUser): LoginResult {
     const now = nowMs();
@@ -636,8 +635,11 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       const normalized = normalizeEmail(email), now = nowMs();
       const user = usersByEmail.get(normalized);
       if (!user || typeof user.bannedAtMs === "number") return null;
-      const last = resetRequests.get(normalized);
-      if (last !== undefined && now - last < 60000) return null;
+      // The process-local throttle also covers recently consumed links. A
+      // persisted outstanding link enforces the same cooldown after reload.
+      const durableIssuedAt = (user.passwordResetExpiresAtMs ?? 0) - 900000;
+      const last = Math.max(resetRequests.get(normalized) ?? -Infinity, durableIssuedAt);
+      if (now - last < 60000) return null;
       resetRequests.set(normalized, now);
       for (const [key, time] of resetRequests) if (now - time > 900000) resetRequests.delete(key);
       const token = crypto.randomBytes(32).toString("hex");
@@ -705,21 +707,23 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       }
 
       const time = nowMs();
-      const previous = verificationAttempts.get(user.id);
-      const saved = previous ?? { startedAt: user.verificationAttemptStartedAtMs ?? 0, count: user.verificationAttemptCount ?? 0 };
-      const attempts = time - saved.startedAt < 900000 ? saved : { startedAt: time, count: 0 };
-      if (attempts.count >= 5) return err("RATE_LIMITED", "Too many verification attempts. Wait 15 minutes before requesting another code.");
-      attempts.count++; verificationAttempts.set(user.id, attempts);
-      const attempted = { ...user, verificationAttemptCount: attempts.count, verificationAttemptStartedAtMs: attempts.startedAt };
-      usersById.set(user.id, attempted); usersByEmail.set(user.email, attempted); persistUsers(); notifyStateChanged();
+      const windowStart = user.verificationAttemptStartedAtMs ?? time;
+      const activeWindow = time - windowStart < 900000;
+      const count = activeWindow ? user.verificationAttemptCount ?? 0 : 0;
+      if (count >= 5) return err("RATE_LIMITED", "Too many verification attempts. Wait 15 minutes before requesting another code.");
       const salt = Buffer.from(user.verificationCodeSaltB64, "base64");
       const expectedHash = Buffer.from(user.verificationCodeHashB64, "base64");
       const actualHash = hashPassword(code.trim(), salt);
       if (!safeEqual(expectedHash, actualHash)) {
+        const attempted = { ...user, verificationAttemptCount: count + 1,
+          verificationAttemptStartedAtMs: activeWindow ? windowStart : time };
+        usersById.set(user.id, attempted);
+        usersByEmail.set(user.email, attempted);
+        persistUsers();
+        notifyStateChanged();
         return err("INVALID_VERIFICATION_CODE", "Invalid or expired verification code.");
       }
 
-      verificationAttempts.delete(user.id);
       const verifiedUser: StoredUser = {
         ...user,
         emailVerified: true,
@@ -991,7 +995,6 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       const user = usersById.get(userId);
       if (user) usersByEmail.delete(user.email);
       usersById.delete(userId);
-      verificationAttempts.delete(userId);
       for (const [token, session] of sessionsByToken) if (session.userId === userId) sessionsByToken.delete(token);
       for (const peer of usersById.values()) {
         const data = peer.plusData;

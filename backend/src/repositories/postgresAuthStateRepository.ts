@@ -121,9 +121,11 @@ export class AuthStateConflictError extends Error {
   }
 }
 
+type AuthStateChecks = { users: readonly string[]; sessions: readonly string[] };
+
 export type AuthStateRepository = Readonly<{
   loadState(): Promise<AuthStateSnapshot>;
-  saveState(state: AuthStateSnapshot): Promise<void>;
+  saveState(state: AuthStateSnapshot, checks?: AuthStateChecks): Promise<void>;
 }>;
 
 export function createPostgresAuthStateRepository(pool: Pool): AuthStateRepository {
@@ -192,7 +194,7 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
       return { users, sessions };
     },
 
-    async saveState(state: AuthStateSnapshot): Promise<void> {
+    async saveState(state: AuthStateSnapshot, checks?: AuthStateChecks): Promise<void> {
       const nextUsers = new Map(usersBaseline);
       const nextSessions = new Map(sessionsBaseline);
       const userIds = new Set(state.users.map(user => user.id));
@@ -201,11 +203,28 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
       const changedSessions = state.sessions.filter(session => sessionsBaseline.get(session.sessionToken)?.value !== JSON.stringify(session));
       const deletedUsers = [...usersBaseline.keys()].filter(id => !userIds.has(id));
       const deletedSessions = [...sessionsBaseline.keys()].filter(id => !sessionIds.has(id));
-      if (!changedUsers.length && !changedSessions.length && !deletedUsers.length && !deletedSessions.length) return;
+      if (!changedUsers.length && !changedSessions.length && !deletedUsers.length && !deletedSessions.length && !checks?.users.length && !checks?.sessions.length) return;
 
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
+
+        for (const id of checks?.users ?? []) {
+          const row = usersBaseline.get(id);
+          if (!row) throw new AuthStateConflictError();
+          await requireCurrent(client, "auth_users", "id", id, row.version);
+        }
+        for (const token of checks?.sessions ?? []) {
+          const row = sessionsBaseline.get(token);
+          const session = state.sessions.find(item => item.sessionToken === token);
+          if (!row || !session) throw new AuthStateConflictError();
+          if (session.userId) {
+            const owner = usersBaseline.get(session.userId);
+            if (!owner) throw new AuthStateConflictError();
+            await requireCurrent(client, "auth_users", "id", session.userId, owner.version);
+          }
+          await requireCurrent(client, "auth_sessions", "session_token", token, row.version);
+        }
 
         for (const id of deletedUsers) {
           await requireCurrent(client, "auth_users", "id", id, usersBaseline.get(id)!.version, true);
