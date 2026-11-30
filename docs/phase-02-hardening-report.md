@@ -38,4 +38,4 @@ Phase 02 started from Phase 01 closure checkpoint `fce6bc3` on branch `hardening
 | `npm audit --audit-level=low --fetch-retries=0` | Zero vulnerabilities reported. |
 | `git diff --check` | Passed. |
 
-The review scope was checked for added credential markers before submission. CodeRabbit's organization usage endpoint denied access to billing summary data. The independent review is a separate gate from this local evidence.
+The local diff was checked for added credential markers. CodeRabbit authenticated, and its organization usage endpoint denied access to billing summary data. Automatic approval review rejected submission of the private Phase 02 diff to CodeRabbit because the specific external transfer requires explicit authorization. The independent review remains pending. The implementation checkpoint is `327629e`.
