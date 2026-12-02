@@ -107,3 +107,11 @@ CR-P02-007 confirms that B006 and B039 remain production release blockers. Synth
 B028 and B031 were reverified against their existing regression coverage. Phase 03 also covers expired sessions, Google failures, password-reset durability, revoked sockets and automated-reply erasure. The coordinator and deletion regressions passed against disposable PostgreSQL. The hosted LiveKit condition and the authorized and verified legacy privacy migration and backup condition remain open. Mandatory privacy requirements continue to gate production release.
 
 [Phase 03 implementation report](../phase-03-hardening-report.md)
+
+## Phase 09 local implementation
+
+Phase 09 demo-mode consistency work is complete locally and remains at the independent review gate. Synthetic browser-storage regressions cover owner-scoped private uploads, persisted bans and session invalidation, rejected-content filtering, registration profile persistence, shared early-access validation, one local/remote client contract and stale-tab conflict recovery. No production data, live payments or marketing sends were used.
+
+This phase does not change the outstanding release blockers. Keep Live disabled until hosted LiveKit credential revocation is verified. Obtain approval and independent verification before handling legacy production coordinates, actor-linked venue history, browser state or backups. Mandatory privacy requirements cannot be waived through owner risk acceptance. B013 and B053 remain Phase 05 follow-up work.
+
+[Phase 09 implementation report](../phase-09-hardening-report.md)

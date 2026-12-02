@@ -15,6 +15,7 @@ import { actorKey } from "../../../shared/identity";
 import type { PublicMember } from "../../../shared/member";
 import { type AnalyticsSummary } from "../../../shared/analytics";
 import { hasPlus, limits, launchGrant, type PlusData, type SavedSearch } from "../../../shared/plus";
+import { validateEarlyAccessSignup } from "./launchAccess";
 export type ServiceError = Readonly<{
   code: string;
   message: string;
@@ -2098,6 +2099,8 @@ type LocalUser = Readonly<{
   tier: "free" | "premium";
   plusExpiresAtMs?: number;
   plusData?: PlusData;
+  bannedAtMs?: number | null;
+  bannedReason?: string | null;
 }>;
 
 type LocalEarlyAccessSignup = Readonly<{
@@ -2132,6 +2135,7 @@ type LocalState = Readonly<{
 }>;
 
 const LOCAL_STATE_KEY = "reddoor_local_state_v1";
+const LOCAL_STATE_REVISION_FIELD = "__revision";
 const LOCAL_AUTH_STATE_KEY = "reddoor_local_auth_state_v1";
 const LOCAL_EARLY_ACCESS_SIGNUPS_KEY = "reddoor_local_early_access_signups_v1";
 const LOCAL_UPLOAD_PREFIX = "rdlocal://";
@@ -2324,26 +2328,62 @@ function loadLocalState(): LocalState {
   try {
     const raw = localStorage.getItem(LOCAL_STATE_KEY);
     if (!raw) {
+      loadedLocalStateRevision = 0;
+      loadedLocalStateRaw = null;
       return { ...emptyLocalState(), ...auth };
     }
-    const parsed = JSON.parse(raw) as LocalState;
-    return { ...emptyLocalState(), ...parsed, presenceByKey: {}, spotCheckIns: [], spotActions: [], cruisingSpots: mergePermanentCruisingSpots(parsed.cruisingSpots ?? []), ...auth };
+    const parsed = JSON.parse(raw) as Partial<LocalState> & { [LOCAL_STATE_REVISION_FIELD]?: unknown };
+    const revision = parsed[LOCAL_STATE_REVISION_FIELD];
+    loadedLocalStateRevision = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+    loadedLocalStateRaw = raw;
+    const { [LOCAL_STATE_REVISION_FIELD]: _revision, ...persisted } = parsed;
+    return {
+      ...emptyLocalState(), ...persisted, presenceByKey: {}, spotCheckIns: [], spotActions: [],
+      cruisingSpots: mergePermanentCruisingSpots(persisted.cruisingSpots ?? []), ...auth
+    };
   } catch {
+    loadedLocalStateRevision = 0;
+    loadedLocalStateRaw = null;
     return { ...emptyLocalState(), ...auth };
   }
 }
 
-function saveLocalState(next: LocalState): void {
-  if (!LOCAL_PERSIST_ENABLED) return;
-  saveLocalAuthState(next);
+function readPersistedLocalState(): { revision: number; raw: string | null; state: LocalState } {
+  try {
+    const raw = localStorage.getItem(LOCAL_STATE_KEY);
+    if (!raw) return { revision: 0, raw: null, state: { ...emptyLocalState(), ...loadLocalAuthState() } };
+    const parsed = JSON.parse(raw) as Partial<LocalState> & { [LOCAL_STATE_REVISION_FIELD]?: unknown };
+    const revision = parsed[LOCAL_STATE_REVISION_FIELD];
+    const { [LOCAL_STATE_REVISION_FIELD]: _revision, ...persisted } = parsed;
+    return {
+      revision: typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 ? revision : 0,
+      raw,
+      state: {
+        ...emptyLocalState(), ...persisted, presenceByKey: {}, spotCheckIns: [], spotActions: [],
+        cruisingSpots: mergePermanentCruisingSpots(persisted.cruisingSpots ?? []), ...loadLocalAuthState()
+      }
+    };
+  } catch {
+    return { revision: 0, raw: null, state: { ...emptyLocalState(), ...loadLocalAuthState() } };
+  }
+}
+
+function saveLocalState(next: LocalState, revision: number): string | null {
+  if (!LOCAL_PERSIST_ENABLED) return null;
   try {
     const cutoff = nowMs() - CHAT_RETENTION_MS;
-    localStorage.setItem(LOCAL_STATE_KEY, JSON.stringify({
+    const serialized = JSON.stringify({
       ...next, presenceByKey: {}, spotCheckIns: [], spotActions: [],
-      cruisingSpots: next.cruisingSpots.map(spot => ({ ...spot, checkInCount: 0 })), messages: next.messages.filter(message => message.chatKind !== "cruise" || message.createdAtMs > cutoff)
-    }));
+      cruisingSpots: next.cruisingSpots.map(spot => ({ ...spot, checkInCount: 0 })),
+      messages: next.messages.filter(message => message.chatKind !== "cruise" || message.createdAtMs > cutoff),
+      [LOCAL_STATE_REVISION_FIELD]: revision
+    });
+    localStorage.setItem(LOCAL_STATE_KEY, serialized);
+    saveLocalAuthState(next);
+    return serialized;
   } catch {
     // Storage can be unavailable; local mode degrades to in-memory for this session.
+    return null;
   }
 }
 
@@ -2408,6 +2448,8 @@ function saveLocalAuthState(next: LocalState): void {
 }
 
 let inMemoryFallbackState: LocalState | null = null;
+let loadedLocalStateRevision = 0;
+let loadedLocalStateRaw: string | null = null;
 
 function readState(): LocalState {
   const state = inMemoryFallbackState ?? loadLocalState();
@@ -2423,9 +2465,27 @@ function readState(): LocalState {
 
 function writeState(state: LocalState, persist = true): void {
   const normalized = { ...state, cruisingSpots: mergePermanentCruisingSpots(state.cruisingSpots) };
+  if (!persist || !LOCAL_PERSIST_ENABLED) {
+    inMemoryFallbackState = normalized;
+    return;
+  }
+  const current = readPersistedLocalState();
+  if (current.revision !== loadedLocalStateRevision || current.raw !== loadedLocalStateRaw) {
+    inMemoryFallbackState = current.state;
+    loadedLocalStateRevision = current.revision;
+    loadedLocalStateRaw = current.raw;
+    throw {
+      code: "LOCAL_STATE_CONFLICT",
+      message: "Demo state changed in another tab. Refresh and retry."
+    } as ServiceError;
+  }
+  const nextRevision = Math.max(current.revision, loadedLocalStateRevision) + 1;
+  const serialized = saveLocalState(normalized, nextRevision);
   inMemoryFallbackState = normalized;
-  if (!persist) return;
-  saveLocalState(normalized);
+  if (serialized !== null) {
+    loadedLocalStateRevision = nextRevision;
+    loadedLocalStateRaw = serialized;
+  }
 }
 
 function actorKeyForSession(session: Session): string {
@@ -2438,6 +2498,9 @@ function requireSession(state: LocalState, sessionToken: string): Session {
     throw { code: "SESSION_NOT_FOUND", message: "Session not found." } as ServiceError;
   }
   const user = session.userId ? state.usersById[session.userId] : undefined;
+  if (user && typeof user.bannedAtMs === "number") {
+    throw { code: "SESSION_NOT_FOUND", message: "Session not found." } as ServiceError;
+  }
   return user ? { ...session, freePlus: true, tier: hasPlus(user) ? "premium" : "free", plusExpiresAtMs: user.plusExpiresAtMs } : session;
 }
 
@@ -2795,12 +2858,8 @@ function createLocalApiClient(): Readonly<{
     async requestEarlyAccessSignup(name: string, email: string): Promise<{ accepted: true }> {
       const normalizedName = typeof name === "string" ? name.trim().replace(/\s+/g, " ") : "";
       const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
-      if (normalizedName.length < 2 || normalizedName.length > 80) {
-        throw { code: "INVALID_INPUT", message: "Name must be between 2 and 80 characters." } as ServiceError;
-      }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
-        throw { code: "INVALID_INPUT", message: "Enter a valid email address." } as ServiceError;
-      }
+      const validationError = validateEarlyAccessSignup(name, email);
+      if (validationError) throw { code: "INVALID_INPUT", message: validationError } as ServiceError;
       const signups = loadLocalEarlyAccessSignups();
       const existing = signups.find((signup) => signup.email === normalizedEmail);
       if (existing) {
@@ -2856,7 +2915,11 @@ function createLocalApiClient(): Readonly<{
       writeState({
         ...state,
         usersById: { ...state.usersById, [userId]: user },
-        userIdByEmail: { ...state.userIdByEmail, [normalizedEmail]: userId }
+        userIdByEmail: { ...state.userIdByEmail, [normalizedEmail]: userId },
+        profilesByUserId: {
+          ...state.profilesByUserId,
+          [userId]: createProfileFromInput(userId, { displayName: profile.displayName, age: profile.age, stats: profile.stats })
+        }
       });
       return { email: normalizedEmail, verificationRequired: true };
     },
@@ -2872,6 +2935,7 @@ function createLocalApiClient(): Readonly<{
         throw { code: "CODE_INVALID", message: "Invalid verification code." } as ServiceError;
       }
       const user = state.usersById[userId];
+      if (typeof user.bannedAtMs === "number") throw { code: "INVALID_CREDENTIALS", message: "Invalid credentials." } as ServiceError;
       const verifiedUser: LocalUser = { ...user, verified: true };
       const sessionToken = randomId("session");
       const session: Session = {
@@ -2920,6 +2984,7 @@ function createLocalApiClient(): Readonly<{
       if (!userId) throw { code: "USER_NOT_FOUND", message: "Invalid credentials." } as ServiceError;
       const user = state.usersById[userId];
       if (!user.verified) throw { code: "NOT_VERIFIED", message: "Verify your email first." } as ServiceError;
+      if (typeof user.bannedAtMs === "number") throw { code: "INVALID_CREDENTIALS", message: "Invalid credentials." } as ServiceError;
       if (user.password !== password) throw { code: "INVALID_CREDENTIALS", message: "Invalid credentials." } as ServiceError;
       const sessionToken = randomId("session");
       const session: Session = {
@@ -3367,7 +3432,6 @@ function createLocalApiClient(): Readonly<{
       const session = requireUserSession(state, sessionToken);
       const userId = session.userId as string;
       const media = state.mediaById[mediaId];
-      if (media?.kind === "photo_private") throw { code: "FORBIDDEN", message: "Private album access required." };
       if (!media || !media.uploaded || !media.dataUrl) {
         throw { code: "MEDIA_UPLOAD_INCOMPLETE", message: "Upload incomplete." } as ServiceError;
       }
@@ -3377,7 +3441,10 @@ function createLocalApiClient(): Readonly<{
       const existingProfile = state.profilesByUserId[userId];
       if (!existingProfile) throw { code: "PROFILE_NOT_FOUND", message: "Profile not found." } as ServiceError;
       let nextProfile: UserProfile = existingProfile;
-      if (media.kind === "photo_main") {
+      if (media.kind === "photo_private") {
+        // Private album media is owned by the account but is not attached to the public profile.
+        // The album preference update that follows completion is the authoritative reference.
+      } else if (media.kind === "photo_main") {
         nextProfile = {
           ...existingProfile,
           mainPhotoMediaId: mediaId,
@@ -3401,10 +3468,12 @@ function createLocalApiClient(): Readonly<{
       }
       writeState({
         ...state,
-        profilesByUserId: {
-          ...state.profilesByUserId,
-          [userId]: nextProfile
-        }
+        ...(media.kind === "photo_private" ? {} : {
+          profilesByUserId: {
+            ...state.profilesByUserId,
+            [userId]: nextProfile
+          }
+        })
       });
       return { media: clone(media) };
     },
@@ -3450,7 +3519,9 @@ function createLocalApiClient(): Readonly<{
         }
       }
       const now = nowMs();
-      const postings = (type ? state.publicPostings.filter((p) => p.type === type) : state.publicPostings).filter((p) => {
+      const postings = (type ? state.publicPostings.filter((p) => p.type === type) : state.publicPostings)
+        .filter((p) => p.moderationStatus !== "rejected")
+        .filter((p) => {
         if (p.type === "event") {
           return typeof p.eventStartAtMs !== "number" || p.eventStartAtMs > now;
         }
@@ -3458,7 +3529,7 @@ function createLocalApiClient(): Readonly<{
           return (!p.cityId || viewerAgeVerified) && now - p.createdAtMs < adLifetimeMs(p.cityId);
         }
         return true;
-      });
+        });
       return { postings: clone(postings
         .filter(p => p.type !== "event" || !viewerUserId || !localGroupBlocked(state, p.authorUserId, viewerUserId))
         .map(p => groupPostingForViewer(p, viewerUserId ?? undefined))) };
@@ -3815,7 +3886,7 @@ function createLocalApiClient(): Readonly<{
     },
     async listSubmissions(): Promise<{ submissions: ReadonlyArray<Submission> }> {
       const state = readState();
-      return { submissions: clone(state.submissions) };
+      return { submissions: clone(state.submissions.filter((submission) => submission.moderationStatus !== "rejected")) };
     },
     async createSubmission(sessionToken: string, payload: Readonly<{ title: string; body: string }>): Promise<{ submission: Submission }> {
       const state = readState();
@@ -3879,8 +3950,8 @@ function createLocalApiClient(): Readonly<{
           role: roleForLocalEmail(user.email),
           ageVerified: true,
           emailVerified: user.verified === true,
-          bannedAtMs: null,
-          bannedReason: null,
+          bannedAtMs: user.bannedAtMs ?? null,
+          bannedReason: user.bannedReason ?? null,
           createdAtMs: nowMs()
         }))
         .sort((a, b) => b.createdAtMs - a.createdAtMs);
@@ -3895,13 +3966,28 @@ function createLocalApiClient(): Readonly<{
       const nextSessionsByToken = Object.fromEntries(
         Object.entries(state.sessionsByToken).filter(([, session]) => session.userId !== userId)
       );
-      writeState({ ...state, sessionsByToken: nextSessionsByToken });
+      writeState({
+        ...state,
+        usersById: {
+          ...state.usersById,
+          [userId]: { ...user, bannedAtMs: ts, bannedReason: reason?.trim() || null }
+        },
+        sessionsByToken: nextSessionsByToken
+      });
       return { user: { id: userId, bannedAtMs: ts, bannedReason: reason?.trim() || null } };
     },
     async adminUnbanUser(sessionToken: string, userId: string): Promise<{ user: Pick<AdminUserSummary, "id" | "bannedAtMs" | "bannedReason"> }> {
       const state = readState();
       requireAdminSession(state, sessionToken);
-      if (!state.usersById[userId]) throw { code: "USER_NOT_FOUND", message: "User not found." } as ServiceError;
+      const user = state.usersById[userId];
+      if (!user) throw { code: "USER_NOT_FOUND", message: "User not found." } as ServiceError;
+      writeState({
+        ...state,
+        usersById: {
+          ...state.usersById,
+          [userId]: { ...user, bannedAtMs: null, bannedReason: null }
+        }
+      });
       return { user: { id: userId, bannedAtMs: null, bannedReason: null } };
     },
     async adminCreateUser(sessionToken: string, userData: Readonly<{ email: string; password: string; phoneE164?: string; userType: "guest" | "registered" | "subscriber"; tier: "free" | "premium"; role: "user" | "admin" }>): Promise<{ user: AdminUserSummary }> {
@@ -4160,6 +4246,15 @@ function createLocalApiClient(): Readonly<{
   };
 }
 
+// The local adapter is the canonical client contract. The remote implementation below
+// is checked against the same public overload so demo and connected modes cannot drift.
+export type ApiClient = ReturnType<typeof createLocalApiClient>;
+
+function enforceApiClientContract(client: ApiClient): ApiClient {
+  return client;
+}
+
+export function apiClient(basePath?: string): ApiClient;
 export function apiClient(basePath = "/api"): Readonly<{
   memberRequest<T>(token: string, route: string, data?: unknown, method?: string, requestHeaders?: HeadersInit): Promise<T>;
   memberPhoto(token: string, userId: string, purpose?: "priority" | "reported-media" | "group-photo" | "group-photo-preview" | "approved-photo-preview" | "approved-chat-media-preview"): Promise<Blob>;
@@ -4329,7 +4424,7 @@ export function apiClient(basePath = "/api"): Readonly<{
     return h;
   }
 
-  return {
+  return enforceApiClientContract({
     async memberRequest<T>(token: string, route: string, data?: unknown, method?: string, requestHeaders?: HeadersInit): Promise<T> {
       const request = new Headers(headers(token));
       new Headers(requestHeaders).forEach((value, key) => request.set(key, value));
@@ -5017,5 +5112,5 @@ export function apiClient(basePath = "/api"): Readonly<{
       });
       return (await readJsonOrThrow(res)) as { listing: PromotedProfileListing };
     }
-  };
+  });
 }

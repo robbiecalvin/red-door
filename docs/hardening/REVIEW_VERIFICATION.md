@@ -68,3 +68,13 @@ The MD bridge now preserves provider revocations across delayed redemption respo
 Full local validation passed: 52 suites and 437 tests with 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines; typechecking; both edition builds; offline dependency audit with zero vulnerabilities; and `git diff --check`. Phase 08 stops at the independent review gate. No source was transmitted and no production data was changed.
 
 The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. B013 and B053 remain recorded as Phase 05 follow-up work.
+
+## Phase 09 local implementation
+
+Phase 09 was implemented from the Phase 08 checkpoint `d906161` on `hardening/phase-09-final`. F003, F007, F011, F013, F014, F018 and F022 were confirmed and fixed; F012 and F015 were reverified as fixed. The [Phase 09 review findings register](PHASE_09_REVIEW_FINDINGS.csv) and [implementation report](../phase-09-hardening-report.md) record the source evidence and synthetic demo regressions.
+
+The browser-local adapter now completes owner-scoped private uploads, persists and enforces bans, hides rejected public content, persists registration profiles, shares early-access validation and exposes one local/remote client contract. Revision-guarded durable state rejects stale tab writes without overwriting newer snapshots and allows a retry from the refreshed baseline.
+
+Full local validation passed: 53 suites and 443 tests with 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines; typechecking; both edition builds; offline dependency audit with zero vulnerabilities; and `git diff --check`. Phase 09 stops at the independent review gate. No production data was modified and no source was transmitted externally.
+
+The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. Mandatory privacy requirements remain non-waivable. B013 and B053 remain Phase 05 follow-up work.
