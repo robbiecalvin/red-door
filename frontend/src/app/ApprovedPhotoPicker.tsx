@@ -19,9 +19,15 @@ export function ApprovedPhotoPicker({ api, session, destination, excluded = [], 
 
   useEffect(() => {
     let active = true;
-    void api.memberRequest<{ submissions: { id: string; status: string; destination: string; submittedAt: number }[] }>(token, "/media-review")
-      .then(({ submissions }) => { if (active) setRows(submissions.filter(row => row.status === "approved" && row.destination === destination)); })
-      .catch(error => { if (active) setError(error.message); });
+    void api.memberRequest<{ submissions?: unknown }>(token, "/media-review")
+      .then(({ submissions }) => {
+        if (!Array.isArray(submissions)) throw new Error("Approved photos are temporarily unavailable.");
+        if (active) setRows(submissions.filter((row): row is { id: string; status: string; destination: string; submittedAt: number } =>
+          typeof row === "object" && row !== null && typeof (row as any).id === "string" &&
+          typeof (row as any).status === "string" && typeof (row as any).destination === "string" &&
+          typeof (row as any).submittedAt === "number" && (row as any).status === "approved" && (row as any).destination === destination));
+      })
+      .catch(error => { if (active) setError(error instanceof Error ? error.message : "Approved photos are temporarily unavailable."); });
     return () => { active = false; };
   }, [api, token, destination]);
 

@@ -151,7 +151,7 @@ F061,11,P2,minor,False,Keep preference-storage failures visible.,frontend/src/ap
 F062,08,P2,minor,False,Preserve an existing subscription when enrollment fails.,frontend/src/app/pushNotifications.ts,35,35,unverified,,,
 F063,11,P2,minor,False,Prevent older refreshes from replacing saved settings.,frontend/src/app/MemberPanels.tsx,10,10,unverified,,,
 F064,01,P0 candidate,minor,True,A failed server DELETE leaves the browser push subscription active after logout.,frontend/src/app/pushNotifications.ts,40,40,fixed,A failed API delete skipped browser push unsubscribe.,scripts/check-phase01-browser.cjs and tests/fixtures/phase01Browser.tsx: mocked API deletion fails after the local subscription is removed.,frontend/src/app/pushNotifications.ts: unsubscribe locally first and attempt API cleanup in finally.
-F065,06,P2,minor,False,Surface a non-array or failed response instead of leaving the picker empty without context.,frontend/src/app/ApprovedPhotoPicker.tsx,22,24,unverified,,,
+F065,06,P2,minor,False,Surface a non-array or failed response instead of leaving the picker empty without context.,frontend/src/app/ApprovedPhotoPicker.tsx,22,24,fixed,ApprovedPhotoPicker validates the submissions shape and surfaces a stable unavailable message for malformed responses.,Typecheck and source review,
 F066,06,P2,minor,False,Handle a stale preview response and a failed second fetch.,frontend/src/app/MediaReview.tsx,98,102,unverified,,,
 F067,11,P2,minor,False,Replace the operator and contact placeholder before publication.,frontend/public/legal/terms-2026-11-19.html,26,26,unverified,,,
 F068,11,P2,minor,False,Apply the required public-page typography.,frontend/public/site-theme.css,12,12,unverified,,,
