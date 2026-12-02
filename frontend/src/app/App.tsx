@@ -334,7 +334,8 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     setSessionToken(token);
   }
   const initialToken = useRef(sessionToken);
-  const liveState = useLiveState(api, session);
+  const [activeTab, setActiveTab] = useState<TopTab>(() => tabFromLocation());
+  const liveState = useLiveState(api, session, activeTab === "live");
   useEffect(() => {
     if (publicAuthTarget && session && sessionToken && sessionToken !== initialToken.current) {
       window.location.assign("./?app=1#/discover-chat");
@@ -345,7 +346,6 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   const [busy, setBusy] = useState<boolean>(false);
 
   const [authView, setAuthView] = useState<AuthView>("login");
-  const [activeTab, setActiveTab] = useState<TopTab>(() => tabFromLocation());
   const [discoverScreen, setDiscoverScreen] = useState<DiscoverScreen>(() => discoverScreenFromHash());
   const [discoverFilter, setDiscoverFilter] = useState<DiscoverFilter>("all");
   const [loginEmail, setLoginEmail] = useState("");

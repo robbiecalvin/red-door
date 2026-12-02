@@ -11,7 +11,7 @@ it("closes the provider room on block, refuses further watch access and retries 
   Object.assign(process.env, { LIVEKIT_URL: "wss://fixture.invalid", LIVEKIT_API_KEY: "fixture",
     LIVEKIT_API_SECRET: "fixture-key", LIVE_BETA_ENABLED: "true" });
   const rooms = new Set<string>();
-  jest.spyOn(RoomServiceClient.prototype, "listRooms").mockImplementation(async () => [...rooms].map(name => ({ name })) as never);
+  const listRooms = jest.spyOn(RoomServiceClient.prototype, "listRooms").mockImplementation(async () => [...rooms].map(name => ({ name })) as never);
   jest.spyOn(RoomServiceClient.prototype, "createRoom").mockImplementation(async args => {
     rooms.add(args.name);
     return { name: args.name } as never;
@@ -46,6 +46,11 @@ it("closes the provider room on block, refuses further watch access and retries 
     const { id } = await started.json();
     callbacks[0]();
     await new Promise<void>(resolve => setImmediate(resolve));
+    const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
+    listRooms.mockRejectedValueOnce(new Error("fixture provider outage"));
+    callbacks[0]();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(diagnostic).toHaveBeenCalledWith("[Badehaus X] Live sweep failed; retrying.");
     let release!: (token: string) => void;
     const olderToken = new Promise<string>(resolve => { release = resolve; });
     let releaseNew!: (token: string) => void;
@@ -84,6 +89,17 @@ it("closes the provider room on block, refuses further watch access and retries 
     expect(rooms.has(id)).toBe(false);
     expect(close.mock.calls).toEqual([[id], [id]]);
     expect((await request(`/live/${id}/watch`, "viewer")).status).toBe(404);
+
+    const alreadyGone = await request("/live", "host");
+    expect(alreadyGone.status).toBe(201);
+    const { id: alreadyGoneId } = await alreadyGone.json();
+    rooms.delete(alreadyGoneId);
+    close.mockRejectedValueOnce(Object.assign(new Error("room already removed"), { status: 404 }));
+    const idempotent = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/live/${alreadyGoneId}`, {
+      method: "DELETE", signal: AbortSignal.timeout(3000), headers: { "fixture-user": "host", connection: "close" }
+    });
+    expect(idempotent.status).toBe(200);
+    expect((await idempotent.json()).ok).toBe(true);
   } catch (error) {
     testFailed = true;
     throw error;

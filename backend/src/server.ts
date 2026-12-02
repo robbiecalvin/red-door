@@ -688,6 +688,11 @@ async function main(): Promise<void> {
     return hasPlus(user) ? "other_plus" : "free";
   }
   const app = express();
+  let acceptingRequests = true;
+  app.use((_req, res, next) => {
+    if (!acceptingRequests) return res.status(503).json({ code: "SERVER_SHUTTING_DOWN", message: "Server is shutting down. Please retry shortly." });
+    next();
+  });
   let publicAppOrigin="";const configuredPublicAppUrl=parsePublicAppUrl(process.env.PUBLIC_APP_URL);if(configuredPublicAppUrl)publicAppOrigin=configuredPublicAppUrl.origin;
   const allowedOrigins=parseAllowedOrigins([process.env.CORS_ALLOWED_ORIGINS ?? "capacitor://localhost,http://localhost,http://127.0.0.1,ionic://localhost",publicAppOrigin,"https://badehausx.com","https://www.badehausx.com"].filter(Boolean).join(","));
 
@@ -3399,19 +3404,30 @@ async function main(): Promise<void> {
     }
   });
 
-  const shutdown = async (): Promise<void> => {
-    clearInterval(metricsCleanupTimer);
-    clearInterval(chatCleanupTimer);
-    clearInterval(authSessionCleanupTimer);
-    if (privateInboxCleanup) clearInterval(privateInboxCleanup);
-    clearInterval(priorityCleanup);
-    stopGrowth();
-    clearInterval(autoReplyTimer);
-    clearInterval(scheduledDiscoveryTimer);
-    await Promise.allSettled([waitForAuthSave(), chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
-    if (postgresPool) {
-      await postgresPool.end();
-    }
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      // Refuse new work first, then close upgrade handling and drain active
+      // HTTP/WebSocket work before any persistence pool is allowed to close.
+      acceptingRequests = false;
+      await gateway.close();
+      await new Promise<void>(resolve => {
+        if (!server.listening) return resolve();
+        server.close(() => resolve());
+      });
+      clearInterval(metricsCleanupTimer);
+      clearInterval(chatCleanupTimer);
+      clearInterval(authSessionCleanupTimer);
+      if (privateInboxCleanup) clearInterval(privateInboxCleanup);
+      clearInterval(priorityCleanup);
+      stopGrowth();
+      clearInterval(autoReplyTimer);
+      clearInterval(scheduledDiscoveryTimer);
+      await Promise.allSettled([waitForAuthSave(), chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
+      if (postgresPool) await postgresPool.end();
+    })();
+    return shutdownPromise;
   };
 
   process.on("SIGINT", () => {

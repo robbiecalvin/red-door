@@ -93,6 +93,23 @@ describe("websocketGateway", () => {
     }
   });
 
+  it("Given an active websocket When the gateway closes Then the client is drained", async () => {
+    const authService = createAuthService({ jwtSecret: "test_secret" });
+    const server = await createServer();
+    const gateway = createWebsocketGateway({ wss: server.wss, jwtSecret: "test_secret", authService });
+    const ws = new WebSocket(server.url);
+    try {
+      await waitForOpen(ws);
+      const closed = waitForClose(ws);
+      await gateway.close();
+      await closed;
+      expect(ws.readyState).toBe(WebSocket.CLOSED);
+    } finally {
+      ws.close();
+      await server.closeHttp();
+    }
+  });
+
   it("Given a guest session token When a client sends an auth handshake Then the gateway responds with auth_ok", async () => {
     const now = 1_700_000_000_000;
     const authService = createAuthService({ jwtSecret: "test_secret", nowMs: () => now });

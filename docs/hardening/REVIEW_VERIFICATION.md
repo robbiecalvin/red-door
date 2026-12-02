@@ -78,3 +78,11 @@ The browser-local adapter now completes owner-scoped private uploads, persists a
 Full local validation passed: 53 suites and 443 tests with 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines; typechecking; both edition builds; offline dependency audit with zero vulnerabilities; and `git diff --check`. Phase 09 stops at the independent review gate. No production data was modified and no source was transmitted externally.
 
 The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. Mandatory privacy requirements remain non-waivable. B013 and B053 remain Phase 05 follow-up work.
+
+## Phase 10 local implementation
+
+Phase 10 was implemented from the clean Phase 09 checkpoint `d4fa5dd` on `hardening/phase-10-final`. B003, B014, B076, B077, B078, B079, F060, F073 and F074 were confirmed and fixed; B023, B050, B054, B056 and F057 were reverified from their existing corrections; F072 was disproved as a false positive because one provider owns the shared install-prompt listener and context. The [Phase 10 review findings register](PHASE_10_REVIEW_FINDINGS.csv) and [implementation report](../phase-10-hardening-report.md) record the source evidence and deterministic regressions.
+
+Shutdown now refuses new ingress, drains WebSocket and HTTP work and flushes persistence before PostgreSQL closes. Live cleanup treats only explicit provider not-found outcomes as idempotent, while sweep failures remain observable without sensitive data. Analytics consent and reply attribution are corrected, live polling is scoped to the active tab, PWA context identity is stable and service-worker offline fallback is limited to network/abort failures.
+
+The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. Mandatory privacy requirements remain non-waivable. B013 and B053 remain Phase 05 follow-up work. No production data was changed and no source was transmitted externally.

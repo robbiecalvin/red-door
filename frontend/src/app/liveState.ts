@@ -6,12 +6,15 @@ type LiveState = { enabled: boolean; broadcasts: Broadcast[] };
 const disabled: LiveState = { enabled: false, broadcasts: [] };
 export const LiveContext = createContext(disabled);
 
-export function useLiveState(api: ReturnType<typeof apiClient>, session: Session | null) {
+export function useLiveState(api: ReturnType<typeof apiClient>, session: Session | null, needed = true) {
   const token = session?.userId && session.ageVerified ? session.sessionToken : "";
   const [result, setResult] = useState({ token: "", state: disabled });
 
   useEffect(() => {
-    if (!token) return;
+    if (!token || !needed) {
+      setResult({ token: "", state: disabled });
+      return;
+    }
     let active = true;
     let timer: number;
     async function refresh() {
@@ -26,7 +29,7 @@ export function useLiveState(api: ReturnType<typeof apiClient>, session: Session
     }
     void refresh();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [api, token]);
+  }, [api, token, needed]);
 
   return token && result.token === token ? result.state : disabled;
 }

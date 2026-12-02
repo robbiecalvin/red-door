@@ -261,7 +261,29 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
   return {
     async close(): Promise<void> {
       clearInterval(heartbeatTimer);
-      await new Promise<void>((resolve) => deps.wss.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(forceCloseTimer);
+          resolve();
+        };
+        const forceCloseTimer = setTimeout(() => {
+          for (const ws of connections) {
+            if (ws.readyState !== ws.CLOSED) {
+              try { ws.terminate(); } catch { cleanup(ws); }
+            }
+          }
+          finish();
+        }, 1_000);
+        forceCloseTimer.unref();
+        deps.wss.close(() => finish());
+        for (const ws of connections) {
+          try { ws.close(1001, "Server shutting down"); } catch { cleanup(ws); }
+        }
+        if (!connections.size) finish();
+      });
     },
 
     broadcast(type: string, payload: unknown): void {

@@ -48,12 +48,33 @@ export function installLiveRoutes(app: Express, deps: {
   let ready = false;
   const pendingStops = new Map<string, Promise<void>>();
 
+  function isRoomNotFound(error: unknown): boolean {
+    if (typeof error !== "object" || error === null) return false;
+    const candidate = error as { status?: unknown; statusCode?: unknown; code?: unknown };
+    return candidate.status === 404 || candidate.statusCode === 404 ||
+      candidate.code === "not_found" || candidate.code === "room_not_found";
+  }
+
+  async function deleteRoom(room: string): Promise<void> {
+    try {
+      await provider.deleteRoom(room);
+    } catch (error) {
+      // LiveKit reports an already-removed room as a 404. Cleanup is complete
+      // when the authoritative provider state confirms that outcome.
+      if (!isRoomNotFound(error)) throw error;
+    }
+  }
+
+  function reportSweepFailure(): void {
+    console.error("[Badehaus X] Live sweep failed; retrying.");
+  }
+
   function stop(item: Broadcast) {
     const pending = pendingStops.get(item.id);
     if (pending) return pending;
     item.ending = true;
     item.live = false;
-    const operation = provider.deleteRoom(item.id).then(() => { broadcasts.delete(item.id); }).catch(error => {
+    const operation = deleteRoom(item.id).then(() => { broadcasts.delete(item.id); }).catch(error => {
       item.ending = false;
       item.expiresAt = 0;
       throw error;
@@ -68,11 +89,11 @@ export function installLiveRoutes(app: Express, deps: {
     try {
       const rooms = await provider.listRooms();
       if (!ready) {
-        await Promise.all(rooms.filter(room => room.name.startsWith(prefix)).map(room => provider.deleteRoom(room.name)));
+        await Promise.all(rooms.filter(room => room.name.startsWith(prefix)).map(room => deleteRoom(room.name)));
         ready = true;
         return;
       }
-      await Promise.allSettled([...broadcasts.values()].map(async item => {
+      const itemResults = await Promise.allSettled([...broadcasts.values()].map(async item => {
         if (item.ending || !item.created) return;
         if (Date.now() >= item.expiresAt || !deps.eligible(item.hostId, item.sessionToken) || !deps.discoverable(item.hostId)) {
           await stop(item);
@@ -102,8 +123,11 @@ export function installLiveRoutes(app: Express, deps: {
           return !admission || !deps.eligible(person.identity, admission.sessionToken) || deps.blocked(item.hostId, person.identity);
         }).map(person => provider.removeParticipant(item.id, person.identity)));
       }));
+      if (itemResults.some(result => result.status === "rejected")) reportSweepFailure();
     } catch {
-      // A temporary provider outage is retried on the next sweep.
+      // A temporary provider outage is retried on the next sweep. Keep the
+      // diagnostic independent of room IDs, credentials and provider details.
+      reportSweepFailure();
     } finally { sweeping = false; }
   }
   void sweep();

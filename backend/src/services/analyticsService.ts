@@ -81,6 +81,7 @@ export function createAnalyticsService(deps: { secret: string; enabled?: boolean
       } else if (!state.participants[actor]) {
         state.participants[actor] = { cohort, signupDay: new Date(createdAtMs).toISOString().slice(0, 10), startedDay: day(), activeDays: [day()], milestones: [] };
       }
+      state.days[day()] ??= {};
       persist();
     },
     activity(id: string) {
@@ -99,7 +100,7 @@ export function createAnalyticsService(deps: { secret: string; enabled?: boolean
       const key = tag("conversation", [fromId, toId].sort().join(":"));
       const conversation = state.conversations[key];
       if (!conversation) { state.conversations[key] = { participants: [from, to], initiator: from, createdDay: day(), replied: false }; increment("conversations_started"); }
-      else if (!conversation.replied && conversation.initiator !== from) { conversation.replied = true; increment("conversations_replied"); milestone(toId, "first_reply"); }
+      else if (!conversation.replied && conversation.initiator !== from) { conversation.replied = true; increment("conversations_replied"); milestone(fromId, "first_reply"); }
       persist();
     },
     billing(event: "checkout_started" | "test_checkout_started" | "test_paid_period_confirmed" | "subscription_activated" | "payment_failed" | "subscription_canceled", providerKey: string, userId?: string) {

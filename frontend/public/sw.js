@@ -36,7 +36,11 @@ self.addEventListener('fetch', event => {
     if (url.search && !publicAppQuery) return;
     if (relative !== '' && !/^(index|discover|threads|public|profile|settings|submissions|promoted)\.html$/.test(relative)) return;
     const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),8000);
-    event.respondWith(fetch(request,{signal:controller.signal,cache:'no-cache'}).catch(async () => (await caches.open(CACHE_NAME)).match(OFFLINE_URL).then(response => response ?? new Response('Reconnect to use Badehaus X.', {status:503,headers:{'content-type':'text/plain'}}))).finally(()=>clearTimeout(timer)));
+    event.respondWith(fetch(request,{signal:controller.signal,cache:'no-cache'}).catch(async error => {
+      const name = error && typeof error === 'object' && 'name' in error ? String(error.name) : '';
+      if (name !== 'AbortError' && name !== 'TypeError') throw error;
+      return (await caches.open(CACHE_NAME)).match(OFFLINE_URL).then(response => response ?? new Response('Reconnect to use Badehaus X.', {status:503,headers:{'content-type':'text/plain'}}));
+    }).finally(()=>clearTimeout(timer)));
     return;
   }
   if (url.search) return;

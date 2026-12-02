@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Sheet } from './Sheet';
 import { Icon } from "./Icon";
 import { isAppleMobile, isInstalled, registerAppWorker } from './pwaRuntime';
@@ -42,8 +42,8 @@ export function PwaProvider({children}:{children:React.ReactNode}) {
     void registerAppWorker().then(result=>{if(disposed)return;reg=result;registration.current=result;if(result.waiting)setUpdate(true);result.addEventListener('updatefound',found);if(result.installing)found();}).catch(()=>{if(!disposed)setError('Installation support is temporarily unavailable. You can keep using Badehaus X in this browser.');});
     return()=>{disposed=true;reg?.removeEventListener('updatefound',found);installing?.removeEventListener('statechange',state);navigator.serviceWorker.removeEventListener('controllerchange',changed);document.removeEventListener('visibilitychange',check);};
   },[]);
-  async function install(){if(!prompt)return;setError('');try{await prompt.prompt();await prompt.userChoice;}catch{setError('Use your browser’s menu to install Badehaus X.');}finally{setPrompt(null);}}
-  function activate() {
+  const install = useCallback(async () => {if(!prompt)return;setError('');try{await prompt.prompt();await prompt.userChoice;}catch{setError('Use your browser’s menu to install Badehaus X.');}finally{setPrompt(null);}}, [prompt]);
+  const activate = useCallback(() => {
     if (pendingReload.current) return;
     const worker = registration.current?.waiting;
     if (!worker) {
@@ -82,8 +82,9 @@ export function PwaProvider({children}:{children:React.ReactNode}) {
     } catch {
       reload();
     }
-  }
-  return <PwaContext.Provider value={{installed,prompt,error,online,update,updating,activate,install}}>{children}{!online || (update && !installed)?<aside className="rd-pwa-status" aria-label="App connection and updates"><div role="status">{!online?'You’re offline. Messages and changes need a connection.': error || 'A Badehaus X update is ready. Finish your message before reloading.'}</div>{online && update?<button className="rd-btn" disabled={updating} onClick={activate}><Icon name="update" /> {updating?'Updating…':'Reload app'}</button>:null}</aside>:null}</PwaContext.Provider>;
+  }, []);
+  const context = useMemo(() => ({ installed, prompt, error, online, update, updating, activate, install }), [installed, prompt, error, online, update, updating, activate, install]);
+  return <PwaContext.Provider value={context}>{children}{!online || (update && !installed)?<aside className="rd-pwa-status" aria-label="App connection and updates"><div role="status">{!online?'You’re offline. Messages and changes need a connection.': error || 'A Badehaus X update is ready. Finish your message before reloading.'}</div>{online && update?<button className="rd-btn" disabled={updating} onClick={activate}><Icon name="update" /> {updating?'Updating…':'Reload app'}</button>:null}</aside>:null}</PwaContext.Provider>;
 }
 export function InstallApp({ iconOnly = false }: { iconOnly?: boolean } = {}) {
   const {installed,prompt,error,online,update,updating,activate,install}=useContext(PwaContext),[open,setOpen]=useState(false),[busy,setBusy]=useState(false);

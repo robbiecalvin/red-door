@@ -115,3 +115,9 @@ Phase 09 demo-mode consistency work is complete locally and remains at the indep
 This phase does not change the outstanding release blockers. Keep Live disabled until hosted LiveKit credential revocation is verified. Obtain approval and independent verification before handling legacy production coordinates, actor-linked venue history, browser state or backups. Mandatory privacy requirements cannot be waived through owner risk acceptance. B013 and B053 remain Phase 05 follow-up work.
 
 [Phase 09 implementation report](../phase-09-hardening-report.md)
+
+## Phase 10 local implementation
+
+Phase 10 performance and resource hardening is complete locally at the independent review gate. Repository reads, shutdown ingress draining, LiveKit cleanup, analytics buckets and attribution, active-tab live polling, PWA context stability and service-worker fallback were independently verified. The [Phase 10 implementation report](../phase-10-hardening-report.md) and [review register](PHASE_10_REVIEW_FINDINGS.csv) contain the evidence.
+
+This phase does not resolve the outstanding production conditions. Keep Live disabled until hosted LiveKit credentials are independently shown to fail after room closure. Obtain explicit approval and independent verification before handling legacy production coordinates, actor-linked venue history, browser state or backups. Mandatory privacy requirements cannot be waived through owner risk acceptance. B013 and B053 remain Phase 05 follow-up work.

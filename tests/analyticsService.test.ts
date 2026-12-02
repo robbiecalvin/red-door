@@ -15,7 +15,14 @@ describe("Privacy-conscious baseline metrics", () => {
     const svc = createAnalyticsService({ secret: "test" }); svc.registration("a", "free", true); svc.registration("b", "launch", true);
     svc.profileCompleted("a"); svc.profileCompleted("a"); svc.message("a", "b"); svc.message("b", "a"); svc.message("b", "a");
     const data = svc.summary(); expect(data.totals.profile_completed).toBe(1); expect(data.totals.conversations_started).toBe(1); expect(data.totals.conversations_replied).toBe(1); expect(data.totals.messages_sent).toBe(3);
-    expect(data.cohorts.find(c => c.cohort === "free")?.firstReplies).toBe(1); expect(data.cohorts.find(c => c.cohort === "launch")?.firstReplies).toBe(0);
+    expect(data.cohorts.find(c => c.cohort === "free")?.firstReplies).toBe(0); expect(data.cohorts.find(c => c.cohort === "launch")?.firstReplies).toBe(1);
+  });
+  it("Given a newly consented account When consent records activity Then creates the current daily bucket", () => {
+    let now = Date.parse("2026-10-11T12:00:00Z");
+    const svc = createAnalyticsService({ secret: "test", nowMs: () => now });
+    svc.consent("consented", true, "free", now);
+    const day = svc.summary().daily.find(entry => entry.day === "2026-10-11");
+    expect(day).toMatchObject({ activeParticipants: 1, events: {} });
   });
   it("Given a seven-day cohort When eligible users return on day seven Then reports a measured denominator", () => {
     let now = Date.parse("2026-10-01T12:00:00Z"); const svc = createAnalyticsService({ secret: "test", nowMs: () => now });

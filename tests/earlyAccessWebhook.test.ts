@@ -47,6 +47,22 @@ describe("earlyAccessWebhook", () => {
     }]);
   });
 
+  it("aborts a hanging delivery at the configured deadline", async () => {
+    let observedSignal: AbortSignal | undefined;
+    const fetchImpl = jest.fn((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal as AbortSignal;
+      return new Promise<Response>((_resolve, reject) => {
+        observedSignal?.addEventListener("abort", () => reject(observedSignal?.reason), { once: true });
+      });
+    }) as unknown as typeof fetch;
+    const webhook = createEarlyAccessWebhook("https://script.google.com/exec", { fetchImpl, timeoutMs: 10 });
+
+    await expect(webhook.notifySignup({
+      name: "Fixture", email: "fixture@example.com", membershipCode: "RED-FIXTURE", createdAtMs: 1
+    })).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
   it("requires HTTPS before sending a signup", async () => {
     const fetchImpl = jest.fn();
     const webhook = createEarlyAccessWebhook("http://local.invalid/exec", { fetchImpl });
