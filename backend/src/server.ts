@@ -891,12 +891,12 @@ async function main(): Promise<void> {
     }
     const key = decodeURIComponent(encodedKey);
     const ticket = takeUploadTicket(req, key);
-    if (!ticket) return res.status(403).json({ message: "Upload authorization has expired or is invalid." });
+    if (!ticket) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
     const mimeTypeRaw = ticket.mimeType;
     const mimeType = typeof mimeTypeRaw === "string" && mimeTypeRaw.trim() ? mimeTypeRaw.trim() : "application/octet-stream";
-    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ message: "Send the file with its declared Content-Type." });
+    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ code: "INVALID_UPLOAD_BODY", message: "Send the file with its declared Content-Type." });
     const body = req.body;
-    if (body.length > ticket.sizeBytes) return res.status(413).json({ message: "Upload exceeds the declared size." });
+    if (body.length > ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
     localStorage.putObject(key, body, mimeType);
     return res.status(200).end();
   };
@@ -936,12 +936,12 @@ async function main(): Promise<void> {
       }
       const key = decodeURIComponent(encodedKey);
     const ticket = takeUploadTicket(req, key);
-    if (!ticket) return res.status(403).json({ message: "Upload authorization has expired or is invalid." });
+    if (!ticket) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
       const mimeTypeRaw = ticket.mimeType;
       const mimeType = typeof mimeTypeRaw === "string" && mimeTypeRaw.trim() ? mimeTypeRaw.trim() : "application/octet-stream";
-      if (!Buffer.isBuffer(req.body)) return res.status(400).json({ message: "Send the file with its declared Content-Type." });
+    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ code: "INVALID_UPLOAD_BODY", message: "Send the file with its declared Content-Type." });
     const body = req.body;
-    if (body.length > ticket.sizeBytes) return res.status(413).json({ message: "Upload exceeds the declared size." });
+    if (body.length > ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
       await pgStorage.putObject(key, body, mimeType);
       return res.status(200).end();
     } catch {

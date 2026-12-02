@@ -20,7 +20,7 @@ export function installMemberRoutes(app:Express,deps:{
   async function save(userId:string, data:Partial<NonNullable<StoredUser["plusData"]>>) {const user=auth.getUser(userId);if(!user)throw new MemberError("NOT_FOUND","Member not found.",404);const r=auth.updatePlus(userId,{plusData:{...user.plusData,...data}});if(!r.ok)throw new MemberError(r.error.code,r.error.message);await deps.persist();}
   async function removeProof(userId:string) {const v=auth.getUser(userId)?.plusData?.photoVerification;if(v?.proofMediaId){const m=await media.getById(v.proofMediaId);if(m?.kind==="photo_verification" && m.userId===userId)await deps.storage.deleteObject?.({bucket:deps.bucket,key:m.objectKey});}}
   async function purgeProofs(){for(const id of auth.listRegisteredUserIds()){const v=auth.getUser(id)?.plusData?.photoVerification;if(v?.status==="pending"&&v.expiresAtMs<=Date.now()){await removeProof(id);await save(id,{photoVerification:{...v,status:"rejected",proofMediaId:undefined,reason:"Photo review request expired. Please submit again."}});}}}
-  const cleanup=setInterval(()=>void purgeProofs().catch(()=>{}),3600000);cleanup.unref();void purgeProofs().catch(()=>{});
+  const cleanup=setInterval(()=>void purgeProofs().catch(()=>console.warn("[Badehaus X] Proof cleanup failed.")),3600000);cleanup.unref();void purgeProofs().catch(()=>console.warn("[Badehaus X] Proof cleanup failed."));
   function preferencesForEdition(preferences: ReturnType<typeof currentMember>) {
     if (!deps.googlePlayEdition) return preferences;
     const { rightNowStartsAtMs, rightNowExpiresAtMs, ...socialPreferences } = preferences;
