@@ -101,9 +101,15 @@ export function installGroupDmRoutes(app: Express, deps: {
   }));
 
   app.get(`${route}/:id/messages`, wrap(async (req, res, user) => {
-    const group = access(await read(), String(req.params.id), user.userId);
-    active(group);
-    return res.json({ messages: recent(group).map(message => deps.restrictedMessage?.(message.id)
+    const id = String(req.params.id);
+    const messages = await write(groups => {
+      const group = access(groups, id, user.userId);
+      active(group);
+      const retained = recent(group);
+      group.messages = retained;
+      return retained;
+    });
+    return res.json({ messages: messages.map(message => deps.restrictedMessage?.(message.id)
       ? { ...message, text: "Message unavailable while under safety review." } : message) });
   }));
 
