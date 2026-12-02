@@ -221,18 +221,18 @@ export function installMediaReviewRoutes(app: Express, deps: {
     try {
       const destination = req.params.destination as Destination;
       if (!destinations.includes(destination) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
-        return res.status(400).json({ message: "Choose a supported media destination and file." });
+        return res.status(400).json({ code: "INVALID_MEDIA_INPUT", message: "Choose a supported media destination and file." });
       }
       const rows = Object.values(await readRows());
       if (rows.filter(row => row.ownerId === account.userId && row.status === "pending").length >= 5) {
-        return res.status(429).json({ message: "Wait for your pending submissions to be reviewed." });
+        return res.status(429).json({ code: "MEDIA_REVIEW_LIMIT", message: "Wait for your pending submissions to be reviewed." });
       }
       let normalized: Awaited<ReturnType<typeof normalizeMedia>>;
       try {
         normalized = await normalizeMedia(req.body, destination);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
-        return res.status(422).json({ message: "Use a supported image or an audio or video clip up to 60 seconds." });
+        return res.status(422).json({ code: "MEDIA_FORMAT_INVALID", message: "Use a supported image or an audio or video clip up to 60 seconds." });
       }
       const id = randomUUID();
       const submission: Submission = { id, ownerId: account.userId!, destination, mimeType: normalized.mimeType,
