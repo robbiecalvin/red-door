@@ -2,7 +2,7 @@
 
 ## Current branch
 
-hardening/release-assurance, based on e72fe6d (hardening/phase-10-final).
+hardening/release-assurance, checkpoint `0ae3162`, based on e72fe6d (hardening/phase-10-final).
 
 ## Completed in this session
 
