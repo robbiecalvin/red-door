@@ -110,8 +110,8 @@ F020,03,P2,minor,False,Show Retry when the Google challenge request fails.,front
 F021,05,P2,minor,False,Keep the last complete unread count when a request fails.,frontend/src/app/App.tsx,603,608,fixed,Unread refreshes retain the last complete count when thread or history requests fail.,Typecheck and source review,
 F022,09,P1,major,False,Stop stale demo tabs from overwriting account data.,frontend/src/app/api.ts,2366,2366,unverified,,,
 F023,07,P1,major,False,Stop re-adding built-in spots that the backend omits from remote responses.,frontend/src/app/api.ts,4746,4746,unverified,,,
-F024,11,P2,minor,False,Use the presence color token for online indicators.,frontend/src/app/interface.css,55,55,unverified,,,
-F025,11,P2,minor,False,Preserve the required UI and display font families.,frontend/src/app/refresh.css,9,10,unverified,,,
+F024,11,P2,minor,False,Use the presence color token for online indicators.,frontend/src/app/interface.css,55,55,fixed,Online indicators now use the shared --online token.,Source review,
+F025,11,P2,minor,False,Preserve the required UI and display font families.,frontend/src/app/refresh.css,9,10,false positive,The refresh stylesheet defines the required body, UI and display font variables and applies the body family.,Source review,
 F026,05,P1,major,False,Do not record a message as read before its history loads.,frontend/src/app/Router.tsx,3377,3377,unverified,,,
 F027,05,P1,major,False,Keep discovery filters out of the app-level unread count.,frontend/src/app/Router.tsx,1765,1765,unverified,,,
 F028,04,P2,minor,False,Reset the distance filter with the other discovery filters.,frontend/src/app/Router.tsx,2351,2355,fixed,clearGridFilters now resets distanceLimitKm with the other discovery filters.,Typecheck and source review,
@@ -132,7 +132,7 @@ F042,05,P1,major,False,Do not wait for every chat history before displaying the 
 F043,05,P2,minor,False,Scope `markChatRead` to the messages the client displayed.,frontend/src/app/Router.tsx,3272,3280,unverified,,,
 F044,01,P0 candidate,major,True,"Adult previews load on a URL flag, without a viewer opt-in.",frontend/src/app/Router.tsx,4271,4272,duplicate,The URL flag enabled preview mounting without explicit viewer intent.,See B040 and browser fixture for the explicit preview action.,Canonical B040. The URL now reveals the choice to show previews.
 F045,03,P2,minor,False,Reset `attempts` only after authentication succeeds.,frontend/src/app/useLiveInbox.ts,12,12,fixed,Opening an unauthenticated socket reset reconnect backoff.,scripts/check-phase03-browser.cjs,Reset attempts only upon the authentication acknowledgment.
-F046,11,P2,minor,False,Use `--online` for the online status text.,frontend/src/app/discovery-ui.css,113,115,unverified,,,
+F046,11,P2,minor,False,Use `--online` for the online status text.,frontend/src/app/discovery-ui.css,113,115,fixed,Online status text now uses the shared --online token.,Source review,
 F047,05,P2,minor,False,Clear the queued reply once the mounted window receives it.,frontend/src/features/chat/ChatWindow.tsx,202,202,unverified,,,
 F048,01,P0 candidate,major,False,Do not capture and send a camera frame without a preview.,frontend/src/features/chat/ChatWindow.tsx,316,321,fixed,A detached camera element captured and uploaded a frame without a preview.,scripts/check-phase01-browser.cjs and tests/fixtures/phase01Browser.tsx: photo file enters preview and only explicit confirmation sends.,frontend/src/features/chat/ChatWindow.tsx: use the camera capture input and review/discard/send controls. Native camera chooser hardware unverified.
 F049,06,P3,trivial,False,Extract the capture and recording logic from `ChatWindow`.,frontend/src/features/chat/ChatWindow.tsx,294,294,unverified,,,

@@ -111,7 +111,7 @@
 }
 
 .rd-member-profile-status .is-online {
-  color: #ff8a9b;
+  color: var(--online);
 }
 
 .rd-member-profile-layout {

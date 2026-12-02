@@ -155,7 +155,7 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #10c87a;
+  background: var(--online);
 }
 .rd-person-distance {
   position: absolute;
