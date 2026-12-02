@@ -7,7 +7,7 @@ import { CHAT_RETENTION_MS } from "../../../shared/chatRetention";
 
 type Message = { id: string; sender: string; body: string; at: number; requestId: string };
 type Thread = { id: string; sender: string; recipient: string; subject: string; status: "pending" | "accepted" | "closed"; messages: Message[]; archived: string[]; hidden: string[]; read: Record<string, number> };
-type Draft = { id: string; owner: string; recipient: string; subject: string; body: string; revision: number; updatedAt: number };
+type Draft = { id: string; owner: string; recipient: string; subject: string; body: string; conversationId?: string; revision: number; updatedAt: number };
 type Preference = "requests" | "connections" | "nobody";
 type Inbox = { threads: Thread[]; drafts: Draft[]; preferences?: Record<string, Preference> };
 const key = "privateInbox";
@@ -189,7 +189,12 @@ export function installPrivateInboxRoutes(app: Express, deps: {
     await write((state, now) => {
       const user = actor.userId;
       const thread = requireThread(state, req.params.id, user);
-      if (action === "accept" && thread.status === "pending" && thread.recipient === user) thread.status = "accepted";
+      if (action === "accept" && thread.status === "pending" && thread.recipient === user) {
+        thread.status = "accepted";
+        const body = clean(req.body?.body, 3000);
+        if (body) thread.messages.push({ id: randomUUID(), sender: user, body, at: now,
+          requestId: validId(req.body?.requestId) ? req.body.requestId : randomUUID() });
+      }
       else if (action === "decline" && thread.status === "pending" && thread.recipient === user ||
                action === "withdraw" && thread.status === "pending" && thread.sender === user) {
         // Keep the record until retention expiry so withdrawing does not reset request limits.
@@ -223,16 +228,18 @@ export function installPrivateInboxRoutes(app: Express, deps: {
   }));
 
   app.put(prefix + "/drafts/:id", route(async (req, res, actor) => {
-    const { recipient, subject, body, revision } = req.body ?? {};
+    const { recipient, subject, body, conversationId, revision } = req.body ?? {};
     if (!validId(req.params.id) || typeof recipient !== "string" || recipient.length > 100 ||
         typeof subject !== "string" || subject.length > 120 || typeof body !== "string" || body.length > 3000 ||
+        (conversationId !== undefined && !validId(conversationId)) ||
         !Number.isInteger(revision) || revision < 0) throw new InboxError(400, "Invalid draft.");
     const draft = await write((state, now) => {
       const index = state.drafts.findIndex(item => item.id === req.params.id && item.owner === actor.userId);
       const old = state.drafts[index];
       if ((old?.revision ?? 0) !== revision) throw new InboxError(409, "This draft changed elsewhere. Reload to see the latest copy.");
       if (index < 0 && state.drafts.filter(item => item.owner === actor.userId).length >= 20) throw new InboxError(409, "Delete an old draft first.");
-      const next = { id: req.params.id, owner: actor.userId, recipient, subject, body, revision: revision + 1, updatedAt: now };
+      const next = { id: req.params.id, owner: actor.userId, recipient, subject, body,
+        ...(conversationId ? { conversationId } : {}), revision: revision + 1, updatedAt: now };
       if (index < 0) state.drafts.push(next);
       else state.drafts[index] = next;
       return next;

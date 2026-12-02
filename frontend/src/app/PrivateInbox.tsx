@@ -6,7 +6,7 @@ type Folder = "inbox" | "sent" | "requests" | "archive" | "drafts";
 type Row = { id: string; subject: string; peerId: string; peerName: string; status: "pending" | "accepted"; incoming: boolean; unread: boolean; archived: boolean; updatedAt: number };
 type Message = { id: string; sender: string; body: string; at: number };
 type Detail = { thread: Row; messages: Message[]; next: number | null };
-type Draft = { id: string; recipient: string; subject: string; body: string; revision: number };
+type Draft = { id: string; recipient: string; subject: string; body: string; conversationId?: string; revision: number };
 const folders: [Folder, string][] = [["inbox", "Inbox"], ["sent", "Sent"], ["requests", "Requests"], ["drafts", "Drafts"], ["archive", "Archive"]];
 const freshDraft = (recipient = ""): Draft => ({ id: crypto.randomUUID(), recipient, subject: "", body: "", revision: 0 });
 const messageFor = (error: unknown) => error && typeof error === "object" && "message" in error && typeof error.message === "string"
