@@ -242,7 +242,7 @@ export function createMediaService(deps: MediaServiceDeps): Readonly<{
         if (media.kind === "photo_private" || media.kind === "photo_verification" || media.kind === "priority_proof") return profile;
         if (media.kind === "photo_main") return { ...profile, mainPhotoMediaId: id, updatedAtMs };
         if (media.kind === "video") return { ...profile, videoMediaId: id, updatedAtMs };
-        const nextGallery = Array.from(new Set([...(profile.galleryMediaIds ?? []), id])).slice(0, limits(session).gallery);
+        const nextGallery = Array.from(new Set([...(profile.galleryMediaIds ?? []), id]));
         return { ...profile, galleryMediaIds: nextGallery, updatedAtMs };
       })();
 

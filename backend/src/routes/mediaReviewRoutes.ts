@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { CommunityRepository } from "../repositories/communityRepository";
 import type { Session } from "../services/authService";
+import { hasPlus } from "../../../shared/plus";
 
 const destinations = ["profile-photo", "profile-gallery", "profile-video", "private-album",
   "group-photo", "chat-photo", "chat-video", "chat-audio"] as const;
@@ -222,6 +223,9 @@ export function installMediaReviewRoutes(app: Express, deps: {
       const destination = req.params.destination as Destination;
       if (!destinations.includes(destination) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
         return res.status(400).json({ code: "INVALID_MEDIA_INPUT", message: "Choose a supported media destination and file." });
+      }
+      if (destination === "profile-video" && !hasPlus(account)) {
+        return res.status(402).json({ code: "PLUS_REQUIRED", message: "Profile videos require Badehaus X Plus." });
       }
       const rows = Object.values(await readRows());
       if (rows.filter(row => row.ownerId === account.userId && row.status === "pending").length >= 5) {
