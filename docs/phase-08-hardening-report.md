@@ -42,7 +42,7 @@ The complete correction register is [PHASE_08_REVIEW_FINDINGS.csv](hardening/PHA
 
 ## Validation
 
-- `npm run test:coverage` — passed: 52 suites, 436 tests; 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines.
+- `npm run test:coverage` — passed: 52 suites, 437 tests; 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines.
 - `npm run typecheck` — passed.
 - `npm run build` — passed (standard edition).
 - `DUALMODE_EDITION=google-play DUALMODE_API_BASE_PATH=https://api.example.invalid DUALMODE_WS_URL=wss://api.example.invalid/ws DUALMODE_PUBLIC_APP_URL=https://example.invalid/ npm run build` — passed (Google Play edition with synthetic HTTPS endpoints).

@@ -65,6 +65,6 @@ Phase 08 was independently checked from the clean Phase 07 closure checkpoint `8
 
 The MD bridge now preserves provider revocations across delayed redemption responses, including the response-before-local-row race. Marketing workers skip only campaigns blocked solely by uncertain claims. Billing health and Checkout share strict public URL validation; metered prices are rejected; deferred renewal webhooks revalidate the canonical price and flush durable setup state before acknowledging replays. Growth dashboard payout and campaign state now reconcile against refreshed data and preserve in-flight edits.
 
-Full local validation passed: 52 suites and 436 tests with 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines; typechecking; both edition builds; offline dependency audit with zero vulnerabilities; and `git diff --check`. Phase 08 stops at the independent review gate. No source was transmitted and no production data was changed.
+Full local validation passed: 52 suites and 437 tests with 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines; typechecking; both edition builds; offline dependency audit with zero vulnerabilities; and `git diff --check`. Phase 08 stops at the independent review gate. No source was transmitted and no production data was changed.
 
 The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. B013 and B053 remain recorded as Phase 05 follow-up work.
