@@ -24,15 +24,25 @@ function loadGoogleIdentity(): Promise<GoogleIdentity> {
     const script = document.createElement("script");
     script.src = "https://accounts.google.com/gsi/client";
     script.async = true;
+    let settled = false;
+    const deadline = window.setTimeout(() => failed(), 10_000);
     const failed = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(deadline);
       script.remove();
       reject(new Error("Google sign-in is temporarily unavailable."));
     };
     script.onerror = failed;
     script.onload = () => {
+      if (settled) return;
       const identity = (window as Window & { google?: { accounts?: { id?: GoogleIdentity } } }).google?.accounts?.id;
       if (identity) resolve(identity);
       else failed();
+      if (identity) {
+        settled = true;
+        window.clearTimeout(deadline);
+      }
     };
     document.head.append(script);
   }).catch(error => {

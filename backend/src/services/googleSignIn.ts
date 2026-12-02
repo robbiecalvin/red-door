@@ -35,7 +35,7 @@ export function createGoogleSignIn(clientId: string) {
           ["accounts.google.com", "https://accounts.google.com", google.universeDomain]);
       } catch (error) {
         if (error instanceof SyntaxError || (error instanceof Error &&
-          /^(Can't parse token (envelope|payload)|No pem found|Invalid token signature|No (issue|expiration) time|iat field|exp field|Expiration time|Token used|Invalid issuer|Wrong recipient)/.test(error.message))) return null;
+          /^(Can't parse token (envelope|payload)|No pem found|Invalid token signature|No (issue|expiration) time|iat field|exp field|Expiration time|Token used|Invalid issuer|Wrong recipient|"ES256" signatures must be "64" bytes)/.test(error.message))) return null;
         throw error;
       }
       const claims = ticket.getPayload();

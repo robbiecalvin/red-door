@@ -140,8 +140,8 @@ function ConsentedClassifiedPreviews({ api, token }: { api: Api; token: string }
       if (!active) return;
       setVideos(result.videos);
       setStatus(result.videos.length ? "" : "No video previews are available yet.");
-    }, () => {
-      if (active) setStatus("Video previews are temporarily unavailable.");
+    }, failure => {
+      if (active) setStatus(errorText(failure));
     });
     return () => { active = false; };
   }, [api, token]);

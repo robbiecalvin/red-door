@@ -1,5 +1,5 @@
 .rd-explore-surface {
-  background: #101012;
+  background: var(--bg0);
 }
 
 .rd-explore-layout {
@@ -15,7 +15,7 @@
 
 .rd-map-pane {
   overflow: hidden;
-  border: 1px solid #f27386;
+  border: 1px solid var(--accent);
   border-radius: 20px;
 }
 
@@ -40,16 +40,16 @@
   padding: 0;
   overflow: hidden;
   cursor: pointer;
-  color: #fff;
+  color: var(--ink);
 }
 
 .rd-people-grid .rd-person-card.has-unread {
-  border-color: #f27386 !important;
+  border-color: var(--accent) !important;
 }
 
 .rd-person-photo {
   position: relative;
-  background: #050505;
+  background: var(--surface-dark);
 }
 
 .rd-person-photo img {
@@ -65,15 +65,15 @@
   bottom: 6px;
   width: 10px;
   height: 10px;
-  border: 2px solid #161618;
+  border: 2px solid var(--surface);
   border-radius: 50%;
 }
 
 .rd-member-profile.rd-sheet,
 .rd-thread-sheet.rd-sheet {
   width: min(1100px, 100%);
-  border-color: #f27386;
-  background: #19191d;
+  border-color: var(--accent);
+  background: var(--surface);
 }
 
 .rd-member-profile .rd-sheet-head h2,
@@ -98,7 +98,7 @@
 .rd-member-profile .rd-sheet-close,
 .rd-thread-sheet .rd-sheet-close {
   flex: 0 0 44px;
-  color: #ff8a9b;
+  color: var(--accent-hot);
 }
 
 .rd-member-profile-status {
@@ -106,7 +106,7 @@
   flex-wrap: wrap;
   gap: 8px 20px;
   margin-bottom: 16px;
-  color: #c4c1c8;
+  color: var(--muted);
   font-weight: 700;
 }
 
@@ -128,9 +128,9 @@
 .rd-member-hero {
   overflow: hidden;
   aspect-ratio: 4 / 5;
-  border: 1px solid #f27386;
+  border: 1px solid var(--accent);
   border-radius: 24px;
-  background: #050505;
+  background: var(--surface-dark);
 }
 
 .rd-member-hero > :is(img, video) {
@@ -155,15 +155,15 @@
   aspect-ratio: 1;
   overflow: hidden;
   padding: 0;
-  border: 1px solid #ffffff30;
+  border: 1px solid var(--line);
   border-radius: 12px;
-  background: #101012;
-  color: #fff;
+  background: var(--bg0);
+  color: var(--ink);
   cursor: pointer;
 }
 
 .rd-member-thumbnails button[aria-pressed="true"] {
-  border-color: #f27386;
+  border-color: var(--accent);
 }
 
 .rd-member-thumbnails img {
@@ -187,16 +187,16 @@
 .rd-member-profile-actions > button {
   min-width: 44px;
   min-height: 44px;
-  color: #ff8a9b;
+  color: var(--accent-hot);
   font-size: 20px;
 }
 
 .rd-member-profile-actions .rd-member-message {
   margin-inline-start: auto;
-  color: white;
+  color: var(--ink);
   font-size: 15px;
-  background: #851c2b;
-  border-color: #f27386;
+  background: var(--accent-deep);
+  border-color: var(--accent);
 }
 
 .rd-member-profile-details {
@@ -205,7 +205,7 @@
   display: grid;
   align-content: start;
   gap: 12px;
-  color: #d3d0d8;
+  color: var(--muted);
   overflow-wrap: anywhere;
 }
 
@@ -216,13 +216,13 @@
   margin: 0;
   padding: 0;
   list-style: none;
-  color: #fff;
+  color: var(--ink);
   font-size: clamp(21px, 3vw, 32px);
   text-transform: capitalize;
 }
 
 .rd-member-stats li + li {
-  border-inline-start: 2px solid #f27386;
+  border-inline-start: 2px solid var(--accent);
   padding-inline-start: 12px;
 }
 
@@ -263,11 +263,11 @@
 }
 
 .rd-chat-window.is-direct-chat .rd-chat-messages {
-  background: #101012 !important;
+  background: var(--bg0) !important;
 }
 
 .rd-chat-window.is-direct-chat .rd-chat-composer {
-  border-top-color: #ffffff20 !important;
+  border-top-color: var(--line) !important;
 }
 
 .rd-chat-location {
@@ -276,7 +276,7 @@
   width: min(100%, 360px);
   padding: 10px;
   border-radius: 16px;
-  color: #fff;
+  color: var(--ink);
 }
 
 .rd-chat-location iframe {
@@ -288,12 +288,12 @@
 }
 
 .rd-chat-location a {
-  color: #ffe0e5;
+  color: var(--ink);
   font-size: 13px;
 }
 
 .rd-chat-time {
-  color: #c2bdc5;
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -354,7 +354,7 @@
   }
 
   .rd-chat-window.is-direct-chat .rd-chat-messages {
-    border: 1px solid #ffffff26 !important;
+    border: 1px solid var(--line) !important;
     border-radius: 22px;
   }
 }
@@ -375,8 +375,8 @@
   min-width: 23px;
   padding: 2px 5px;
   border-radius: 999px;
-  background: #e82543;
-  color: #fff;
+  background: var(--accent-deep);
+  color: var(--ink);
   font-size: 12px;
   line-height: 19px;
 }
@@ -435,7 +435,7 @@
 .rd-explore-shortcuts .rd-explore-icon[aria-pressed="true"],
 .rd-explore-shortcuts .rd-explore-icon[data-active="true"] {
   color: var(--accent);
-  background: #e52d4014 !important;
+  background: var(--accent-muted) !important;
   border-radius: 10px !important;
 }
 
@@ -452,7 +452,7 @@
 }
 
 .rd-right-now-badge {
-  color: #ff566c;
+  color: var(--accent-hot);
   font-weight: 700;
 }
 
@@ -483,8 +483,8 @@
   margin-inline-start: 6px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: #72202b;
-  color: #fff0f2;
+  background: var(--accent-deep);
+  color: var(--ink);
   font-size: 12px;
 }
 
@@ -526,7 +526,7 @@
 .rd-group-discussion li {
   padding: 10px;
   border-radius: 10px;
-  background: #19191d;
+  background: var(--surface);
 }
 
 .rd-group-discussion time {
@@ -559,14 +559,14 @@
 .rd-live-panel { display: grid; gap: 16px; width: min(100%, 800px); padding: clamp(16px, 4vw, 32px); }
 .rd-live-panel h1, .rd-live-panel h2 { margin: 0; }
 .rd-live-panel > button { justify-self: start; }
-.rd-live-video video { display: block; width: 100%; max-height: 60dvh; background: #090909; border-radius: 16px; }
+.rd-live-video video { display: block; width: 100%; max-height: 60dvh; background: var(--bg0); border-radius: 16px; }
 .rd-live-list { display: grid; gap: 10px; list-style: none; padding: 0; margin: 0; }
 .rd-live-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 0; border-top: 1px solid var(--line); }
 .rd-live-list strong { flex: 1; }
-.rd-live-badge { color: #ff91a1; font-size: 11px; font-weight: 700; text-transform: uppercase; }
+.rd-live-badge { color: var(--accent-hot); font-size: 11px; font-weight: 700; text-transform: uppercase; }
 @media(max-width:900px) { .rd-mobile-nav.has-live { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
 
-.rd-map-right-now { position: absolute; right: -5px; bottom: -4px; display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid #fa6173; border-radius: 50%; background: #221013; color: #ff4058; pointer-events: none; }
+.rd-map-right-now { position: absolute; right: -5px; bottom: -4px; display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--accent-hot); border-radius: 50%; background: var(--surface); color: var(--accent-hot); pointer-events: none; }
 .rd-map-right-now svg { width: 14px; height: 14px; fill: currentColor; }
 
 
@@ -591,7 +591,7 @@
 
 .rd-inbox-toolbar button[aria-pressed="true"] {
   color: var(--accent);
-  background: #e52d4014 !important;
+  background: var(--accent-muted) !important;
   border-radius: 8px !important;
 }
 
@@ -633,7 +633,7 @@
   width: 52px;
   height: 52px;
   padding: 0;
-  border: 1px solid #ff7a8840;
+  border: 1px solid color-mix(in srgb, var(--accent-hot) 25%, transparent);
   border-radius: 6px;
   overflow: hidden;
   background: var(--surface);
@@ -658,11 +658,11 @@
   gap: 10px;
   align-items: center;
   padding: 10px 12px;
-  border-bottom: 1px solid #ff3a4d3d;
-  background: #0003;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  background: color-mix(in srgb, var(--bg0) 80%, transparent);
 }
 
-.rd-thread-list-row[data-selected="true"] { background: #6c141e80; }
+.rd-thread-list-row[data-selected="true"] { background: color-mix(in srgb, var(--accent-deep) 50%, transparent); }
 
 .rd-thread-list-conversation {
   display: grid;
@@ -698,7 +698,7 @@
   padding: 2px 6px;
   border-radius: 999px;
   background: var(--accent-deep);
-  color: #fff;
+  color: var(--ink);
   text-align: center;
   font-size: 11px;
 }
@@ -708,8 +708,8 @@
   min-height: 44px;
   border: 0;
   background: none;
-  color: #7384a0;
+  color: var(--muted);
   cursor: pointer;
 }
 
-.rd-thread-pin[data-pinned="true"] { color: #8ec7ff; }
+.rd-thread-pin[data-pinned="true"] { color: var(--online); }

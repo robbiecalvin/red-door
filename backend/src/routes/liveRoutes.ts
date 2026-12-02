@@ -89,7 +89,20 @@ export function installLiveRoutes(app: Express, deps: {
     try {
       const rooms = await provider.listRooms();
       if (!ready) {
-        await Promise.all(rooms.filter(room => room.name.startsWith(prefix)).map(room => deleteRoom(room.name)));
+        // A replacement instance can overlap the old one. Only remove an
+        // abandoned, empty room after its admission grace period; an active
+        // room is authoritative evidence that another instance still serves it.
+        for (const room of rooms.filter(item => item.name.startsWith(prefix))) {
+          try {
+            const participants = await provider.listParticipants(room.name);
+            const createdAt = Number((room as { creationTime?: unknown }).creationTime) * 1000;
+            const oldEnough = !Number.isFinite(createdAt) || Date.now() - createdAt >= connectionGraceMs;
+            if (!participants.length && oldEnough) await deleteRoom(room.name);
+          } catch {
+            // Do not delete a room when its liveness cannot be established.
+            reportSweepFailure();
+          }
+        }
         ready = true;
         return;
       }
@@ -117,11 +130,16 @@ export function installLiveRoutes(app: Express, deps: {
         for (const [id, admission] of item.viewers) {
           if (!connected.has(id) && Date.now() >= admission.holdUntil) item.viewers.delete(id);
         }
-        await Promise.allSettled(people.filter(person => {
+        const removals = await Promise.allSettled(people.filter(person => {
           if (person.identity === item.hostId) return false;
           const admission = item.viewers.get(person.identity);
           return !admission || !deps.eligible(person.identity, admission.sessionToken) || deps.blocked(item.hostId, person.identity);
         }).map(person => provider.removeParticipant(item.id, person.identity)));
+        if (removals.some(result => result.status === "rejected")) {
+          // Keep the room eligible for the next sweep and surface only the
+          // sanitized diagnostic used for provider failures.
+          throw new Error("viewer removal failed");
+        }
       }));
       if (itemResults.some(result => result.status === "rejected")) reportSweepFailure();
     } catch {

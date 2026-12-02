@@ -8,10 +8,12 @@ function fixture() { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reddoor-
 describe("Account recovery",()=>{
   it("Given a reset request When used successfully Then invalidates old credentials, tokens, and all sessions",()=>{
     const f=fixture();const login=f.service.login("member@example.com","Original-Test123!");if(!login.ok)throw Error("login failed");
+    const second=f.service.login("member@example.com","Original-Test123!");if(!second.ok)throw Error("second login failed");
     const reset=f.service.requestPasswordReset("member@example.com");if(!reset)throw Error("reset failed");
     expect(fs.readFileSync(f.file,"utf8")).not.toContain(reset.token);
     expect(f.service.resetPassword(reset.token,"New-Secure123!").ok).toBe(true);
     expect(f.service.getSession(login.value.session.sessionToken).ok).toBe(false);
+    expect(f.service.getSession(second.value.session.sessionToken).ok).toBe(false);
     expect(f.service.login("member@example.com","Original-Test123!").ok).toBe(false);
     expect(f.service.login("member@example.com","New-Secure123!").ok).toBe(true);
     expect(f.service.resetPassword(reset.token,"Another-Secure123!").ok).toBe(false);fs.rmSync(f.dir,{recursive:true});
@@ -29,6 +31,20 @@ describe("Account recovery",()=>{
     expect(restored.resetPassword(reset.token,"New-Secure123!").ok).toBe(true);
     const user=restored.listUsers()[0];restored.banUser(user.id,"Safety review");expect(restored.requestPasswordReset("member@example.com")).toBeNull();fs.rmSync(f.dir,{recursive:true});
   });
+  it("Given a reset save failure When the same link is retried Then the token and sessions remain usable",()=>{
+    const f=fixture();
+    const login=f.service.login("member@example.com","Original-Test123!");
+    if(!login.ok) throw Error("login failed");
+    const reset=f.service.requestPasswordReset("member@example.com");
+    if(!reset) throw Error("reset failed");
+    const rename=jest.spyOn(fs,"renameSync").mockImplementation(()=>{ throw new Error("fixture rename failed"); });
+    expect(f.service.resetPassword(reset.token,"New-Secure123!")).toMatchObject({ ok:false, error:{code:"STORAGE_ERROR"} });
+    rename.mockRestore();
+    expect(f.service.getSession(login.value.session.sessionToken).ok).toBe(true);
+    expect(f.service.resetPassword(reset.token,"New-Secure123!").ok).toBe(true);
+    expect(f.service.login("member@example.com","New-Secure123!").ok).toBe(true);
+    fs.rmSync(f.dir,{recursive:true});
+  });
   it("Given a configured administrator email When claimed in web signup Then requires an email code before granting admin",()=>{
     const dir=fs.mkdtempSync(path.join(os.tmpdir(),"reddoor-admin-"));let channel="",destination="";
     const service=createAuthService({jwtSecret:"test",skipEmailVerification:true,userStoreFilePath:path.join(dir,"users.json"),adminEmails:["admin@example.com"],verificationCodeGenerator:()=>"123456",onVerificationCodeIssued:(to,_code,ch)=>{channel=ch;destination=to;}});
@@ -44,7 +60,8 @@ describe("Verification-code guessing protection", () => {
     const service=createAuthService({jwtSecret:"test",userStoreFilePath:path.join(dir,"users.json"),adminEmails:["admin@example.com"],verificationCodeGenerator:()=>"123456",nowMs:()=>now,onVerificationCodeIssued:()=>{}});
     service.register("admin@example.com","Secure-Test123!","+15555551234");
     for(let n=0;n<5;n++) expect(service.verifyEmail("admin@example.com","000000").ok).toBe(false);
-    service.resendVerificationCode("admin@example.com");
+    now+=60001;
+    expect(service.resendVerificationCode("admin@example.com").ok).toBe(true);
     const blocked=service.verifyEmail("admin@example.com","123456");if(blocked.ok)throw Error("Expected rate limit");expect(blocked.error.code).toBe("RATE_LIMITED");
     now+=900001;service.resendVerificationCode("admin@example.com");expect(service.verifyEmail("admin@example.com","123456").ok).toBe(true);fs.rmSync(dir,{recursive:true});
   });

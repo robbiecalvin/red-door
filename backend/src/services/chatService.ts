@@ -71,6 +71,8 @@ export type SendMessageInput = Readonly<{
   chatKind: ChatKind;
   toKey: string;
   text?: string;
+  /** Internal idempotency key used by durable automated deliveries. */
+  messageId?: string;
   media?: Readonly<{
     kind: ChatMediaKind;
     objectKey: string;
@@ -99,8 +101,10 @@ export type ChatServiceDeps = Readonly<{
 
 export type ChatService = Readonly<{
   sendMessage(session: Session, input: SendMessageInput): Result<ChatMessage>;
+  /** Remove a message whose persistence acknowledgement failed before it was exposed. */
+  removeMessage(messageId: string): boolean;
   listMessages(session: Session, chatKind: ChatKind, otherKey: string): Result<ReadonlyArray<ChatMessage>>;
-  listThreads(session: Session, chatKind: ChatKind): Result<ReadonlyArray<Readonly<{ otherKey: string; lastMessage: ChatMessage }>>>;
+  listThreads(session: Session, chatKind: ChatKind): Result<ReadonlyArray<Readonly<{ otherKey: string; lastMessage: ChatMessage; unreadCount: number }>>>;
   markRead(session: Session, chatKind: ChatKind, otherKey: string, throughMs?: number): Result<{ readAtMs: number }>;
   getThread(chatKind: ChatKind, aKey: string, bKey: string): ChatThread;
   snapshotState(): ChatPersistenceState;
@@ -111,7 +115,7 @@ export type ChatService = Readonly<{
 
 export type ChatPersistenceState = Readonly<{
   threads: ReadonlyArray<Readonly<{ threadId: string; messages: ReadonlyArray<ChatMessage> }>>;
-  readCursors: ReadonlyArray<Readonly<{ threadUserKey: string; readAtMs: number }>>;
+  readCursors: ReadonlyArray<Readonly<{ threadUserKey: string; readAtMs: number; receiptAtMs?: number }>>;
 }>;
 
 const DEFAULT_CRUISE_RETENTION_HOURS = CHAT_RETENTION_DAYS * 24;
@@ -247,7 +251,8 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       })),
       readCursors: Array.from(readCursorByThreadUser.entries()).map(([threadUserKey, readAtMs]) => ({
         threadUserKey,
-        readAtMs
+        readAtMs,
+        ...(readReceiptAtByThreadUser.has(threadUserKey) ? { receiptAtMs: readReceiptAtByThreadUser.get(threadUserKey) } : {})
       }))
     };
   }
@@ -310,16 +315,19 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
     if (Array.isArray(parsed.readCursors)) {
       for (const cursorRow of parsed.readCursors) {
         if (typeof cursorRow !== "object" || cursorRow === null) continue;
-        const row = cursorRow as { threadUserKey?: unknown; readAtMs?: unknown };
+        const row = cursorRow as { threadUserKey?: unknown; readAtMs?: unknown; receiptAtMs?: unknown };
         if (typeof row.threadUserKey !== "string") continue;
         if (typeof row.readAtMs !== "number" || !Number.isFinite(row.readAtMs)) continue;
         readCursorByThreadUser.set(row.threadUserKey, row.readAtMs);
+        readReceiptAtByThreadUser.set(row.threadUserKey,
+          typeof row.receiptAtMs === "number" && Number.isFinite(row.receiptAtMs) ? row.receiptAtMs : row.readAtMs);
       }
     }
   }
 
   function loadInitialState(state: ChatPersistenceState): void {
     const now = nowMs();
+    const expiredMessageIds = new Set<string>();
     for (const thread of state.threads) {
       if (!thread || typeof thread !== "object") continue;
       if (typeof thread.threadId !== "string" || !Array.isArray(thread.messages)) continue;
@@ -337,8 +345,12 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
             typeof m.createdAtMs === "number"
           );
         })
-        .filter((m) => m.createdAtMs >= now - historyWindowMs &&
-          (m.chatKind !== "date" || typeof m.expiresAtMs !== "number" || m.expiresAtMs > now))
+        .filter((m) => {
+          const active = m.createdAtMs >= now - historyWindowMs &&
+            (m.chatKind !== "date" || typeof m.expiresAtMs !== "number" || m.expiresAtMs > now);
+          if (!active) expiredMessageIds.add(m.messageId);
+          return active;
+        })
         .sort((a, b) => a.createdAtMs - b.createdAtMs);
       if (normalized.length > 0) {
         messagesByThread.set(thread.threadId, normalized);
@@ -349,8 +361,11 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       if (typeof cursor.threadUserKey !== "string") continue;
       if (typeof cursor.readAtMs !== "number" || !Number.isFinite(cursor.readAtMs)) continue;
       readCursorByThreadUser.set(cursor.threadUserKey, cursor.readAtMs);
-      readReceiptAtByThreadUser.set(cursor.threadUserKey, cursor.readAtMs);
+      const receiptAtMs = typeof cursor.receiptAtMs === "number" && Number.isFinite(cursor.receiptAtMs)
+        ? cursor.receiptAtMs : cursor.readAtMs;
+      readReceiptAtByThreadUser.set(cursor.threadUserKey, receiptAtMs);
     }
+    if (expiredMessageIds.size) persistChange({ deletedMessageIds: [...expiredMessageIds] });
   }
 
   function enforceRateLimit(fromKey: string, now: number): Result<void> {
@@ -366,7 +381,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
     return ok(undefined);
   }
 
-  function purgeExpiredInThread(chatKind: ChatKind, threadId: string, now: number): boolean {
+  function purgeExpiredInThread(chatKind: ChatKind, threadId: string, now: number, persist = true, batch?: { deletedMessageIds: string[]; messages: ChatMessage[] }): boolean {
     const list = messagesByThread.get(threadId);
     if (!list || list.length === 0) return false;
     const before = list.length;
@@ -396,7 +411,16 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       messagesByThread.set(threadId, remaining);
     }
     if (remaining.length !== before || expiryUpdated) {
-      persistChange({ deletedMessageIds });
+      const change = {
+        ...(deletedMessageIds.length ? { deletedMessageIds } : {}),
+        ...(expiryUpdated ? { messages: remaining } : {})
+      };
+      if (batch) {
+        batch.deletedMessageIds.push(...deletedMessageIds);
+        if (expiryUpdated) batch.messages.push(...remaining);
+      } else if (persist) {
+        persistChange(change);
+      }
     }
     return remaining.length !== before || expiryUpdated;
   }
@@ -481,6 +505,12 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
         return err("UNAUTHORIZED_ACTION", "Invalid message.");
       }
 
+      const requestedMessageId = input.messageId;
+      if (requestedMessageId !== undefined &&
+          (typeof requestedMessageId !== "string" || requestedMessageId.trim().length < 8 || requestedMessageId.trim().length > 200)) {
+        return err("UNAUTHORIZED_ACTION", "Invalid message.");
+      }
+
       if (blockChecker && blockChecker.isBlocked(fromKey, toKey)) {
         if (!(input.chatKind === "cruise" && isCruiseSpotThreadKey(toKey))) {
           return err("USER_BLOCKED", "You cannot message this user.");
@@ -488,6 +518,12 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       }
 
       const now = nowMs();
+      if (requestedMessageId) {
+        for (const existing of messagesByThread.values()) {
+          const duplicate = existing.find(message => message.messageId === requestedMessageId);
+          if (duplicate) return ok(duplicate);
+        }
+      }
       const rate = enforceRateLimit(fromKey, now);
       if (!rate.ok) return rate as Result<ChatMessage>;
 
@@ -498,7 +534,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
         input.chatKind === "cruise" ? now + cruiseRetentionHours * 60 * 60 * 1000 : undefined;
 
       const message: ChatMessage = {
-        messageId: crypto.randomUUID(),
+        messageId: requestedMessageId?.trim() ?? crypto.randomUUID(),
         chatId: threadId,
         chatKind: input.chatKind,
         fromKey,
@@ -516,6 +552,18 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       persistChange({ messages: [message] });
 
       return ok(message);
+    },
+
+    removeMessage(messageId: string): boolean {
+      if (!isNonEmptyString(messageId)) return false;
+      for (const [threadId, list] of messagesByThread) {
+        const index = list.findIndex(message => message.messageId === messageId);
+        if (index < 0) continue;
+        list.splice(index, 1);
+        if (list.length === 0) messagesByThread.delete(threadId);
+        return true;
+      }
+      return false;
     },
 
     listMessages(session: Session, chatKind: ChatKind, otherKey: string): Result<ReadonlyArray<ChatMessage>> {
@@ -573,7 +621,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       );
     },
 
-    listThreads(session: Session, chatKind: ChatKind): Result<ReadonlyArray<Readonly<{ otherKey: string; lastMessage: ChatMessage }>>> {
+    listThreads(session: Session, chatKind: ChatKind): Result<ReadonlyArray<Readonly<{ otherKey: string; lastMessage: ChatMessage; unreadCount: number }>>> {
       const sessionValid = validateSession(session);
       if (!sessionValid.ok) return sessionValid;
       if (session.ageVerified !== true) {
@@ -594,11 +642,12 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
 
       const fromKey = deriveFromKey(session);
       const now = nowMs();
-      const latestByOtherKey = new Map<string, ChatMessage>();
+      const latestByOtherKey = new Map<string, { lastMessage: ChatMessage; unreadCount: number }>();
+      const expiryBatch = { deletedMessageIds: [] as string[], messages: [] as ChatMessage[] };
 
       for (const threadId of messagesByThread.keys()) {
         if (!threadId.startsWith(`${chatKind}::`)) continue;
-        purgeExpiredInThread(chatKind, threadId, now);
+        purgeExpiredInThread(chatKind, threadId, now, false, expiryBatch);
         const activeList = messagesByThread.get(threadId) ?? [];
         if (activeList.length === 0) continue;
         if (chatKind === "cruise" && threadId.startsWith("cruise::spot:")) continue;
@@ -618,14 +667,23 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
         if (!isNonEmptyString(otherKey)) continue;
 
         const lastMessage = activeList[activeList.length - 1];
+        const readAtMs = readCursorByThreadUser.get(`${threadId}::${fromKey}`) ?? 0;
+        const unreadCount = activeList.filter(message => message.fromKey === otherKey && message.toKey === fromKey && message.createdAtMs > readAtMs).length;
         const current = latestByOtherKey.get(otherKey);
-        if (!current || lastMessage.createdAtMs > current.createdAtMs) {
-          latestByOtherKey.set(otherKey, lastMessage);
+        if (!current || lastMessage.createdAtMs > current.lastMessage.createdAtMs) {
+          latestByOtherKey.set(otherKey, { lastMessage, unreadCount });
         }
       }
 
+      if (expiryBatch.deletedMessageIds.length || expiryBatch.messages.length) {
+        persistChange({
+          ...(expiryBatch.deletedMessageIds.length ? { deletedMessageIds: [...new Set(expiryBatch.deletedMessageIds)] } : {}),
+          ...(expiryBatch.messages.length ? { messages: expiryBatch.messages } : {})
+        });
+      }
+
       const rows = Array.from(latestByOtherKey.entries())
-        .map(([otherKey, lastMessage]) => ({ otherKey, lastMessage }))
+        .map(([otherKey, value]) => ({ otherKey, lastMessage: value.lastMessage, unreadCount: value.unreadCount }))
         .sort((a, b) => b.lastMessage.createdAtMs - a.lastMessage.createdAtMs);
 
       return ok(rows);
@@ -658,10 +716,14 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       const threadId = threadKey(chatKind, fromKey, toKey);
       const threadUserKey = `${threadId}::${fromKey}`;
       const through = Number.isFinite(throughMs) ? Math.min(now, Math.max(0, throughMs as number)) : now;
-      const readAtMs = Math.max(through, readCursorByThreadUser.get(threadUserKey) ?? 0);
+      const previousReadAtMs = readCursorByThreadUser.get(threadUserKey) ?? 0;
+      const readAtMs = Math.max(through, previousReadAtMs);
       readCursorByThreadUser.set(threadUserKey, readAtMs);
-      readReceiptAtByThreadUser.set(threadUserKey, now);
-      persistChange({ cursor: { threadUserKey, readAtMs } });
+      const receiptAtMs = readAtMs > previousReadAtMs
+        ? now
+        : (readReceiptAtByThreadUser.get(threadUserKey) ?? now);
+      readReceiptAtByThreadUser.set(threadUserKey, receiptAtMs);
+      persistChange({ cursor: { threadUserKey, readAtMs, receiptAtMs } });
       return ok({ readAtMs: now });
     },
 
@@ -711,6 +773,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
         const separator = cursor.lastIndexOf("::");
         if (cursor.slice(separator + 2) === key || removed.has(cursor.slice(0, separator))) {
           readCursorByThreadUser.delete(cursor);
+          readReceiptAtByThreadUser.delete(cursor);
           deletedCursorKeys.push(cursor);
         }
       }
@@ -719,7 +782,15 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
     },
 
     purgeExpired() {
-      for (const [threadId, messages] of messagesByThread) if (messages[0]) purgeExpiredInThread(messages[0].chatKind, threadId, nowMs());
+      const batch = { deletedMessageIds: [] as string[], messages: [] as ChatMessage[] };
+      const now = nowMs();
+      for (const [threadId, messages] of messagesByThread) if (messages[0]) purgeExpiredInThread(messages[0].chatKind, threadId, now, false, batch);
+      if (batch.deletedMessageIds.length || batch.messages.length) {
+        persistChange({
+          ...(batch.deletedMessageIds.length ? { deletedMessageIds: [...new Set(batch.deletedMessageIds)] } : {}),
+          ...(batch.messages.length ? { messages: batch.messages } : {})
+        });
+      }
     },
     snapshotState(): ChatPersistenceState {
       return snapshotStateInternal();

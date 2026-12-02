@@ -7,6 +7,11 @@ export function Sheet({ title, eyebrow, children, onClose, className = "" }: { t
     panel.current?.querySelector<HTMLButtonElement>("button")?.focus();
     return () => { if (previous?.isConnected) previous.focus(); };
   }, []);
+  useEffect(() => {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && panel.current?.contains(active) && !active.matches(":disabled")) return;
+    panel.current?.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]')?.focus();
+  }, [children]);
   return createPortal(<div className="rd-sheet-backdrop" onClick={() => close.current()}><section className={`rd-sheet ${className}`} ref={panel} role="dialog" aria-modal="true" aria-labelledby={id} onClick={e => e.stopPropagation()} onKeyDown={e => {
     if (e.key === "Escape") { e.stopPropagation(); close.current(); }
     if (e.key === "Tab") {

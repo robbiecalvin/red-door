@@ -6,8 +6,15 @@ export async function readWhileAuthorized<T>(read: () => Promise<T>, allowed: ()
 }
 
 export async function readPhotoResponse(response: Response, allowed: () => boolean, maxBytes: number): Promise<Buffer | null> {
-  if (!allowed() || response.status === 404) return null;
-  if (!response.ok || !response.body) throw new Error("Private photo provider returned an invalid response.");
+  const cancelBody = async () => { try { await response.body?.cancel(); } catch { /* best effort */ } };
+  if (!allowed() || response.status === 404) {
+    await cancelBody();
+    return null;
+  }
+  if (!response.ok || !response.body) {
+    await cancelBody();
+    throw new Error("Private photo provider returned an invalid response.");
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let bytes = 0;

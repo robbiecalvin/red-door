@@ -169,7 +169,10 @@ describe("publicPostingsService", () => {
     expect(service.listEventInvites(waiting)).toMatchObject({
       ok: true, value: [{ invitedUserIds: ["waiting"], inviteExpiresAtByUserId: { waiting: 2000 } }]
     });
-    expect(service.list("event")).toMatchObject({ ok: true, value: [{ inviteExpiresAtByUserId: {} }] });
+    const listed = service.list("event");
+    expect(listed).toMatchObject({ ok: true, value: [{ inviteExpiresAtByUserId: {} }] });
+    if (!listed.ok) throw new Error("Expected event listing");
+    expect(Object.keys(listed.value[0]?.inviteExpiresAtByUserId ?? {})).toHaveLength(0);
     now = 1999;
     expect(service.respondToEventInvite(accepted, "event", true).ok).toBe(true);
     now = 2000;
@@ -243,6 +246,26 @@ describe("publicPostingsService", () => {
     }
   });
 
+  it("keeps per-sender discussion rate limits after display history is truncated", () => {
+    const service = createPublicPostingsService({ nowMs: () => 1000, idFactory: () => "event-rate" });
+    const host = { userType: "registered" as const, userId: "host", ageVerified: true };
+    expect(service.create(host, {
+      type: "event", title: "Rate test", body: "Summary", lat: 1, lng: 2, eventStartAtMs: 5000,
+      locationInstructions: "Door", groupDetails: "Details"
+    }).ok).toBe(true);
+    const attendees = ["a", "b", "c", "d", "e"].map(userId => ({ ...host, userId }));
+    for (const attendee of attendees) {
+      expect(service.inviteToEvent(host, "event-rate", attendee.userId).ok).toBe(true);
+      expect(service.respondToEventInvite(attendee, "event-rate", true).ok).toBe(true);
+    }
+    for (let i = 0; i < 20; i++) expect(service.sendGroupMessage(host, "event-rate", `host-${i}`).ok).toBe(true);
+    for (const attendee of attendees) {
+      for (let i = 0; i < 20; i++) expect(service.sendGroupMessage(attendee, "event-rate", `${attendee.userId}-${i}`).ok).toBe(true);
+    }
+    const blocked = service.sendGroupMessage(host, "event-rate", "host-over-limit");
+    expect(blocked).toMatchObject({ ok: false, error: { code: "RATE_LIMITED" } });
+  });
+
   it.each([0, -1, 1.5, "2", Number.MAX_SAFE_INTEGER + 1])("rejects invalid group guest limit %s", guestLimit => {
     const service = createPublicPostingsService({ nowMs: () => 1000 });
     const result = service.create(
@@ -303,6 +326,30 @@ describe("publicPostingsService", () => {
     expect(listed.ok).toBe(true);
     if (!listed.ok) throw new Error("unreachable");
     expect(listed.value).toHaveLength(0);
+  });
+
+  it("restores moderation state when an approval or rejection cannot be persisted", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "posting-moderation-"));
+    const persistenceFilePath = path.join(dir, "postings.json");
+    const posting = {
+      postingId: "pending-1", type: "ad" as const, title: "Pending", body: "Review me", authorUserId: "member",
+      createdAtMs: 1, moderationStatus: "pending" as const
+    };
+    const service = createPublicPostingsService({ persistenceFilePath, nowMs: () => 1000, initialState: { posts: [posting] } });
+    const rename = jest.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("fixture persistence failure"); });
+    try {
+      expect(() => service.approve({ userType: "registered", userId: "admin", role: "admin", ageVerified: true }, "pending-1")).toThrow("fixture persistence failure");
+      rename.mockRestore();
+      const admin = { userType: "registered" as const, userId: "admin", role: "admin" as const, ageVerified: true };
+      expect(service.list(undefined, admin)).toMatchObject({ ok: true, value: [{ postingId: "pending-1", moderationStatus: "pending" }] });
+      const secondRename = jest.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("fixture persistence failure"); });
+      expect(() => service.reject({ userType: "registered", userId: "admin", role: "admin", ageVerified: true }, "pending-1")).toThrow("fixture persistence failure");
+      secondRename.mockRestore();
+      expect(service.list(undefined, admin)).toMatchObject({ ok: true, value: [{ postingId: "pending-1", moderationStatus: "pending" }] });
+    } finally {
+      if (rename.mockRestore) rename.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

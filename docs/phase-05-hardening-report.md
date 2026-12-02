@@ -9,7 +9,7 @@ Phase 05 began on `hardening/phase-05` from checkpoint `cfe246d`. Initial confir
 | B052 | Fixed. Private inbox rejections now include a stable `code` alongside the safe message. |
 | B059 | Fixed. Group messaging preserves `MemberError.code` in HTTP responses and uses a stable fallback for unexpected failures. |
 
-All Phase 05 findings are now dispositioned. B013 and B053 were implemented as the chat persistence coordinator acknowledgment and retry recovery; no Phase 05 findings remain unverified.
+The Phase 05 implementation is locally covered, but B013 and B053 remain recorded as Phase 05 follow-up work for release assurance. Their coordinator behavior is covered by existing tests; the follow-up status is retained until the independent review and release records agree on the final scope.
 
 ## Validation
 

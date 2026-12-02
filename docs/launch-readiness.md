@@ -6,7 +6,7 @@ Updated November 15, 2026 (America/Vancouver). Domains are not required for thes
 
 ## Current Phase 5 rehearsal
 
-Use the production site at `https://badehausx.com/` for read-only deployment checks and controlled signup, and a separate Stripe test-mode deployment for money flows. Hosted signup and inbox delivery were confirmed by the owner. Livestreaming is listed as **Coming soon** during this release.
+Use the production site at `https://badehausx.com/` for read-only deployment checks and controlled signup, and a separate Stripe test-mode deployment for money flows. Hosted signup has owner-reported evidence, but recovery/verification delivery to a controlled external inbox remains independently unverified. Livestreaming is listed as **Coming soon** during this release.
 
 | Gate | Pass evidence |
 | --- | --- |
@@ -47,7 +47,7 @@ Read-only connection attempts to the current API, frontend, Stripe and the suppl
 
 To run the hosted checks in this environment, its network settings need to allow the frontend/API/MD hosts and the actual external services under test. Add credentials through secure environment/hosting settings, never in chat, committed files, frontend variables or CLI arguments. Alternatively run the checked-in launch script from an authorized machine with the same network access.
 
-`npm run launch:check -- --md-site-url https://jade-chebakia-c21282.netlify.app/`
+`npm run launch:check`
 
 The command performs read-only checks. It inherits the proxy and CA settings through curl, prints only status information, and never sends a Stripe charge. Set `REDDOOR_ADMIN_SESSION_TOKEN` privately for authenticated backend diagnostics; `REDDOOR_API_URL` and `PUBLIC_APP_URL` can select a staging deployment. Optional `--output /private/launch-check.json` saves the sanitized report. Exit codes: 0 for automated checks passed, 1 for a failed/unreachable check, 2 for incomplete configuration. Automated checks never replace the manual launch gates.
 

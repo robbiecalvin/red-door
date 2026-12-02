@@ -18,9 +18,11 @@ const jwtSecret = "phase02-auth-fixture";
 
 async function stop(child: ChildProcess) {
   if (child.exitCode === null && child.signalCode === null) {
-    const exit = once(child, "exit");
+    const exit = once(child, "exit").then(() => true);
     child.kill("SIGTERM");
-    await exit;
+    const graceful = await Promise.race([exit, delay(5000).then(() => false)]);
+    if (!graceful && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (!graceful) await Promise.race([exit, delay(1000)]);
   }
 }
 
@@ -28,6 +30,7 @@ async function run() {
   assert.ok(fixtureUrl, "Provide the isolated Phase 02 PostgreSQL fixture URL.");
   const database = new URL(fixtureUrl);
   assert.equal(database.hostname, "127.0.0.1");
+  assert.equal(database.searchParams.has("host"), false, "Reject pg connection-string host overrides.");
   assert.equal(database.pathname, "/phase02");
   assert.equal(database.username, "phase02");
   const pool = new Pool({ connectionString: fixtureUrl });
@@ -164,7 +167,10 @@ async function run() {
       )).rowCount! > 0);
       independent = request(b.base, "/account/privacy", other.token, { analyticsConsent: false });
       await waitFor(async () => (await request(b.base, "/account/privacy", other.token)).body.analyticsConsent === false);
+      await configure(b.child, { observe: true });
+      const dependentQueued = event(b.child, "queued");
       dependent = request(b.base, "/account/privacy", first.token, { analyticsConsent: true });
+      await dependentQueued;
       await waitFor(async () => (await request(b.base, "/account/privacy", first.token)).body.analyticsConsent === true);
       await locker.query("COMMIT");
       assert.deepEqual((await Promise.all([conflicting, independent, dependent])).map(response => response.status), [503, 200, 503]);

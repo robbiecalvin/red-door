@@ -57,6 +57,8 @@ export type MediaServiceDeps = Readonly<{
   storage: ObjectStorage;
   bucket: string;
   nowMs?: () => number;
+  /** Resolve the target member's plan for administrator-assisted uploads. */
+  targetEntitlements?: (userId: string) => SessionLike | undefined;
 }>;
 
 export type InitiateRequest = Readonly<{
@@ -165,7 +167,8 @@ export function createMediaService(deps: MediaServiceDeps): Readonly<{
       const kindRes = validateKind(req.kind);
       if (!kindRes.ok) return kindRes;
       const kind = kindRes.value;
-      if (kind === "video" && !hasPlus(session)) return err("UNAUTHORIZED_ACTION", "Profile videos require Badehaus X Plus.");
+      const entitlement = deps.targetEntitlements?.(targetUserId) ?? session;
+      if (kind === "video" && !hasPlus(entitlement)) return err("UNAUTHORIZED_ACTION", "Profile videos require Badehaus X Plus.");
 
       const mimeRes = validateMimeType(kind, req.mimeType);
       if (!mimeRes.ok) return mimeRes;
@@ -231,22 +234,27 @@ export function createMediaService(deps: MediaServiceDeps): Readonly<{
         return err("MEDIA_TOO_LARGE", "Media is too large.", { maxSizeBytes: max });
       }
 
-      if (media.kind === "video" && !hasPlus(session)) return err("UNAUTHORIZED_ACTION", "Profile videos require Badehaus X Plus.");
-      if (media.kind === "photo_gallery" && !profile.galleryMediaIds.includes(id) && profile.galleryMediaIds.length >= limits(session).gallery) return err("UNAUTHORIZED_ACTION", `Your plan allows ${limits(session).gallery} gallery photos.`);
+      const entitlement = deps.targetEntitlements?.(media.userId) ?? session;
+      if (media.kind === "video" && !hasPlus(entitlement)) return err("UNAUTHORIZED_ACTION", "Profile videos require Badehaus X Plus.");
+      if (media.kind === "photo_gallery" && !profile.galleryMediaIds.includes(id) && profile.galleryMediaIds.length >= limits(entitlement).gallery) return err("UNAUTHORIZED_ACTION", `Your plan allows ${limits(entitlement).gallery} gallery photos.`);
       const sha256 = createHash("sha256").update(media.objectKey).digest("hex");
       const uploadedAtMs = nowMs();
       await deps.repo.markUploaded(id, uploadedAtMs, sha256);
 
       const updatedAtMs = nowMs();
-      const updated = (() => {
-        if (media.kind === "photo_private" || media.kind === "photo_verification" || media.kind === "priority_proof") return profile;
-        if (media.kind === "photo_main") return { ...profile, mainPhotoMediaId: id, updatedAtMs };
-        if (media.kind === "video") return { ...profile, videoMediaId: id, updatedAtMs };
-        const nextGallery = Array.from(new Set([...(profile.galleryMediaIds ?? []), id]));
-        return { ...profile, galleryMediaIds: nextGallery, updatedAtMs };
-      })();
-
-      await deps.profileRepo.upsert(updated);
+      if (media.kind !== "photo_private" && media.kind !== "photo_verification" && media.kind !== "priority_proof") {
+        // Re-read after the potentially slow storage check so a concurrent
+        // completion cannot be overwritten by this request's stale snapshot.
+        const current = await deps.profileRepo.getByUserId(media.userId);
+        if (!current) return err("PROFILE_NOT_FOUND", "Profile not found.");
+        const updated = (() => {
+          if (media.kind === "photo_main") return { ...current, mainPhotoMediaId: id, updatedAtMs };
+          if (media.kind === "video") return { ...current, videoMediaId: id, updatedAtMs };
+          const nextGallery = Array.from(new Set([...(current.galleryMediaIds ?? []), id]));
+          return { ...current, galleryMediaIds: nextGallery, updatedAtMs };
+        })();
+        await deps.profileRepo.upsert(updated);
+      }
 
       const refreshed = await deps.repo.getById(id);
       if (!refreshed) return err("STORAGE_ERROR", "Media storage error.");

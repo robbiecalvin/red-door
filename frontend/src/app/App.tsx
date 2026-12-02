@@ -197,7 +197,8 @@ function resolveApiBasePath(): string {
   const isLocalHost =
     window.location.hostname === "localhost" ||
     window.location.hostname === "127.0.0.1" ||
-    window.location.hostname === "::1";
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]";
   if (isLocalModeConfig && !isLocalHost) {
     return DEFAULT_SHARED_API_BASE;
   }
@@ -410,7 +411,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   const [topAvatarUrl, setTopAvatarUrl] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState<number>(0);
   const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
-  const unreadSyncInFlightRef = useRef<boolean>(false);
+  const sessionMutationRevision = useRef(0);
 
   const persistSessionToken = useCallback((token: string): void => {
     safeLocalStorageSet(SESSION_TOKEN_KEY, token);
@@ -456,9 +457,11 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
         return;
       }
       setLastError(normalizeUiError(error, "Session error."));
-      clearPersistedSessionToken();
-      changeSessionToken(null);
-      setSession(null);
+      const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+      if (code === "INVALID_SESSION" || code === "SESSION_NOT_FOUND") {
+        clearPersistedSessionToken();
+        changeSessionToken(null);
+      }
     });
     return () => { cancelled = true; };
   }, [api, clearPersistedSessionToken, session, sessionToken]);
@@ -537,12 +540,13 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       return;
     }
     let cancelled = false;
+    let refreshInFlight = false;
     const activeSession = session;
     const meKey = actorKey(activeSession);
 
     async function refreshUnreadCount(force=false): Promise<void> {
-      if (cancelled || unreadSyncInFlightRef.current || (!force && document.hidden)) return;
-      unreadSyncInFlightRef.current = true;
+      if (cancelled || refreshInFlight || (!force && document.hidden)) return;
+      refreshInFlight = true;
       try {
         let incomplete = false;
         const listThreads = async (kind: "cruise" | "date") => {
@@ -551,21 +555,25 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
           catch { incomplete = true; return []; }
         };
         const [cruiseThreads, dateThreads] = await Promise.all([listThreads("cruise"), listThreads("date")]);
-        const pairs = new Map<string, { chatKind: "cruise" | "date"; otherKey: string }>();
+        const pairs = new Map<string, { chatKind: "cruise" | "date"; otherKey: string; unreadCount?: number }>();
         for (const row of cruiseThreads) {
           const otherKey = normalizePeerKey(String(row?.otherKey ?? ""));
           if (!otherKey || otherKey === meKey || otherKey.startsWith("spot:")) continue;
-          pairs.set(`cruise:${otherKey}`, { chatKind: "cruise", otherKey });
+          pairs.set(`cruise:${otherKey}`, { chatKind: "cruise", otherKey, unreadCount: typeof row.unreadCount === "number" ? row.unreadCount : undefined });
         }
         for (const row of dateThreads) {
           const otherKey = normalizePeerKey(String(row?.otherKey ?? ""));
           if (!otherKey || otherKey === meKey || otherKey.startsWith("spot:")) continue;
-          pairs.set(`date:${otherKey}`, { chatKind: "date", otherKey });
+          pairs.set(`date:${otherKey}`, { chatKind: "date", otherKey, unreadCount: typeof row.unreadCount === "number" ? row.unreadCount : undefined });
         }
 
         let unreadTotal = 0;
         for (const pair of pairs.values()) {
           if (cancelled) break;
+          if (typeof pair.unreadCount === "number") {
+            unreadTotal += Math.max(0, Math.trunc(pair.unreadCount));
+            continue;
+          }
           try {
             const res = await api.listChat(activeSession.sessionToken, pair.chatKind, pair.otherKey);
             const messages = ((res as { messages?: ReadonlyArray<{ fromKey?: string; toKey?: string; readAtMs?: number }> }).messages ?? []) as ReadonlyArray<{
@@ -586,14 +594,15 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
               }
             }
           } catch {
-            // Ignore per-thread errors and continue.
+            // A partial history poll cannot prove that the badge is clear.
+            incomplete = true;
           }
         }
         if (!cancelled) {
           if (!incomplete) setUnreadChatCount((prev) => (prev === unreadTotal ? prev : unreadTotal));
         }
       } finally {
-        unreadSyncInFlightRef.current = false;
+        refreshInFlight = false;
       }
     }
 
@@ -608,7 +617,6 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;window.removeEventListener("rd:inbox-update",live);
-      unreadSyncInFlightRef.current = false;
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
@@ -636,6 +644,8 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     setLoginPassword("");
     setRegisterEmail("");
     setRegisterPassword("");
+    setAnalyticsConsent(false);
+    setMarketingConsent(false);
     setRegisterAgeDeclared(false);
     setAgeDeclared(false);
     setPendingVerificationEmail(null);
@@ -698,6 +708,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
         : null;
       const registration = googleRegistration ? null : await api.register(registerEmail, registerPassword, phoneE164, profile);
       setMarketingConsent(false);
+      setAnalyticsConsent(false);
       setAcceptedPolicy(false);
       setProfileSetupDraft((prev) => ({
         ...prev,
@@ -718,7 +729,15 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       } catch (loginError) {
         const requiresVerification = isVerificationRequiredError(loginError);
         if (!requiresVerification) {
-          throw loginError;
+          // Registration has already committed the account. A transient
+          // auto-login failure must not strand the member behind an
+          // "email already registered" retry loop; keep the verification
+          // recovery path available and let the user verify or sign in.
+          setPendingVerificationEmail(registerEmail.trim());
+          setAuthView("register");
+          setVerificationCode("");
+          setAuthInfo("Your account was created. Check your email for the verification code, then sign in.");
+          return;
         }
         setPendingVerificationEmail(registerEmail.trim());
         setAuthView("register");
@@ -750,10 +769,10 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       const res = await api.verifyEmail(targetEmail, verificationCode.trim());
       const ageFromRegister = Number(registerAge);
       const preferredAge = Number.isFinite(ageFromRegister) ? ageFromRegister : undefined;
-      const nextSession = await autoVerifyAgeForRegisteredSession(res.session, preferredAge);
-      persistSessionToken(res.session.sessionToken);
-      changeSessionToken(res.session.sessionToken);
-      setSession(nextSession);
+      await completeLogin(res.session, preferredAge);
+      setPendingVerificationEmail(null);
+      setVerificationCode("");
+      setAuthInfo("");
     } catch (e) {
       setLastError(normalizeUiError(e, "Email verification failed."));
     } finally {
@@ -819,12 +838,14 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
 
   async function submitAgeGate(): Promise<void> {
     if (!session || !ageDeclared) return;
+    const mutationRevision = ++sessionMutationRevision.current;
+    const token = session.sessionToken;
     setBusy(true);
     setLastError(null);
     try {
       const age = Number(ageYears);
-      const res = await api.verifyAge(session.sessionToken, age, ageDeclared);
-      setSession(res.session);
+      const res = await api.verifyAge(token, age, ageDeclared);
+      if (mutationRevision === sessionMutationRevision.current && activeToken.current === token) setSession(res.session);
     } catch (e) {
       setLastError(normalizeUiError(e, "Age declaration failed."));
     } finally {
@@ -1004,8 +1025,9 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     const token = session.sessionToken;
     let cancelled = false;
     const refresh = () => {
+      const revision = sessionMutationRevision.current;
       void api.getSession(token).then(result => {
-        if (!cancelled && activeToken.current === token) setSession(result.session);
+        if (!cancelled && activeToken.current === token && revision === sessionMutationRevision.current) setSession(result.session);
       }).catch(error => {
         if (!cancelled && activeToken.current === token && (error?.code === "INVALID_SESSION" || error?.code === "SESSION_NOT_FOUND")) onLogout();
       });
@@ -1115,10 +1137,10 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
           </div>
         ) : null}
 
-        {authInfo ? <div style={{ color: "#ff7a88", marginBottom: 12 }}>{authInfo}</div> : null}
+        {authInfo ? <div className="rd-error" role="status" style={{ marginBottom: 12 }}>{authInfo}</div> : null}
         {pendingVerificationEmail !== null ? (
           <div style={{ color: "var(--muted)", marginBottom: 12 }}>
-            Check the email or phone associated with your account. Contact support if your code does not arrive.
+            Check your email for the verification code. Contact support if your code does not arrive.
           </div>
         ) : null}
 

@@ -207,7 +207,10 @@ export function installGrowthRoutes(app: Express, deps: {
             await deps.send!({ to: current.email, subject: due.subject, text: `Badehaus X\n\n${due.body}\n\n${marketingAddress}\nUnsubscribe: ${url}`,
               headers: { "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } });
             result = "accepted";
-          } catch {}
+          } catch (error) {
+            const category = error instanceof Error ? error.name : "unknown";
+            console.error(`[Badehaus X] Marketing delivery failed for campaign ${due.id} (${category}).`);
+          }
         }
         await change(rows => { const row = rows.find(item => item.id === due.id); if (row) row.deliveries[person.id] = result; });
       }

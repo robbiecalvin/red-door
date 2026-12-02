@@ -17,6 +17,9 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [contacts, setContacts] = useState<{ userId: string; displayName: string }[]>([]);
+  const [contactsLoading, setContactsLoading] = useState(false);
+  const [contactsError, setContactsError] = useState("");
+  const [contactsRevision, setContactsRevision] = useState(0);
   const [next, setNext] = useState<number | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [draft, setDraft] = useState<Draft | null>(() => {
@@ -35,6 +38,9 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
   const [reason, setReason] = useState("");
   const token = session.sessionToken;
   const eligible = session.userType !== "guest" && session.ageVerified;
+  const replyRef = useRef(reply);
+  replyRef.current = reply;
+  const pendingReplyRef = useRef<{ id: string; body: string } | null>(null);
 
   useEffect(() => {
     if (!eligible) return;
@@ -68,11 +74,30 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
   useEffect(() => {
     if (!eligible || !composing) return;
     let active = true;
+    setContactsLoading(true);
+    setContactsError("");
     void api.getPublicProfiles().then(data => {
       if (active) setContacts(data.profiles.filter(profile => profile.userId !== session.userId));
-    }, () => {});
+    }, failure => {
+      if (active) setContactsError(messageFor(failure));
+    }).finally(() => {
+      if (active) setContactsLoading(false);
+    });
     return () => { active = false; };
-  }, [api, composing, eligible, session.userId]);
+  }, [api, composing, contactsRevision, eligible, session.userId]);
+
+  useEffect(() => {
+    const threadId = detail?.thread.id;
+    if (!eligible || !threadId) return;
+    let active = true;
+    void api.memberRequest<Detail>(token, `/private-inbox/threads/${threadId}`).then(data => {
+      if (!active) return;
+      setDetail(previous => previous && previous.thread.id === threadId
+        ? { ...previous, thread: data.thread, messages: data.messages, next: data.next }
+        : previous);
+    }).catch(failure => { if (active) setError(messageFor(failure)); });
+    return () => { active = false; };
+  }, [api, detail?.thread.id, eligible, refresh, token]);
 
   async function run(work: () => Promise<void>) {
     if (busy) return;
@@ -86,8 +111,10 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
 
   async function open(id: string) {
     const data = await api.memberRequest<Detail>(token, `/private-inbox/threads/${id}`);
+    let readAcknowledged = false;
     try {
       await api.memberRequest(token, `/private-inbox/threads/${id}`, { action: "read", through: data.messages[data.messages.length - 1]?.at ?? 0 }, "PATCH");
+      readAcknowledged = true;
     } catch {
       // Opening the thread remains useful even if the read marker is unavailable.
     }
@@ -96,7 +123,7 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
     setReply("");
     replyId.current = "";
     setReportId(null);
-    setRows(current => current.map(row => row.id === id ? { ...row, unread: false } : row));
+    if (readAcknowledged) setRows(current => current.map(row => row.id === id ? { ...row, unread: false } : row));
   }
 
   function changeFolder(value: Folder) {
@@ -146,10 +173,22 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
         <label className="rd-field">Subject<input className="rd-input" required maxLength={120} value={draft.subject} onChange={event => setDraft({ ...draft, subject: event.target.value })} /></label>
         <label className="rd-field">Message<textarea className="rd-input" aria-label="Message" required rows={6} maxLength={3000} value={draft.body} onChange={event => setDraft({ ...draft, body: event.target.value })} /></label>
         <div className="rd-row">
-          <button type="submit" className="rd-btn primary" disabled={busy}>Send private message</button>
+          <button type="submit" className="rd-btn primary" disabled={busy || contactsLoading || Boolean(contactsError)}>Send private message</button>
+          {contactsLoading ? <p role="status">Loading members…</p> : null}
+          {contactsError ? <div role="alert" className="rd-error"><span>{contactsError}</span><button type="button" className="rd-btn" disabled={contactsLoading} onClick={() => setContactsRevision(value => value + 1)}>Retry member list</button></div> : null}
           <button type="button" className="rd-btn" disabled={busy} onClick={() => void run(async () => {
-            const data = await api.memberRequest<{ draft: Draft }>(token, `/private-inbox/drafts/${draft.id}`, draft, "PUT");
-            setDraft(data.draft); setNotice("Draft saved.");
+            const submitted = draft;
+            const data = await api.memberRequest<{ draft: Draft }>(token, `/private-inbox/drafts/${submitted.id}`, submitted, "PUT");
+            setDrafts(current => {
+              const next = current.filter(item => item.id !== data.draft.id);
+              return [data.draft, ...next];
+            });
+            setDraft(current => {
+              if (!current || current.id !== submitted.id) return current;
+              const changed = current.recipient !== submitted.recipient || current.subject !== submitted.subject || current.body !== submitted.body;
+              return changed ? current : data.draft;
+            });
+            setNotice("Draft saved.");
           })}>Save draft</button>
           <button type="button" className="rd-btn" disabled={busy} onClick={() => setDraft(null)}>Back</button>
         </div>
@@ -182,16 +221,45 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
         {detail.thread.status === "accepted" ? <form onSubmit={event => {
           event.preventDefault();
           void run(async () => {
-            replyId.current ||= crypto.randomUUID();
-            const data = await api.memberRequest<{ message: Message }>(token, `/private-inbox/threads/${detail.thread.id}/messages`, { body: reply, requestId: replyId.current });
-            setDetail({ ...detail, messages: [...detail.messages, data.message] });
-            setReply(""); replyId.current = "";
+            const body = reply;
+            const pending = pendingReplyRef.current;
+            const requestId = pending?.body === body ? pending.id : crypto.randomUUID();
+            pendingReplyRef.current = { id: requestId, body };
+            replyId.current = requestId;
+            const data = await api.memberRequest<{ message: Message }>(token, `/private-inbox/threads/${detail.thread.id}/messages`, { body, requestId });
+            setDetail(previous => previous && previous.thread.id === detail.thread.id && !previous.messages.some(message => message.id === data.message.id)
+              ? { ...previous, messages: [...previous.messages, data.message] }
+              : previous);
+            if (replyRef.current === body) {
+              setReply("");
+              pendingReplyRef.current = null;
+              replyId.current = "";
+            } else {
+              setError("Your edited reply was not sent. Review it and send it as a new message.");
+              pendingReplyRef.current = null;
+              replyId.current = "";
+            }
             setRefresh(value => value + 1);
           });
         }}>
           <label className="rd-field">Reply<textarea className="rd-input" required maxLength={3000} rows={4} value={reply} onChange={event => setReply(event.target.value)} /></label>
           <button type="submit" className="rd-btn primary" disabled={busy}>Send reply</button>
-        </form> : <p>{detail.thread.incoming ? "Accept this request to reply." : "Waiting for the recipient to accept."}</p>}
+        </form> : detail.thread.incoming ? <form onSubmit={event => {
+          event.preventDefault();
+          void run(async () => {
+            const body = reply.trim();
+            if (!body) return;
+            await api.memberRequest(token, `/private-inbox/threads/${detail.thread.id}`, { action: "accept" }, "PATCH");
+            const result = await api.memberRequest<{ message: Message }>(token, `/private-inbox/threads/${detail.thread.id}/messages`, { body, requestId: crypto.randomUUID() });
+            setReply("");
+            setDetail(previous => previous ? { ...previous, thread: { ...previous.thread, status: "accepted" }, messages: [...previous.messages, result.message] } : previous);
+            setNotice("Request accepted and reply sent.");
+            setRefresh(value => value + 1);
+          });
+        }}>
+          <label className="rd-field">Reply with acceptance<textarea className="rd-input" required maxLength={3000} rows={4} value={reply} onChange={event => setReply(event.target.value)} /></label>
+          <button type="submit" className="rd-btn primary" disabled={busy || !reply.trim()}>Accept and send reply</button>
+        </form> : <p>Waiting for the recipient to accept.</p>}
         <div className="rd-row">
           {(detail.thread.status === "pending" ? detail.thread.incoming ? [["accept", "Accept"], ["decline", "Decline"]] : [["withdraw", "Withdraw request"]]
             : [[detail.thread.archived ? "unarchive" : "archive", detail.thread.archived ? "Unarchive" : "Archive"], ["hide", "Delete from my inbox"]]).map(([action, label]) =>

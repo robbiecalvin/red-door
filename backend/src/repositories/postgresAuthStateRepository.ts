@@ -203,6 +203,19 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
       const changedSessions = state.sessions.filter(session => sessionsBaseline.get(session.sessionToken)?.value !== JSON.stringify(session));
       const deletedUsers = [...usersBaseline.keys()].filter(id => !userIds.has(id));
       const deletedSessions = [...sessionsBaseline.keys()].filter(id => !sessionIds.has(id));
+      // Password resets, bans, promotions and erasures intentionally revoke
+      // every session for the owner. A concurrent mode update to one of those
+      // sessions must not prevent the owner-wide revocation from completing.
+      // Standalone session removals retain their per-row version assertion.
+      const ownerWideSessionDeletes = new Set([
+        ...deletedUsers,
+        ...changedUsers.filter(user => {
+          const previous = usersBaseline.get(user.id);
+          if (!previous) return false;
+          const before = JSON.parse(previous.value) as StoredUser;
+          return revokesAuthSessions(before, user) || (before.role !== "admin" && user.role === "admin");
+        }).map(user => user.id)
+      ]);
       if (!changedUsers.length && !changedSessions.length && !deletedUsers.length && !deletedSessions.length && !checks?.users.length && !checks?.sessions.length && !checks?.absentUserId) return;
 
       const client = await pool.connect();
@@ -286,7 +299,11 @@ export function createPostgresAuthStateRepository(pool: Pool): AuthStateReposito
         }
 
         for (const token of deletedSessions) {
-          await requireCurrent(client, "auth_sessions", "session_token", token, sessionsBaseline.get(token)!.version, true);
+          const baseline = sessionsBaseline.get(token)!;
+          const previousSession = JSON.parse(baseline.value) as Session;
+          if (!previousSession.userId || !ownerWideSessionDeletes.has(previousSession.userId)) {
+            await requireCurrent(client, "auth_sessions", "session_token", token, baseline.version, true);
+          }
           await client.query("DELETE FROM auth_sessions WHERE session_token = $1", [token]);
           nextSessions.delete(token);
         }

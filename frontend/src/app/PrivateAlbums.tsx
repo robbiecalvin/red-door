@@ -134,7 +134,14 @@ export function PrivateAlbumsSettings({ api, session }: Props) {
       <p>{status.privateMediaIds.length} / {status.limits.privateAlbum} photos</p>
       {googlePlayEdition ? <ApprovedPhotoPicker api={api} session={session} destination="private-album" action="Add to album"
         excluded={status.privateMediaIds} disabled={busy || status.privateMediaIds.length >= status.limits.privateAlbum}
-        onChoose={id => run(() => save(ids => [...ids, id]))} /> : <label className="rd-field"><span>Add a private photo</span><input type="file" accept="image/jpeg,image/png,image/webp"
+        onChoose={async id => {
+          setBusy(true); setError("");
+          try { await save(ids => [...ids, id]); }
+          catch (cause) {
+            setError((cause as { message?: string }).message ?? "Unable to update your private album.");
+            throw cause;
+          } finally { setBusy(false); }
+        }} /> : <label className="rd-field"><span>Add a private photo</span><input type="file" accept="image/jpeg,image/png,image/webp"
         disabled={busy || status.privateMediaIds.length >= status.limits.privateAlbum} onChange={event => {
           const file = event.target.files?.[0];
           event.target.value = "";

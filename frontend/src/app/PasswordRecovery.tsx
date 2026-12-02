@@ -9,6 +9,22 @@ export function PasswordRecovery({ api, token, onClose, onComplete }: { api: Ret
     input.current?.focus();
     return () => { active.current = false; };
   }, [token]);
+  useLayoutEffect(() => {
+    const dialog = input.current?.closest<HTMLElement>("[role=dialog]");
+    if (!dialog) return;
+    const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), [href], select:not(:disabled), textarea:not(:disabled), [tabindex="0"]'))
+      .filter(element => element.getClientRects().length > 0);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const items = focusable();
+      const first = items[0], last = items[items.length - 1];
+      if (!first || !last) return;
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    dialog.addEventListener("keydown", onKeyDown);
+    return () => dialog.removeEventListener("keydown", onKeyDown);
+  });
   function close() {
     active.current = false;
     onClose();

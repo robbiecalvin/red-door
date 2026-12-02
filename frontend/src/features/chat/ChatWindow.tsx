@@ -107,10 +107,13 @@ export function ChatWindow({
   const [lastError, setLastError] = useState<string | null>(null);
   const [sending, setSending] = useState<boolean>(false);
   const [mediaUrlsByKey, setMediaUrlsByKey] = useState<Record<string, string>>({});
+  const mediaUrlsByKeyRef = useRef(mediaUrlsByKey);
+  mediaUrlsByKeyRef.current = mediaUrlsByKey;
   const [recording, setRecording] = useState<boolean>(false);
   const [videoRecording, setVideoRecording] = useState<boolean>(false);
   const [actionsOpen, setActionsOpen] = useState<boolean>(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const recorderFailedRef = useRef(false);
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const captureRevision = useRef(0);
   const capturePending = useRef(false);
@@ -120,6 +123,7 @@ export function ChatWindow({
   }, [photoPreview]);
   const recordChunksRef = useRef<Blob[]>([]);
   const videoRecorderRef = useRef<MediaRecorder | null>(null);
+  const videoRecorderFailedRef = useRef(false);
   const videoChunksRef = useRef<Blob[]>([]);
   const videoStreamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -149,8 +153,15 @@ export function ChatWindow({
   const reviewToken = reviewedPhotos?.session.sessionToken;
   const reviewedBlobUrls = useRef(new Map<string, string>());
   useEffect(() => () => {
+    const revokedKeys = Array.from(reviewedBlobUrls.current.keys());
     for (const url of reviewedBlobUrls.current.values()) URL.revokeObjectURL(url);
     reviewedBlobUrls.current.clear();
+    if (revokedKeys.length) {
+      const next = { ...mediaUrlsByKeyRef.current };
+      for (const key of revokedKeys) delete next[key];
+      mediaUrlsByKeyRef.current = next;
+      setMediaUrlsByKey(next);
+    }
   }, [reviewToken, peerKey]);
   useEffect(() => {
     if (!reviewToken) return;
@@ -174,7 +185,7 @@ export function ChatWindow({
     async function loadMissingMediaUrls(): Promise<void> {
       for (const key of mediaObjectKeys) {
         if (cancelled) return;
-        if (mediaUrlsByKey[key]) continue;
+        if (mediaUrlsByKeyRef.current[key]) continue;
         try {
           let url = await client.getMediaUrl(key);
           if (reviewToken && (key.startsWith("review-photo:") || key.startsWith("review-chat-"))) {
@@ -196,18 +207,28 @@ export function ChatWindow({
     return () => {
       cancelled = true;
     };
-  }, [client, mediaObjectKeys, mediaUrlsByKey, reviewToken]);
+  }, [client, mediaObjectKeys, reviewToken]);
 
   const [replyQuote,setReplyQuote]=useState(()=>peekReply(peerKey));
-  useEffect(()=>{clearReply(peerKey);const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey){setReplyQuote(detail.quote);clearReply(peerKey);}};window.addEventListener("rd:compose-reply",reply);return()=>window.removeEventListener("rd:compose-reply",reply);},[peerKey]);
+  useEffect(()=>{
+    const queued = peekReply(peerKey);
+    clearReply(peerKey);
+    setReplyQuote(queued);
+    const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey){setReplyQuote(detail.quote);clearReply(peerKey);}};
+    window.addEventListener("rd:compose-reply",reply);
+    return()=>window.removeEventListener("rd:compose-reply",reply);
+  },[peerKey]);
   const [reviewedPhotoOpen, setReviewedPhotoOpen] = useState(false);
   const [reviewedClipOpen, setReviewedClipOpen] = useState(false);
-  const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment} | null>(null);
+  const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment; chatKind: ChatKind; peerKey: string; sessionKey: string} | null>(null);
+  const conversationScope = `${currentUserKey}|${chatKind}|${peerKey}`;
+  const conversationScopeRef = useRef(conversationScope);
+  conversationScopeRef.current = conversationScope;
   useEffect(() => {
     setFailedMessage(null);
     setLastError(null);
     setReplyQuote(peekReply(peerKey));
-  }, [peerKey]);
+  }, [chatKind, peerKey]);
   async function onSend(media?: ChatMediaAttachment, retryText?: string): Promise<void> {
     const draftText=draft.trim();
     const isRetry = retryText !== undefined;
@@ -217,15 +238,15 @@ export function ChatWindow({
     setLastError(null);
     try {
       await client.sendMessage(chatKind, peerKey, text, media);
-      if (!isRetry) {
+      if (conversationScopeRef.current === conversationScope && !isRetry) {
         setDraft(current => current.trim() === draftText ? "" : current);
         setReplyQuote("");
       }
-      setFailedMessage(null);
+      if (conversationScopeRef.current === conversationScope) setFailedMessage(null);
     } catch (e) {
       const err = e as ServiceError;
-      setFailedMessage({text,media});
-      setLastError(typeof err?.message === "string" ? err.message : "Message rejected.");
+      if (conversationScopeRef.current === conversationScope) setFailedMessage({text, media, chatKind, peerKey, sessionKey: currentUserKey});
+      if (conversationScopeRef.current === conversationScope) setLastError(typeof err?.message === "string" ? err.message : "Message rejected.");
     } finally {
       setSending(false);
     }
@@ -288,17 +309,23 @@ export function ChatWindow({
       const recorder = new MediaRecorder(stream);
       voiceStreamRef.current = stream;
       recordChunksRef.current = [];
+      recorderFailedRef.current = false;
       recorderRef.current = recorder;
       recorder.ondataavailable = (evt: BlobEvent) => {
         if (evt.data.size > 0) recordChunksRef.current.push(evt.data);
       };
+      recorder.onerror = () => {
+        recorderFailedRef.current = true;
+        if (revision === captureRevision.current) setLastError("Voice recording failed. Nothing was sent.");
+      };
       recorder.onstop = () => {
         const blob = new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" });
         const file = new File([blob], `voice-${Date.now()}.webm`, { type: recorder.mimeType || "audio/webm" });
-        if (revision === captureRevision.current && blob.size) void sendSelectedFile(file);
+        if (!recorderFailedRef.current && revision === captureRevision.current && blob.size) void sendSelectedFile(file);
         for (const track of voiceStreamRef.current?.getTracks() ?? []) track.stop();
         voiceStreamRef.current = null;
         recorderRef.current = null;
+        recorderFailedRef.current = false;
         setRecording(false);
       };
       recorder.start();
@@ -344,20 +371,26 @@ export function ChatWindow({
       const recorder = new MediaRecorder(stream);
       videoStreamRef.current = stream;
       videoChunksRef.current = [];
+      videoRecorderFailedRef.current = false;
       videoRecorderRef.current = recorder;
       recorder.ondataavailable = (evt: BlobEvent) => {
         if (evt.data.size > 0) videoChunksRef.current.push(evt.data);
+      };
+      recorder.onerror = () => {
+        videoRecorderFailedRef.current = true;
+        if (revision === captureRevision.current) setLastError("Video recording failed. Nothing was sent.");
       };
       recorder.onstop = () => {
         const mimeType = recorder.mimeType || "video/webm";
         const blob = new Blob(videoChunksRef.current, { type: mimeType });
         const file = new File([blob], `video-${Date.now()}.webm`, { type: mimeType });
-        if (revision === captureRevision.current && blob.size) void sendSelectedFile(file);
+        if (!videoRecorderFailedRef.current && revision === captureRevision.current && blob.size) void sendSelectedFile(file);
         if (videoStreamRef.current) {
           for (const track of videoStreamRef.current.getTracks()) track.stop();
         }
         videoStreamRef.current = null;
         videoRecorderRef.current = null;
+        videoRecorderFailedRef.current = false;
         setVideoRecording(false);
       };
       recorder.start();
@@ -500,7 +533,7 @@ export function ChatWindow({
             lineHeight: 1.4
           }}
         >
-          {lastError}{failedMessage ? <button type="button" className="rd-btn" disabled={sending} onClick={() => void onSend(failedMessage.media, failedMessage.text)}>Retry message</button> : null}
+          {lastError}{failedMessage && `${failedMessage.sessionKey}|${failedMessage.chatKind}|${failedMessage.peerKey}` === conversationScope ? <button type="button" className="rd-btn" disabled={sending} onClick={() => void onSend(failedMessage.media, failedMessage.text)}>Retry message</button> : null}
         </div>
       ) : null}
 

@@ -90,7 +90,7 @@ async function armRead(kind: string) {
 
 async function startBackend(referralEmail = false, freePlus: boolean | "default" = false, edition?: "google-play", mediaRetention = false){
   backend = spawn(process.execPath, ["--import", require.resolve("tsx"), "--require", path.resolve(__dirname, "fixtures/phase01-pending-reads.cjs"), "--import", path.resolve(__dirname, "fixtures/stripe-fetch.mjs"), path.resolve(__dirname, "../backend/src/server.ts")], {
-    cwd: backendCwd ?? root, stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, DUALMODE_EDITION: edition, CHILD_SAFETY_REVIEWER_EMAILS: "smoke-admin@example.com", PLAY_MEDIA_RETENTION_ENABLED: String(mediaRetention), FREE_PLUS_ENABLED: freePlus === "default" ? undefined : String(freePlus), PORT: new URL(base).port, JWT_SECRET: "smoke-only-test-key", DATABASE_URL: "", NEON_DATABASE_URL: "", REQUIRE_DATABASE: "false", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", NODE_EXTRA_CA_CERTS:mail.ca, SMTP_HOST: "127.0.0.1", SMTP_PORT:String(mail.port), SMTP_SECURE:"true", SMTP_USER:"fixture-user", SMTP_PASS:"fixture-pass", SMTP_FROM:"noreply@example.com", MARKETING_SEND_ENABLED:"true", MARKETING_FROM:"news@example.com", MARKETING_CONTACT_ADDRESS:"Badehaus X fixture postal address", MARKETING_PUBLIC_API_URL:"https://example.com", REFERRAL_EMAIL_ENABLED:String(referralEmail), PRIORITY_SHEETS_SYNC_TOKEN:sheetsToken, TWILIO_ACCOUNT_SID: "", GOOGLE_OAUTH_CLIENT_ID: "fixture-client", GOOGLE_SHEETS_WEBHOOK_URL: "", ADMIN_EMAILS: "smoke-admin@example.com", ANALYTICS_ENABLED: "true", STRIPE_SECRET_KEY: "sk_test_smoke_not_real", STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_PLUS_PRICE_ID: "price_smoke", STRIPE_FOUNDER_PRICE_ID: founderPrice.id, STRIPE_PRIORITY_RENEWAL_PRICE_ID: referralPrice.id, STRIPE_PRIORITY_INTRO_PRICE_ID: introPrice.id, PUBLIC_APP_URL: "https://example.com/",MD_SHARED_SECRET:MD_SECRET,MD_API_BASE_URL:`http://127.0.0.1:${(stub.address() as net.AddressInfo).port}`,MD_ALLOW_LOCAL_TESTS:"true", REDDOOR_TEST_STRIPE_ORIGIN: `http://127.0.0.1:${(stub.address() as net.AddressInfo).port}` }
+    cwd: backendCwd ?? root, stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, DUALMODE_EDITION: edition, CHILD_SAFETY_REVIEWER_EMAILS: "smoke-admin@example.com", PLAY_MEDIA_RETENTION_ENABLED: String(mediaRetention), FREE_PLUS_ENABLED: freePlus === "default" ? undefined : String(freePlus), PORT: new URL(base).port, JWT_SECRET: "smoke-only-test-key", DATABASE_URL: "", NEON_DATABASE_URL: "", REQUIRE_DATABASE: "false", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", NODE_EXTRA_CA_CERTS:mail.ca, SMTP_HOST: "127.0.0.1", SMTP_PORT:String(mail.port), SMTP_SECURE:"true", SMTP_USER:"fixture-user", SMTP_PASS:"fixture-pass", SMTP_FROM:"noreply@example.com", RESEND_API_KEY:"", RESEND_FROM:"", MARKETING_SEND_ENABLED:"true", MARKETING_FROM:"news@example.com", MARKETING_CONTACT_ADDRESS:"Badehaus X fixture postal address", MARKETING_PUBLIC_API_URL:"https://example.com", REFERRAL_EMAIL_ENABLED:String(referralEmail), PRIORITY_SHEETS_SYNC_TOKEN:sheetsToken, TWILIO_ACCOUNT_SID: "", GOOGLE_OAUTH_CLIENT_ID: "fixture-client", GOOGLE_SHEETS_WEBHOOK_URL: "", ADMIN_EMAILS: "smoke-admin@example.com", CORS_ALLOWED_ORIGINS: "https://*.example.com,https://badehausx.com,https://www.badehausx.com", ANALYTICS_ENABLED: "true", STRIPE_SECRET_KEY: "sk_test_smoke_not_real", STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_PLUS_PRICE_ID: "price_smoke", STRIPE_FOUNDER_PRICE_ID: founderPrice.id, STRIPE_PRIORITY_RENEWAL_PRICE_ID: referralPrice.id, STRIPE_PRIORITY_INTRO_PRICE_ID: introPrice.id, PUBLIC_APP_URL: "https://example.com/",MD_SHARED_SECRET:MD_SECRET,MD_API_BASE_URL:`http://127.0.0.1:${(stub.address() as net.AddressInfo).port}`,MD_ALLOW_LOCAL_TESTS:"true", REDDOOR_TEST_STRIPE_ORIGIN: `http://127.0.0.1:${(stub.address() as net.AddressInfo).port}` }
   });
   let startup = ""; backend.stderr?.on("data", chunk => { startup += chunk; });
   let ready = false;
@@ -194,14 +194,14 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("allows registration preflight from both Badehaus X domains", async () => {
-    for (const origin of ["https://badehausx.com", "https://www.badehausx.com", "https://unrelated.example"]) {
+    for (const origin of ["https://badehausx.com", "https://www.badehausx.com", "https://sub.example.com", "http://sub.example.com", "https://unrelated.example"]) {
       const response = await fetch(base + "/auth/register", {
         method: "OPTIONS",
         headers: { Origin: origin, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" }
       });
       expect(response.status).toBe(204);
       expect(response.headers.get("vary")).toMatch(/origin/i);
-      expect(response.headers.get("access-control-allow-origin")).toBe(origin === "https://unrelated.example" ? null : origin);
+      expect(response.headers.get("access-control-allow-origin")).toBe(["https://badehausx.com", "https://www.badehausx.com", "https://sub.example.com"].includes(origin) ? origin : null);
     }
   });
 
@@ -435,7 +435,8 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const known = await request("/auth/password-reset/request", { email: "alice@example.com" });
     const unknown = await request("/auth/password-reset/request", { email: "unknown@example.com" });
     expect(known).toEqual(unknown);
-    await mail.next(mail.messages.length-1);
+    const recoveryMessage = mail.messages.length;
+    await mail.next(recoveryMessage);
     await request("/auth/password-reset/confirm", { token: "invalid", password: "New-Smoke123!" }, undefined, undefined, 400);
   });
   it("Given a private photo object key When requested through the chat-media signer Then rejects it", async () => {
@@ -481,11 +482,25 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/members/me",{discovery:{intent:"",interest:"Coffee",verifiedOnly:false}},bob.token,"PUT",402);
   });
   it("Given a free member hiding location When presence is updated Then hides coordinates from HTTP and realtime discovery",async()=>{
+    const observer = new WebSocket(base.replace("http:", "ws:"));
+    await once(observer, "open");
+    const authenticated = once(observer, "message");
+    observer.send(JSON.stringify({ type: "auth", payload: { sessionToken: bob.token } }));
+    expect(JSON.parse(String((await authenticated)[0])).type).toBe("auth_ok");
+    const realtime: any[] = [];
+    observer.on("message", data => realtime.push(JSON.parse(String(data))));
+    try {
     await request("/members/me",{hideLocation:true},alice.token,"PUT");
     await request("/presence",{lat:49.28,lng:-123.12},alice.token);
     const list=await request("/presence/active",undefined,bob.token);expect(list.presence.some((p:any)=>p.key===`user:${alice.id}`)).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(realtime.some(item => item.type === "presence_update" && item.payload?.key === `user:${alice.id}`)).toBe(false);
     await request("/members/me",{hideLocation:false},alice.token,"PUT");
+    await request("/presence",{lat:49.28,lng:-123.12},alice.token);
     expect((await request("/presence/active",undefined,bob.token)).presence.some((p:any)=>p.key===`user:${alice.id}`)).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(realtime.some(item => item.type === "presence_update" && item.payload?.key === `user:${alice.id}`)).toBe(true);
+    } finally { observer.terminate(); }
   });
   it("Given Plus off-grid browsing When listing profiles Then hides the profile but preserves existing connections",async()=>{
     const member=await account("offgrid",false,"THEREDDOORLAUNCH");
@@ -847,7 +862,9 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("redeems Priority without a screenshot, respects discovery constraints, and gates referrals on paid proof", async () => {
-    const priority = await account("priority-owner", false, "PRIORITY X90");
+    const priority = await account("priority-owner");
+    await request("/admin/membership", { action: "invite-priority", email: "priority-owner@example.com" }, admin.token);
+    await request("/membership/priority/apply", {}, priority.token);
     const viewer = await account("priority-viewer");
     const payoutContact = "/membership/payout-contact";
     await request(payoutContact, undefined, viewer.token, undefined, 403);
@@ -864,12 +881,13 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/profile/me", { displayName: "Priority Member Test", age: 25, bio: "Hello" }, priority.token, "PUT");
     const apply = "/membership/priority/apply";
     const existing = await account("priority-existing");
-    await request(apply, { code: "wrong" }, existing.token, undefined, 400);
+    await request(apply, { code: "wrong" }, existing.token, undefined, 403);
     expect(await request("/plus", undefined, existing.token)).toMatchObject({ priority: false, active: false });
-    await request(apply, { code: "PRIORITY X90" }, existing.token);
+    await request("/admin/membership", { action: "invite-priority", email: "priority-existing@example.com" }, admin.token);
+    await request(apply, {}, existing.token);
     const claimed = await request("/plus", undefined, existing.token);
     expect(claimed).toMatchObject({ priority: true, active: true });
-    await request(apply, { code: "PRIORITY X90" }, existing.token);
+    await request(apply, {}, existing.token);
     expect((await request("/plus", undefined, existing.token)).priorityReferralCode).toBe(claimed.priorityReferralCode);
     const awarded = await request("/plus", undefined, priority.token);
     expect(awarded).toMatchObject({ priority: true, active: true });
@@ -941,7 +959,7 @@ describe("Core API and payment lifecycle smoke checks", () => {
     } finally { providerState = prior; }
     await request("/admin/membership", { action: "revoke-priority", email: "priority-owner@example.com" }, admin.token);
     expect(await request("/plus", undefined, priority.token)).toMatchObject({ active: false, priority: false });
-    await request("/membership/priority/apply", { code: "PRIORITY X90" }, priority.token, undefined, 403);
+    await request("/membership/priority/apply", {}, priority.token, undefined, 403);
     await request("/auth/register", { ageDeclaration: true, email: "revoked-referral@example.com", password: "Smoke-test123!", age: 25, promoCode: awarded.priorityReferralCode }, undefined, undefined, 400);
   });
 
@@ -994,7 +1012,9 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("keeps Backroom drafts private, then publishes reviewed contributions", async () => {
-    const author = await account("backroom-priority", false, "PRIORITY X90");
+    const author = await account("backroom-priority");
+    await request("/admin/membership", { action: "invite-priority", email: "backroom-priority@example.com" }, admin.token);
+    await request("/membership/priority/apply", {}, author.token);
     const reader = await account("backroom-reader");
     const route = "/backroom/editor/voices-after-midnight";
     const article = { title: "Voices after midnight", byline: "Night editor", synopsis: "An editorial feature.", body: "The room is open." };
@@ -1017,7 +1037,9 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("rehearses a grouped Priority payout through the admin API", async () => {
-    const owner = await account("payout-rehearsal", false, "PRIORITY X90");
+    const owner = await account("payout-rehearsal");
+    await request("/admin/membership", { action: "invite-priority", email: "payout-rehearsal@example.com" }, admin.token);
+    await request("/membership/priority/apply", {}, owner.token);
     const contact = { kind: "email", value: "payout-rehearsal@example.com" };
     await request("/membership/payout-contact", { contact }, owner.token, "PUT");
     const { payoutWindow: { closedAtMs } } = await request("/admin/growth", undefined, admin.token);

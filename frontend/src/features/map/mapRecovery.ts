@@ -17,7 +17,7 @@ export class MapRecovery {
     this.clear(); this.publish("loading");
     this.watchdog=setTimeout(()=>this.error(),MAP_LOAD_TIMEOUT_MS);
   }
-  ready() { if(this.disposed || this.fatal || !this.online)return; this.clear(); this.publish("ready"); }
+  ready() { if(this.disposed || this.fatal || !this.online)return; this.clear(); this.attempts=0; this.publish("ready"); }
   error(fatal=false) {
     if(this.disposed || this.fatal)return;
     if(fatal){this.fatal=true;this.clear();this.publish("fatal");return;}

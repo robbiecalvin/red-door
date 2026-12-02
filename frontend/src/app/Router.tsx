@@ -33,7 +33,7 @@ import { queueReply } from "./replyDraft";
 import { PlusMembershipCard } from "./PlusShowcase";
 import { displayNameForIdentity, isAnonymousIdentity } from "../../../shared/identity";
 import { Sheet } from "./Sheet";
-import { NotificationSettings } from "./NotificationSettings";
+import { NOTIFICATION_ENABLED, NotificationSettings } from "./NotificationSettings";
 import { MessageWorkspace } from "./MessageWorkspace";
 import { PrivacySettings } from "./PrivacySettings";
 import { hasPlus, limits } from "../../../shared/plus";
@@ -92,7 +92,7 @@ const GROUP_INVITE_ACCEPT_PREFIX = "GROUP_INVITE_ACCEPT|";
 const GROUP_INVITE_DECLINE_PREFIX = "GROUP_INVITE_DECLINE|";
 const GROUP_INVITE_STATUS_PREFIX = "GROUP_INVITE_STATUS|";
 const PROFILE_MEDIA_UPDATED_EVENT = "rd:profile-media-updated";
-const CHAT_READ_CURSOR_STORAGE_KEY = "reddoor:chat-read-cursors:v1";
+const CHAT_READ_CURSOR_STORAGE_KEY = "reddoor:chat-read-cursors:v2";
 declare const __DUALMODE_WS_URL__: string | undefined;
 type RouterErrorScope = TopTab;
 
@@ -428,21 +428,21 @@ function readChatReadCursorMap(): Record<string, number> {
   }
 }
 
-function chatReadCursorKey(chatKind: "cruise" | "date", peerKey: string): string {
-  return `${chatKind}|${normalizePeerKey(peerKey)}`;
+function chatReadCursorKey(scope: string, chatKind: "cruise" | "date", peerKey: string): string {
+  return `${scope}|${chatKind}|${normalizePeerKey(peerKey)}`;
 }
 
-function getChatReadCursor(chatKind: "cruise" | "date", peerKey: string): number {
-  const key = chatReadCursorKey(chatKind, peerKey);
+function getChatReadCursor(scope: string, chatKind: "cruise" | "date", peerKey: string): number {
+  const key = chatReadCursorKey(scope, chatKind, peerKey);
   const value = readChatReadCursorMap()[key];
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function setChatReadCursor(chatKind: "cruise" | "date", peerKey: string, timestampMs: number): void {
+function setChatReadCursor(scope: string, chatKind: "cruise" | "date", peerKey: string, timestampMs: number): void {
   const safeTs = Number.isFinite(timestampMs) && timestampMs > 0 ? Math.floor(timestampMs) : 0;
   if (safeTs <= 0) return;
   const map = readChatReadCursorMap();
-  const key = chatReadCursorKey(chatKind, peerKey);
+  const key = chatReadCursorKey(scope, chatKind, peerKey);
   map[key] = Math.max(map[key] ?? 0, safeTs);
   safeLocalStorageSet(CHAT_READ_CURSOR_STORAGE_KEY, JSON.stringify(map));
 }
@@ -502,10 +502,6 @@ function CruiseSurface({
   threadProfileOpener?: React.Ref<(request: ThreadProfileRequest) => void>;
   onUnreadCountChange?(count: number): void;
 }>): React.ReactElement {
-  useEffect(() => {
-    // Read cursors are client-only and must not survive an identity change.
-    safeLocalStorageSet(CHAT_READ_CURSOR_STORAGE_KEY, "{}");
-  }, [session.sessionToken]);
   const [filteredPeopleKeys, setFilteredPeopleKeys] = useState<ReadonlySet<string> | null>(null);
   useEffect(() => { const update = (event: Event) => { const keys=(event as CustomEvent<{keys:string[] | null}>).detail.keys; setFilteredPeopleKeys(keys ? new Set(keys) : null); }; window.addEventListener("rd:people-filter", update); return () => window.removeEventListener("rd:people-filter", update); }, []);
   const [mobileTab, setMobileTab] = useState<MobileCruiseTab>(discoverScreen);
@@ -517,11 +513,13 @@ function CruiseSurface({
   const [activeGuestKeys, setActiveGuestKeys] = useState<ReadonlyArray<string>>([]);
   const [snapshotPresence, setSnapshotPresence] = useState<ReadonlyArray<CruisePresenceUpdate>>([]);
   const presenceRevision = useRef(0);
+  const peerProfileRequestRevision = useRef(0);
   useEffect(() => {
     const remove = (event: Event) => {
       const detail = (event as CustomEvent<{ key: string; hideProfile?: boolean }>).detail;
       if (!detail?.key) return;
       presenceRevision.current++;
+      peerProfileRequestRevision.current++;
       setSnapshotPresence(previous => previous.filter(row => row.key !== detail.key));
       setActiveGuestKeys(previous => previous.filter(key => key !== detail.key));
       setPriorityPlacement(previous => {
@@ -529,13 +527,18 @@ function CruiseSurface({
         delete next[detail.key];
         return next;
       });
-      if (detail.hideProfile) setPublicProfiles(previous => previous.filter(profile => `user:${profile.userId}` !== detail.key));
+      if (detail.hideProfile) {
+        setPublicProfiles(previous => previous.filter(profile => `user:${profile.userId}` !== detail.key));
+        window.dispatchEvent(new Event("rd:member-updated"));
+      }
     };
     window.addEventListener("rd:presence-removed", remove);
     return () => window.removeEventListener("rd:presence-removed", remove);
   }, []);
   const [peerProfileByKey, setPeerProfileByKey] = useState<Record<string, { displayName?: string; age?: number }>>({});
   const [profilesLoading, setProfilesLoading] = useState(true);
+  const [profilesLoadError, setProfilesLoadError] = useState("");
+  const [profilesRefreshNonce, setProfilesRefreshNonce] = useState(0);
   const [publicProfiles, setPublicProfiles] = useState<ReadonlyArray<{
     userId: string;
     scheduledOnline?: boolean;
@@ -583,6 +586,8 @@ function CruiseSurface({
   const [selectedMediaIndex, setSelectedMediaIndex] = useState<number>(0);
   const [cruisingSpots, setCruisingSpots] = useState<ReadonlyArray<CruisingSpot>>([]);
   const [groupPostings, setGroupPostings] = useState<ReadonlyArray<PublicPosting>>([]);
+  const [mapSpotsError, setMapSpotsError] = useState<string | null>(null);
+  const [mapGroupsError, setMapGroupsError] = useState<string | null>(null);
   const [selectedSpotId, setSelectedSpotId] = useState<string | null>(null);
   const [mapVisibility, setMapVisibility] = useState<{ people: boolean; spots: boolean; groups: boolean }>({
     people: true,
@@ -657,7 +662,7 @@ function CruiseSurface({
 
   useEffect(() => {
     const refreshTravelCenter = (): void => {
-      setTravelCenter(readTravelCenter(session.userId));
+      setTravelCenter(hasPlus(session) ? readTravelCenter(session.userId) : null);
     };
     const onStorage = (evt: StorageEvent): void => {
       if (evt.key === null || evt.key === `reddoor_travel_selection_v2:${session.userId}`) {
@@ -671,9 +676,10 @@ function CruiseSurface({
       window.removeEventListener("rd:location-updated", refreshTravelCenter as EventListener);
       window.removeEventListener("storage", onStorage);
     };
-  }, []);
+  }, [session.userId, session.plusExpiresAtMs, session.freePlus, session.tier]);
 
   const meKey = actorKey(session);
+  const cursorScope = session.userId ? `user:${session.userId}` : `session:${session.sessionToken}`;
   const visibleGuestKeys = useMemo(
     () => activeGuestKeys.filter(key => key !== meKey && !blockedKeys.has(key)),
     [activeGuestKeys, blockedKeys, meKey]
@@ -743,7 +749,11 @@ function CruiseSurface({
 
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let timer: number | null = null;
     async function refreshPresenceSnapshot(): Promise<void> {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       const revision = ++presenceRevision.current;
       try {
         const res = await api.listActivePresence(session.sessionToken);
@@ -754,15 +764,15 @@ function CruiseSurface({
         setActiveGuestKeys(res.guestKeys ?? []);
       } catch {
         if (!cancelled && revision === presenceRevision.current) { setSnapshotPresence([]); setPriorityPlacement({}); setActiveGuestKeys([]); }
+      } finally {
+        inFlight = false;
+        if (!cancelled) timer = window.setTimeout(() => void refreshPresenceSnapshot(), 8_000);
       }
     }
     void refreshPresenceSnapshot();
-    const id = window.setInterval(() => {
-      void refreshPresenceSnapshot();
-    }, 8_000);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [api, session.sessionToken]);
 
@@ -791,6 +801,7 @@ function CruiseSurface({
       .map((p) => ({ key: p.key, profileId: profileIdFromPresenceKey(p.key) }))
       .filter((row): row is { key: string; profileId: string } => typeof row.profileId === "string");
     if (missing.length === 0) return;
+    const requestRevision = ++peerProfileRequestRevision.current;
     void Promise.all(
       missing.map(async (row) => {
         try {
@@ -801,6 +812,7 @@ function CruiseSurface({
         }
       })
     ).then((rows) => {
+      if (requestRevision !== peerProfileRequestRevision.current) return;
       setPeerProfileByKey((prev) => {
         const next = { ...prev };
         for (const row of rows) {
@@ -817,9 +829,12 @@ function CruiseSurface({
     async function refreshDiscoveryState(): Promise<void> {
       try {
         const list = await api.getPublicProfiles();
-        if (!cancelled) setPublicProfiles(list.profiles as any);
-      } catch {
-        if (!cancelled) setPublicProfiles([]);
+        if (!cancelled) {
+          setPublicProfiles(list.profiles as any);
+          setProfilesLoadError("");
+        }
+      } catch (failure) {
+        if (!cancelled) setProfilesLoadError(normalizeErrorMessage(failure));
       } finally { if (!cancelled) setProfilesLoading(false); }
       if (session.userType === "guest") {
         if (!cancelled) {
@@ -850,7 +865,7 @@ function CruiseSurface({
       cancelled = true;window.removeEventListener("rd:member-updated",live);
       window.clearInterval(id);
     };
-  }, [api, session.sessionToken, session.userType]);
+  }, [api, profilesRefreshNonce, session.sessionToken, session.userType]);
 
   useEffect(() => {
     const onProfileMediaUpdated = (evt: Event): void => {
@@ -917,21 +932,26 @@ function CruiseSurface({
 
   useEffect(() => {
     let cancelled = false;
+    const setRefreshError = (kind: "spots" | "groups", message: string | null): void => {
+      if (kind === "spots") setMapSpotsError(message);
+      else setMapGroupsError(message);
+    };
     async function refreshMapListings(): Promise<void> {
-      try {
-        const [spotsRes, groupsRes] = await Promise.all([
-          googlePlayEdition ? Promise.resolve({ spots: [] }) : api.listCruisingSpots(session.sessionToken),
-          api.listPublicPostings("event", session.sessionToken)
-        ]);
-        if (!cancelled) {
-          setCruisingSpots(spotsRes.spots);
-          setGroupPostings(groupsRes.postings);
-        }
-      } catch {
-        if (!cancelled) {
-          setCruisingSpots([]);
-          setGroupPostings([]);
-        }
+      const spotsPromise = googlePlayEdition ? Promise.resolve({ spots: [] as ReadonlyArray<CruisingSpot> }) : api.listCruisingSpots(session.sessionToken);
+      const groupsPromise = api.listPublicPostings("event", session.sessionToken);
+      const [spotsResult, groupsResult] = await Promise.allSettled([spotsPromise, groupsPromise]);
+      if (cancelled) return;
+      if (spotsResult.status === "fulfilled") {
+        setCruisingSpots(spotsResult.value.spots);
+        setRefreshError("spots", null);
+      } else {
+        setRefreshError("spots", "Cruise spots could not be refreshed.");
+      }
+      if (groupsResult.status === "fulfilled") {
+        setGroupPostings(groupsResult.value.postings);
+        setRefreshError("groups", null);
+      } else {
+        setRefreshError("groups", "Groups could not be refreshed.");
       }
     }
     void refreshMapListings();
@@ -1127,8 +1147,9 @@ function CruiseSurface({
   useEffect(() => {
     let cancelled = false;
     async function updatePresenceFromGeo() {
-      const detected = travelCenter ? null : await permittedLocation();
-      const coordinates = readTravelCenter(session.userId) ?? travelCenter ?? detected;
+      const eligibleTravelCenter = hasPlus(session) ? readTravelCenter(session.userId) : null;
+      const detected = eligibleTravelCenter ? null : await permittedLocation();
+      const coordinates = eligibleTravelCenter ?? detected;
       if (cancelled) return;
       setSelfCoords(coordinates);
       if (!coordinates) return;
@@ -1144,21 +1165,23 @@ function CruiseSurface({
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [api, session.sessionToken, travelCenter?.lat, travelCenter?.lng, setLastError]);
+  }, [api, session.sessionToken, session.userId, session.plusExpiresAtMs, session.freePlus, session.tier, setLastError]);
 
   useEffect(() => {
     const onLocationUpdated = (evt: Event): void => {
       const custom = evt as CustomEvent<{ lat?: number; lng?: number; source?: string }>;
-      const travel = custom.detail?.source === "device" ? readTravelCenter(session.userId) : null;
+      const travel = custom.detail?.source === "device" && hasPlus(session) ? readTravelCenter(session.userId) : null;
       const lat = travel?.lat ?? custom.detail?.lat;
       const lng = travel?.lng ?? custom.detail?.lng;
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
       setSelfCoords({ lat: lat as number, lng: lng as number });
-      void api.updatePresence(session.sessionToken, lat as number, lng as number, "online").catch(() => {});
+      void api.updatePresence(session.sessionToken, lat as number, lng as number, "online").catch((error) => {
+        setLastError(normalizeErrorMessage(error));
+      });
     };
     window.addEventListener("rd:location-updated", onLocationUpdated as EventListener);
     return () => window.removeEventListener("rd:location-updated", onLocationUpdated as EventListener);
-  }, [api, session.sessionToken]);
+  }, [api, session.sessionToken, setLastError]);
 
   async function handleTravelLocationSelected(coords: { lat: number; lng: number }): Promise<void> {
     if (!travelPickerArmed) return;
@@ -1177,11 +1200,6 @@ function CruiseSurface({
       // ignore storage restrictions
     }
     window.dispatchEvent(new CustomEvent("rd:location-updated", { detail: { lat, lng } }));
-    try {
-      await api.updatePresence(session.sessionToken, lat, lng, "online");
-    } catch {
-      // presence update is best effort
-    }
 
     if (session.userType === "guest") return;
     try {
@@ -1249,7 +1267,7 @@ function CruiseSurface({
           imageUrl: mapGroupIcon,
           label: `Group: ${posting.title}`,
           onClick: () => {
-            window.location.hash = "#/groups";
+            window.location.hash = `#/groups?postingId=${encodeURIComponent(posting.postingId)}`;
           }
         };
       })
@@ -1263,25 +1281,30 @@ function CruiseSurface({
   }, [groupMarkers, mapVisibility.groups, mapVisibility.spots, spotMarkers]);
 
   const mapPanel = (
-    <CruiseMap
-      wsUrl={wsProxyUrl()}
-      sessionToken={session.sessionToken}
-      presenceUpdates={mapPresence}
-      realtimeErrorMessage={realtimeError}
-      onMarkerSelect={(key) => void openProfileByKey(key)}
-      avatarByKey={avatarUrlByKey}
-      rightNowExpiryByKey={Object.fromEntries(visiblePublicProfiles.map(profile => [
-        chatKeyFromProfileUserId(profile.userId), profile.member?.rightNowExpiresAtMs
-      ]))}
-      additionalMarkers={mapOverlayMarkers}
-      defaultCenter={travelCenter ?? { lat: settings.defaultCenterLat, lng: settings.defaultCenterLng }}
-      selectedTravelCenter={travelCenter}
-      height="100%"
-      visible={mobileTab === "map"}
-      travelPickerArmed={travelPickerArmed}
-      onToggleTravelPicker={() => { if (!hasPlus(session)) { if (!session.userId) setLastError("Create an account to use travel mode."); else openPlus("travel"); return; } setTravelPickerArmed((prev) => !prev); }}
-      onTravelLocationSelected={(coords) => void handleTravelLocationSelected(coords)}
-    />
+    <>
+      <CruiseMap
+        wsUrl={wsProxyUrl()}
+        sessionToken={session.sessionToken}
+        presenceUpdates={mapPresence}
+        realtimeErrorMessage={realtimeError}
+        onMarkerSelect={(key) => void openProfileByKey(key)}
+        avatarByKey={avatarUrlByKey}
+        rightNowExpiryByKey={googlePlayEdition ? undefined : Object.fromEntries(visiblePublicProfiles.map(profile => [
+          chatKeyFromProfileUserId(profile.userId), profile.member?.rightNowExpiresAtMs
+        ]))}
+        additionalMarkers={mapOverlayMarkers}
+        defaultCenter={travelCenter ?? { lat: settings.defaultCenterLat, lng: settings.defaultCenterLng }}
+        selectedTravelCenter={travelCenter}
+        height="100%"
+        visible={mobileTab === "map"}
+        travelPickerArmed={travelPickerArmed}
+        onToggleTravelPicker={() => { if (!hasPlus(session)) { if (!session.userId) setLastError("Create an account to use travel mode."); else openPlus("travel"); return; } setTravelPickerArmed((prev) => !prev); }}
+        onTravelLocationSelected={(coords) => void handleTravelLocationSelected(coords)}
+      />
+      {mapSpotsError || mapGroupsError ? <div role="status" className="rd-caption">
+        {mapSpotsError ?? ""}{mapSpotsError && mapGroupsError ? " " : ""}{mapGroupsError ?? ""}
+      </div> : null}
+    </>
   );
 
 
@@ -1304,6 +1327,8 @@ function CruiseSurface({
       peerProfileByKey={peerProfileByKey}
       discoverFilter={discoverFilter}
       loading={profilesLoading}
+      profilesLoadError={profilesLoadError}
+      onRetryProfiles={() => { setProfilesLoading(true); setProfilesRefreshNonce(value => value + 1); }}
       publicProfiles={visiblePublicProfiles}
       guestKeys={visibleGuestKeys}
       favorites={favorites}
@@ -1563,7 +1588,9 @@ function CruiseChat({
   mediaUrlById,
   onAvatarLoadError,
   onUnreadCountChange,
-  onProfileUnreadChange
+  onProfileUnreadChange,
+  profilesLoadError,
+  onRetryProfiles
 }: Readonly<{
   priorityPlacement: Record<string, number>;
   onProfileUnreadChange(counts: Record<string, number>): void;
@@ -1608,6 +1635,8 @@ function CruiseChat({
   mediaUrlById: Record<string, string>;
   onAvatarLoadError?(mediaId: string): void;
   onUnreadCountChange?(count: number): void;
+  profilesLoadError?: string;
+  onRetryProfiles?(): void;
 }>): React.ReactElement {
   const { broadcasts } = React.useContext(LiveContext);
   const liveKeys = new Set(broadcasts.filter(item => item.live).map(item => `user:${item.hostId}`));
@@ -1678,8 +1707,13 @@ function CruiseChat({
   const [filterPosition, setFilterPosition] = useState<"" | "top" | "bottom" | "side">("");
 
   const me = actorKey(session);
+  const cursorScope = session.userId ? `user:${session.userId}` : `session:${session.sessionToken}`;
   const peerKey = threadPeerKey ?? selectedPeerKey ?? "";
   const messages = peerKey ? messagesByPeerKey[peerKey] ?? [] : [];
+  const viewRef = useRef(view);
+  const peerKeyRef = useRef(peerKey);
+  useEffect(() => { viewRef.current = view; }, [view]);
+  useEffect(() => { peerKeyRef.current = peerKey; }, [peerKey]);
 
   const onlinePeerByKey = useMemo(() => new Map(onlinePeers.map((p) => [p.key, p])), [onlinePeers]);
   const displayNameByKey = useMemo(() => {
@@ -1797,7 +1831,11 @@ function CruiseChat({
     onlineStatusFilter,
     conversationMetaByPeerKey
   ]);
-  const unreadCandidateKeys = useMemo(() => Array.from(new Set(gridCards.map((c) => c.key).filter((k) => k.trim().length > 0))), [gridCards]);
+  const unreadCandidateKeys = useMemo(() => Array.from(new Set([
+    ...baseCards.map((card) => card.key),
+    ...Object.keys(conversationMetaByPeerKey),
+    peerKey
+  ].filter((key) => key.trim().length > 0))).sort(), [baseCards, conversationMetaByPeerKey, peerKey]);
   const unreadCandidateSignature = unreadCandidateKeys.join("|");
   const conversationKeys = useMemo(() => {
     const keys = new Set<string>(Object.keys(conversationMetaByPeerKey));
@@ -1906,20 +1944,16 @@ function CruiseChat({
     return true;
   }
 
-  function notifyIncoming(message: ChatMessage, otherKey: string): void {
-    const peerLabel = displayNameByKey[otherKey] ?? peerProfileByKey[otherKey]?.displayName ?? displayNameForPeerKey(otherKey);
-    const body = messagePreview(message) || "New activity";
+  function notifyIncoming(): void {
     if (!("Notification" in window)) return;
-    if (Notification.permission === "granted") {
+    let enabled = false;
+    try { enabled = localStorage.getItem(NOTIFICATION_ENABLED) === "true"; } catch { return; }
+    if (enabled && Notification.permission === "granted") {
       try {
-        void new Notification(`${peerLabel}`, { body });
+        void new Notification("Badehaus X", { body: "You have a new message." });
       } catch {
         // best effort
       }
-      return;
-    }
-    if (Notification.permission === "default") {
-      void Notification.requestPermission();
     }
   }
 
@@ -1936,10 +1970,10 @@ function CruiseChat({
       [other]: { lastAt: message.createdAtMs, lastText: messagePreview(message) }
     }));
     if (message.fromKey !== me) {
-      const isOpenThread = view === "thread" && normalizePeerKey(peerKey) === normalizePeerKey(other);
+      const isOpenThread = !document.hidden && viewRef.current === "thread" && normalizePeerKey(peerKeyRef.current) === normalizePeerKey(other);
       if (isOpenThread) {
         setLastSeenByPeerKey((prev) => ({ ...prev, [other]: Math.max(prev[other] ?? 0, message.createdAtMs) }));
-        setChatReadCursor(channelToChatKind(channel), other, message.createdAtMs);
+        setChatReadCursor(cursorScope, channelToChatKind(channel), other, message.createdAtMs);
         setUnreadByPeerKey((prev) => {
           const next = { ...prev };
           delete next[other];
@@ -1948,7 +1982,7 @@ function CruiseChat({
       } else {
         setUnreadByPeerKey((prev) => ({ ...prev, [other]: (prev[other] ?? 0) + 1 }));
       }
-      notifyIncoming(message, other);
+      notifyIncoming();
     }
 
   }
@@ -1978,7 +2012,15 @@ function CruiseChat({
           ...prev,
           [normalizedTargetPeerKey]: Math.max(prev[normalizedTargetPeerKey] ?? 0, maxIncoming)
         }));
-        setChatReadCursor(channelToChatKind(channel), normalizedTargetPeerKey, maxIncoming);
+        setChatReadCursor(cursorScope, channelToChatKind(channel), normalizedTargetPeerKey, maxIncoming);
+      }
+      if (!document.hidden) {
+        setUnreadByPeerKey((prev) => {
+          if (!(normalizedTargetPeerKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[normalizedTargetPeerKey];
+          return next;
+        });
       }
     } catch (e) {
       setLastError(normalizeErrorMessage(e));
@@ -2040,7 +2082,7 @@ function CruiseChat({
               metaRows.push([normalizedKey, { lastAt: last.createdAtMs, lastText: messagePreview(last) }]);
             }
             let count = 0;
-            const seenAfter = Math.max(lastSeenByPeerKey[normalizedKey] ?? 0, getChatReadCursor(chatKind, normalizedKey));
+            const seenAfter = Math.max(lastSeenByPeerKey[normalizedKey] ?? 0, getChatReadCursor(cursorScope, chatKind, normalizedKey));
             for (const m of list) {
               if (m.fromKey === normalizedKey && m.createdAtMs > seenAfter) count += 1;
             }
@@ -2253,7 +2295,15 @@ function CruiseChat({
 
     const connect = (): void => {
       if (stopped) return;
-      const ws = new WebSocket(wsUrl);
+      let ws: WebSocket;
+      try {
+        const parsed = new URL(wsUrl, window.location.href);
+        if ((parsed.protocol !== "ws:" && parsed.protocol !== "wss:") || parsed.hash || parsed.username || parsed.password) throw new Error("Invalid realtime URL");
+        ws = new WebSocket(parsed.href);
+      } catch {
+        setLastError("Realtime configuration is unavailable.");
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -2372,14 +2422,6 @@ function CruiseChat({
     const normalizedNextPeerKey = normalizePeerKey(nextPeerKey);
     setSelectedPeerKey(normalizedNextPeerKey);
     setThreadPeerKey(normalizedNextPeerKey);
-    setUnreadByPeerKey((prev) => {
-      const next = { ...prev };
-      delete next[normalizedNextPeerKey];
-      return next;
-    });
-    const now = Date.now();
-    setLastSeenByPeerKey((prev) => ({ ...prev, [normalizedNextPeerKey]: now }));
-    setChatReadCursor(channelToChatKind(channel), normalizedNextPeerKey, now);
     setView("thread");
   }
 
@@ -2599,7 +2641,9 @@ function CruiseChat({
       </div></Sheet> : null}
       <div className="rd-discover-grid">
           <div className="rd-people-grid" aria-label="People to discover">
-            {loading ? Array.from({length:6}, (_,i) => <div key={i} className="rd-profile-skeleton" aria-label="Loading profile" />) : gridCards.length === 0 ? (
+            {loading ? Array.from({length:6}, (_,i) => <div key={i} className="rd-profile-skeleton" aria-label="Loading profile" />) : profilesLoadError ? (
+              <div className="rd-empty-state"><span className="rd-empty-icon"><Icon name="shield" /></span><h2>Discover is unavailable.</h2><p role="alert">{profilesLoadError}</p><button type="button" className="rd-btn" onClick={onRetryProfiles}>Retry discovery</button></div>
+            ) : gridCards.length === 0 ? (
               <div className="rd-empty-state"><span className="rd-empty-icon"><Icon name="user" /></span><h2>A little quiet here.</h2><p>No one matches your filters right now.<br />Try opening things up to find more connections.</p><div className="rd-row"><button type="button" className="rd-btn" onClick={clearGridFilters}>Clear filters</button><a className="rd-btn" href="#/groups">Browse private groups</a></div></div>
             ) : (
               gridCards.map((p) => {
@@ -3027,18 +3071,21 @@ function ThreadsPanel({
   compact?: boolean;
   groupOnly?: boolean;
 }>): React.ReactElement {
-  const [rows, setRows] = useState<ReadonlyArray<{ key: string; chatKind: "cruise" | "date"; displayName: string; preview: string; at: number; unreadCount: number; avatarUrl?: string }>>(
+  const [rows, setRows] = useState<ReadonlyArray<{ key: string; threadId: string; chatKind: "cruise" | "date"; displayName: string; preview: string; at: number; unreadCount: number; avatarUrl?: string }>>(
     []
   );
   const [unreadOnly, setUnreadOnly] = useState<boolean>(false);
   const [selectMode, setSelectMode] = useState<boolean>(false);
   const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set());
   const [groupView, setGroupView] = useState<{ peerId?: string } | null>(null);
-  const [selectedPeerKey, setSelectedPeerKey] = useState<string | null>(initialPeerKey ?? null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialPeerKey ? `${session.mode === "date" ? "date" : "cruise"}:${normalizePeerKey(initialPeerKey)}` : null);
+  const activeRow = useMemo(() => rows.find((row) => row.threadId === selectedThreadId) ?? null, [rows, selectedThreadId]);
+  const selectedPeerKey = activeRow?.key ?? (selectedThreadId ? selectedThreadId.slice(selectedThreadId.indexOf(":") + 1) : null);
   useEffect(() => { onActiveThreadChange?.(selectedPeerKey); }, [selectedPeerKey, onActiveThreadChange]);
   const [messages, setMessages] = useState<ReadonlyArray<ChatMessage>>([]);
   const [pinnedKeys, setPinnedKeys] = useState<ReadonlySet<string>>(new Set());
-  const [deletedKeys, setDeletedKeys] = useState<ReadonlySet<string>>(new Set());
+  const [pinSavePending, setPinSavePending] = useState<boolean>(false);
+  const [deletedAtByKey, setDeletedAtByKey] = useState<Readonly<Record<string, number>>>({});
   const avatarUrlByMediaIdRef = useRef<Record<string, string>>({});
   const avatarFetchedAtByMediaIdRef = useRef<Record<string, number>>({});
   const avatarUrlFreshForMs = 8 * 60_000;
@@ -3046,36 +3093,40 @@ function ThreadsPanel({
   const pinnedStorageKey = `reddoor:threads:pinned:${session.sessionToken}`;
 
   const meKey = actorKey(session);
-  const [threadKindByPeerKey, setThreadKindByPeerKey] = useState<Record<string, "cruise" | "date">>({});
+  const cursorScope = session.userId ? `user:${session.userId}` : `session:${session.sessionToken}`;
 
   const visibleRows = useMemo(() => {
     const byPinned = mode === "pinned" ? rows.filter((row) => pinnedKeys.has(row.key)) : rows;
-    const byDeleted = byPinned.filter((row) => !deletedKeys.has(row.key));
+    const byDeleted = byPinned.filter((row) => {
+      const deletedAt = deletedAtByKey[row.key];
+      return typeof deletedAt !== "number" || row.at > deletedAt;
+    });
     return unreadOnly ? byDeleted.filter((row) => row.unreadCount > 0) : byDeleted;
-  }, [deletedKeys, mode, pinnedKeys, rows, unreadOnly]);
+  }, [deletedAtByKey, mode, pinnedKeys, rows, unreadOnly]);
   const rowsUnreadTotal = useMemo(
-    () => rows.filter((row) => !deletedKeys.has(row.key)).reduce((sum, row) => sum + (Number.isFinite(row.unreadCount) ? row.unreadCount : 0), 0),
-    [deletedKeys, rows]
+    () => rows.filter((row) => typeof deletedAtByKey[row.key] !== "number" || row.at > deletedAtByKey[row.key]).reduce((sum, row) => sum + (Number.isFinite(row.unreadCount) ? row.unreadCount : 0), 0),
+    [deletedAtByKey, rows]
   );
-  const activeRow = useMemo(() => rows.find((row) => row.key === selectedPeerKey) ?? null, [rows, selectedPeerKey]);
   const defaultChatKind = session.mode === "date" ? "date" : "cruise";
-  const selectedChatKind = session.mode === "hybrid" && selectedPeerKey
-    ? threadKindByPeerKey[selectedPeerKey] ?? defaultChatKind
-    : defaultChatKind;
+  const selectedChatKind = activeRow?.chatKind ?? defaultChatKind;
 
   useEffect(() => {
-    const parseSet = (raw: string | null): ReadonlySet<string> => {
-      if (!raw) return new Set();
+    const parseDeleted = (raw: string | null): Readonly<Record<string, number>> => {
+      if (!raw) return {};
       try {
         const parsed = JSON.parse(raw) as unknown;
-        if (!Array.isArray(parsed)) return new Set();
-        return new Set(parsed.filter((value): value is string => typeof value === "string" && value.trim().length > 0));
+        if (Array.isArray(parsed)) {
+          const legacyCutoff = Date.now();
+          return Object.fromEntries(parsed.filter((value): value is string => typeof value === "string" && value.trim().length > 0).map(value => [value, legacyCutoff]));
+        }
+        if (!parsed || typeof parsed !== "object") return {};
+        return Object.fromEntries(Object.entries(parsed).filter(([key, value]) => key.trim().length > 0 && typeof value === "number" && Number.isFinite(value) && value > 0));
       } catch {
-        return new Set();
+        return {};
       }
     };
     if (session.userId) void api.getPlus(session.sessionToken).then(data => setPinnedKeys(new Set(data.pinnedKeys))).catch(() => {});
-    setDeletedKeys(parseSet(safeLocalStorageGet(deletedStorageKey)));
+    setDeletedAtByKey(parseDeleted(safeLocalStorageGet(deletedStorageKey)));
   }, [deletedStorageKey, pinnedStorageKey]);
 
   useEffect(() => {
@@ -3083,8 +3134,8 @@ function ThreadsPanel({
   }, [pinnedKeys, pinnedStorageKey]);
 
   useEffect(() => {
-    safeLocalStorageSet(deletedStorageKey, JSON.stringify(Array.from(deletedKeys.values()).sort()));
-  }, [deletedKeys, deletedStorageKey]);
+    safeLocalStorageSet(deletedStorageKey, JSON.stringify(deletedAtByKey));
+  }, [deletedAtByKey, deletedStorageKey]);
 
   useEffect(() => {
     if (typeof onUnreadCountChange === "function") onUnreadCountChange(rowsUnreadTotal);
@@ -3120,7 +3171,7 @@ function ThreadsPanel({
             photoMediaIdByKey[chatKeyFromProfileUserId(p.userId)] = p.mainPhotoMediaId;
           }
         }
-        const nextByKey = new Map<string, { key: string; chatKind: "cruise" | "date"; displayName: string; preview: string; at: number; avatarUrl?: string }>();
+        const nextByKey = new Map<string, { key: string; threadId: string; chatKind: "cruise" | "date"; displayName: string; preview: string; at: number; avatarUrl?: string }>();
         const kinds: Array<"cruise" | "date"> = ["cruise", "date"];
         for (const kind of kinds) {
           const source = kind === "cruise" ? cruiseThreadsRes : dateThreadsRes;
@@ -3139,10 +3190,12 @@ function ThreadsPanel({
                     : last.media?.kind === "audio"
                       ? "[Voice]"
                       : "";
-            const existing = nextByKey.get(normalizedKey);
+            const threadId = `${kind}:${normalizedKey}`;
+            const existing = nextByKey.get(threadId);
             if (!existing || last.createdAtMs >= existing.at) {
-              nextByKey.set(normalizedKey, {
+              nextByKey.set(threadId, {
                 key: normalizedKey,
+                threadId,
                 chatKind: kind,
                 displayName: thread.peerDisplayName || nameByKey[normalizedKey] || displayNameForPeerKey(normalizedKey),
                 preview,
@@ -3204,7 +3257,7 @@ function ThreadsPanel({
           try {
             const chat = await api.listChat(session.sessionToken, row.chatKind, row.key);
             const messages = ((chat as { messages?: ChatMessage[] }).messages ?? []) as ChatMessage[];
-            const cursor = getChatReadCursor(row.chatKind, row.key);
+            const cursor = getChatReadCursor(cursorScope, row.chatKind, row.key);
             let unread = 0;
             for (const message of messages) {
               if (
@@ -3231,18 +3284,6 @@ function ThreadsPanel({
           }))
           .sort((a, b) => b.at - a.at);
         setRows((prev) => (threadRowsEqual(prev, nextWithUnread) ? prev : nextWithUnread));
-        const nextKinds = nextWithUnread.reduce<Record<string, "cruise" | "date">>((acc, row) => {
-          acc[row.key] = row.chatKind;
-          return acc;
-        }, {});
-        setThreadKindByPeerKey((prev) => {
-          const prevKeys = Object.keys(prev);
-          const nextKeys = Object.keys(nextKinds);
-          if (prevKeys.length === nextKeys.length && prevKeys.every((key) => prev[key] === nextKinds[key])) {
-            return prev;
-          }
-          return nextKinds;
-        });
         if (typeof onUnreadCountChange === "function") {
           onUnreadCountChange(unreadCounts.reduce((sum, count) => sum + count, 0));
         }
@@ -3267,33 +3308,36 @@ function ThreadsPanel({
 
   useEffect(() => {
     if (!openThreadRequest?.key) return;
-    setSelectedPeerKey(normalizePeerKey(openThreadRequest.key));
+    const normalized = normalizePeerKey(openThreadRequest.key);
+    const matching = rows.find(row => row.key === normalized);
+    setSelectedThreadId(matching?.threadId ?? `${defaultChatKind}:${normalized}`);
     if (typeof onThreadRequestConsumed === "function") onThreadRequestConsumed();
-  }, [onThreadRequestConsumed, openThreadRequest]);
+  }, [defaultChatKind, onThreadRequestConsumed, openThreadRequest, rows]);
 
   useEffect(() => {
     if (!selectedPeerKey) return;
-    if (deletedKeys.has(selectedPeerKey)) {
+    const deletedAt = deletedAtByKey[selectedPeerKey];
+    if (typeof deletedAt === "number" && (!activeRow || activeRow.at <= deletedAt)) {
       if (onCloseOverlay) {
         onCloseOverlay();
         return;
       }
-      setSelectedPeerKey(null);
+      setSelectedThreadId(null);
     }
-  }, [deletedKeys, onCloseOverlay, selectedPeerKey]);
+  }, [activeRow, deletedAtByKey, onCloseOverlay, selectedPeerKey]);
 
   useEffect(() => {
     const onTabSelect = (evt: Event): void => {
       const custom = evt as CustomEvent<{ tab?: TopTab }>;
       if (custom.detail?.tab !== "threads") return;
-      setSelectedPeerKey(null);
+      setSelectedThreadId(null);
     };
     window.addEventListener("rd:tab-select", onTabSelect as EventListener);
     return () => window.removeEventListener("rd:tab-select", onTabSelect as EventListener);
   }, []);
 
   useEffect(() => {
-    if (!selectedPeerKey) {
+    if (!selectedThreadId || !selectedPeerKey) {
       setMessages([]);
       return;
     }
@@ -3313,9 +3357,9 @@ function ThreadsPanel({
               maxIncoming = message.createdAtMs;
             }
           }
-          if (maxIncoming > 0) setChatReadCursor(selectedChatKind, selectedPeerKey, maxIncoming);
+          if (maxIncoming > 0) setChatReadCursor(cursorScope, selectedChatKind, selectedPeerKey, maxIncoming);
           setRows((prev) => {
-            const next = prev.map((row) => (row.key === selectedPeerKey ? { ...row, unreadCount: 0 } : row));
+            const next = prev.map((row) => (row.threadId === selectedThreadId ? { ...row, unreadCount: 0 } : row));
             return threadRowsEqual(prev, next) ? prev : next;
           });
           }
@@ -3334,7 +3378,7 @@ function ThreadsPanel({
       window.removeEventListener("rd:inbox-update",live);
       window.clearInterval(id);
     };
-  }, [api, selectedChatKind, selectedPeerKey, session.sessionToken, setLastError]);
+  }, [api, selectedChatKind, selectedPeerKey, selectedThreadId, session.sessionToken, setLastError]);
 
   const client: ChatApiClient = useMemo(
     () => ({
@@ -3362,25 +3406,34 @@ function ThreadsPanel({
   );
 
   function togglePinThread(key: string): void {
+    if (pinSavePending) {
+      setLastError("Pinned chats are still saving. Please wait and try again.");
+      return;
+    }
     const next = new Set(pinnedKeys);
     if (next.has(key)) next.delete(key);
     else {
       if (next.size >= limits(session).pins) { if (session.freePlus === false) openPlus("chats"); else setLastError(`You can pin up to ${limits(session).pins} chats.`); return; }
       next.add(key);
     }
-    void api.savePlusPreferences(session.sessionToken, { pinnedKeys: [...next] }).then(() => setPinnedKeys(next)).catch(e => setLastError(normalizeErrorMessage(e)));
+    setPinSavePending(true);
+    void api.savePlusPreferences(session.sessionToken, { pinnedKeys: [...next] })
+      .then(() => setPinnedKeys(next))
+      .catch(e => setLastError(normalizeErrorMessage(e)))
+      .finally(() => setPinSavePending(false));
   }
 
   function deleteSelectedThreads(): void {
     if (selectedKeys.size === 0) return;
     const toDelete = new Set(selectedKeys);
-    setDeletedKeys((prev) => {
-      const next = new Set(prev);
-      for (const key of toDelete) next.add(key);
+    setDeletedAtByKey((prev) => {
+      const next = { ...prev };
+      const deletedAt = Date.now();
+      for (const key of toDelete) next[key] = deletedAt;
       return next;
     });
     if (selectedPeerKey && toDelete.has(selectedPeerKey)) {
-      setSelectedPeerKey(null);
+      setSelectedThreadId(null);
     }
     setSelectedKeys(new Set());
     setSelectMode(false);
@@ -3389,12 +3442,13 @@ function ThreadsPanel({
   function deleteAllVisibleThreads(): void {
     if (visibleRows.length === 0) return;
     const toDelete = new Set(visibleRows.map((row) => row.key));
-    setDeletedKeys((prev) => {
-      const next = new Set(prev);
-      for (const key of toDelete) next.add(key);
+    setDeletedAtByKey((prev) => {
+      const next = { ...prev };
+      const deletedAt = Date.now();
+      for (const key of toDelete) next[key] = deletedAt;
       return next;
     });
-    setSelectedPeerKey(null);
+    setSelectedThreadId(null);
     setSelectedKeys(new Set());
     setSelectMode(false);
   }
@@ -3409,12 +3463,7 @@ function ThreadsPanel({
   </>;
 
   function openConversation(row: (typeof rows)[number]): void {
-    setSelectedPeerKey(row.key);
-    setChatReadCursor(row.chatKind, row.key, Date.now());
-    setRows((prev) => {
-      const next = prev.map((item) => item.key === row.key ? { ...item, unreadCount: 0 } : item);
-      return threadRowsEqual(prev, next) ? prev : next;
-    });
+    setSelectedThreadId(row.threadId);
   }
 
   if (selectedPeerKey) {
@@ -3431,7 +3480,7 @@ function ThreadsPanel({
         }}
       >
         <div className="rd-thread-header" style={{ position: "sticky", top: 0, zIndex: 46, background: "#17171b", borderBottom: "1px solid var(--line)", padding: "12px", display: "flex", alignItems: "center", gap: 12 }}>
-          <button className="rd-btn" aria-label="Back to conversations" onClick={() => setSelectedPeerKey(null)}><Icon name="back" /></button>
+          <button className="rd-btn" aria-label="Back to conversations" onClick={() => setSelectedThreadId(null)}><Icon name="back" /></button>
           <button type="button" className="rd-thread-avatar rd-thread-avatar-mini" aria-label={`View ${displayName}’s profile`}
             onClick={() => onOpenProfile({ key: selectedPeerKey, displayName, chatKind: selectedChatKind, onMessage: () => {}, onError: setLastError })}>
             <img src={activeRow?.avatarUrl ?? avatarForKey(selectedPeerKey)} alt="" />
@@ -3442,7 +3491,7 @@ function ThreadsPanel({
           <button type="button" className="rd-btn" onClick={() => setGroupView({ peerId: selectedPeerKey.slice(5) })}>Start group conversation</button>
         ) : null}
         {groupPanel}
-        <ChatWindow key={selectedPeerKey}
+        <ChatWindow key={selectedThreadId}
           reviewedPhotos={googlePlayEdition && session.userId ? { api, session } : undefined}
           readReceipts={hasPlus(session)}
           chatKind={selectedChatKind}
@@ -3460,13 +3509,13 @@ function ThreadsPanel({
     );
     const dialog = (
       <Sheet title={displayNameForIdentity(selectedPeerKey, peerLabel)} className="rd-thread-sheet"
-        onClose={onCloseOverlay ?? (() => setSelectedPeerKey(null))}>
+        onClose={onCloseOverlay ?? (() => setSelectedThreadId(null))}>
         {thread}
       </Sheet>
     );
     if (onCloseOverlay) return dialog;
     return (
-      <MessageWorkspace rows={visibleRows} current={selectedPeerKey} onSelect={setSelectedPeerKey}>
+      <MessageWorkspace rows={visibleRows} current={selectedThreadId ?? ""} onSelect={setSelectedThreadId}>
         {isMobile ? thread : dialog}
       </MessageWorkspace>
     );
@@ -3515,7 +3564,7 @@ function ThreadsPanel({
           const selected = selectMode && selectedKeys.has(row.key);
 
           return (
-            <div key={row.key} className="rd-thread-list-row" data-selected={selected}>
+            <div key={row.threadId} className="rd-thread-list-row" data-selected={selected}>
               <button type="button" className="rd-thread-avatar" aria-label={`View ${displayName}’s profile`}
                 onClick={() => onOpenProfile({ key: row.key, displayName, chatKind: row.chatKind, onMessage: () => openConversation(row), onError: setLastError })}>
                 <img src={row.avatarUrl ?? avatarForKey(row.key)} alt="" />
@@ -3536,7 +3585,7 @@ function ThreadsPanel({
                 <span>{row.preview}</span>
                 {row.unreadCount > 0 ? <span className="rd-thread-unread">{row.unreadCount > 99 ? "99+" : row.unreadCount}</span> : null}
               </button>
-              <button type="button" className="rd-thread-pin" data-pinned={pinnedKeys.has(row.key)}
+              <button type="button" className="rd-thread-pin" data-pinned={pinnedKeys.has(row.key)} disabled={pinSavePending}
                 onClick={() => togglePinThread(row.key)} aria-label={pinnedKeys.has(row.key) ? "Unpin thread" : "Pin thread"}>
                 {pinnedKeys.has(row.key) ? "📌" : "•"}
               </button>
@@ -3643,8 +3692,13 @@ function PublicPostings({
   const [adThreadLoading, setAdThreadLoading] = useState<boolean>(false);
   const [spotThreadMessages, setSpotThreadMessages] = useState<ReadonlyArray<ChatMessage>>([]);
   const [spotThreadLoading, setSpotThreadLoading] = useState<boolean>(false);
+  const spotThreadRequestRef = useRef(0);
   const [createPanelOpen, setCreatePanelOpen] = useState<boolean>(!compact);
   const [groupCreateOpen, setGroupCreateOpen] = useState(false);
+  const requestedGroupId = (() => {
+    const query = window.location.hash.split("?")[1] ?? "";
+    return new URLSearchParams(query).get("postingId");
+  })();
   useEffect(() => {
     if (!googlePlayEdition || !groupCreateOpen) return;
     let canceled = false;
@@ -3862,9 +3916,13 @@ function PublicPostings({
   }, [ads, isMobile, screen]);
 
   useEffect(() => {
-    if (isMobile || screen !== "groups") return;
-    setSelectedGroupId((prev) => (prev && events.some((item) => item.postingId === prev) ? prev : events[0]?.postingId ?? null));
-  }, [events, isMobile, screen]);
+    if (screen !== "groups") return;
+    setSelectedGroupId((prev) => {
+      if (requestedGroupId && events.some(item => item.postingId === requestedGroupId)) return requestedGroupId;
+      if (isMobile) return prev;
+      return prev && events.some((item) => item.postingId === prev) ? prev : events[0]?.postingId ?? null;
+    });
+  }, [events, isMobile, requestedGroupId, screen]);
 
   useEffect(() => {
     if (isMobile || screen !== "cruise") return;
@@ -4201,12 +4259,14 @@ function PublicPostings({
   }
 
   async function loadSpotThread(spotId: string): Promise<void> {
+    const requestId = ++spotThreadRequestRef.current;
     const threadKey = `spot:${spotId}`;
     try {
       const res = await api.listChat(session.sessionToken, "cruise", threadKey);
+      if (requestId !== spotThreadRequestRef.current) return;
       const list = Array.isArray((res as { messages?: unknown }).messages) ? ((res as { messages: ChatMessage[] }).messages ?? []) : [];
       setSpotThreadMessages([...list].sort((a, b) => a.createdAtMs - b.createdAtMs));
-      if(!document.hidden) void api.markChatRead(session.sessionToken, "cruise", threadKey).catch(() => {});
+      if(!document.hidden && requestId === spotThreadRequestRef.current) void api.markChatRead(session.sessionToken, "cruise", threadKey).catch(() => {});
     } catch (e) {
       setLastError(normalizeErrorMessage(e));
     }
@@ -4297,6 +4357,8 @@ function PublicPostings({
     if (!selectedSpotId || screen !== "cruise") return;
     let cancelled = false;
     let timer: number | null = null;
+    spotThreadRequestRef.current++;
+    setSpotThreadMessages([]);
     setSpotThreadLoading(true);
 
     const poll = async (): Promise<void> => {
@@ -4312,6 +4374,7 @@ function PublicPostings({
     void poll();
     return () => {
       cancelled = true;
+      spotThreadRequestRef.current++;
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [screen, selectedSpotId]);
@@ -4717,10 +4780,8 @@ function PublicPostings({
           ) : (
             <div style={{ display: "grid", gap: 10 }}>
               {spots.map((spot) => (
-                <button
+                <div
                   key={spot.spotId}
-                  type="button"
-                  onClick={() => setSelectedSpotId(spot.spotId)}
                   style={{
                     border: "1px solid rgba(255,58,77,0.35)",
                     background: "rgba(0,0,0,0.5)",
@@ -4729,35 +4790,27 @@ function PublicPostings({
                     gap: 0,
                     textAlign: "left",
                     color: "#fff",
-                    cursor: "pointer",
                     width: "100%",
                     padding: 0
                   }}
                 >
-                  <div style={{ position: "relative", width: "100%", aspectRatio: "16 / 6" }}>
-                    <img
-                      src={spot.photoMediaId ? (mediaUrlById[spot.photoMediaId] ?? avatarForKey(spot.spotId)) : avatarForKey(spot.spotId)}
-                      alt="Cruising spot"
-                      style={{ width: "100%", height: "100%", borderRadius: 0, objectFit: "cover", border: "none" }}
-                    />
-                  </div>
-                  <div style={{ padding: "10px 12px", display: "grid", gap: 8 }}>
-                    <div style={{ fontWeight: 700 }}>{spot.name}</div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      <span style={{ color: "#9fb6bf", fontSize: 12 }}>Check-ins: {spot.checkInCount ?? 0}</span>
-                      <button
-                        type="button"
-                        style={buttonSecondary(false)}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void checkInSpot(spot.spotId);
-                        }}
-                      >
-                        CHECK IN
-                      </button>
+                  <button type="button" onClick={() => setSelectedSpotId(spot.spotId)} style={{ border: 0, background: "transparent", color: "#fff", cursor: "pointer", width: "100%", padding: 0, textAlign: "left" }}>
+                    <div style={{ position: "relative", width: "100%", aspectRatio: "16 / 6" }}>
+                      <img
+                        src={spot.photoMediaId ? (mediaUrlById[spot.photoMediaId] ?? avatarForKey(spot.spotId)) : avatarForKey(spot.spotId)}
+                        alt="Cruising spot"
+                        style={{ width: "100%", height: "100%", borderRadius: 0, objectFit: "cover", border: "none" }}
+                      />
                     </div>
+                    <div style={{ padding: "10px 12px" }}>
+                      <div style={{ fontWeight: 700 }}>{spot.name}</div>
+                      <span style={{ color: "#9fb6bf", fontSize: 12 }}>Check-ins: {spot.checkInCount ?? 0}</span>
+                    </div>
+                  </button>
+                  <div style={{ padding: "0 12px 10px", display: "flex", justifyContent: "flex-start" }}>
+                    <button type="button" style={buttonSecondary(false)} onClick={() => void checkInSpot(spot.spotId)}>CHECK IN</button>
                   </div>
-                </button>
+                </div>
               ))}
             </div>
           )}
@@ -5668,7 +5721,7 @@ function toProfileDraft(profile: UserProfile): ProfileDraft {
 function splitProfileBio(rawBio: string): Readonly<{ bio: string; lookingForMore: string }> {
   const normalized = rawBio.replace(/\r\n/g, "\n").trim();
   const marker = "Looking For More:";
-  const markerPattern = /Looking For More:\s*/g;
+  const markerPattern = /^Looking For More:\s*/gm;
   const matches = Array.from(normalized.matchAll(markerPattern));
   if (matches.length === 0) {
     return { bio: normalized, lookingForMore: "" };
@@ -5687,7 +5740,7 @@ function buildProfileBio(bio: string, lookingForMore: string): string {
   const baseBio = parsedExisting.bio.trim();
   const looking = lookingForMore.trim();
   if (!looking) return baseBio;
-  if (!baseBio) return `${looking}`;
+  if (!baseBio) return `Looking For More: ${looking}`;
   return `${baseBio}\n\nLooking For More: ${looking}`;
 }
 
@@ -6366,6 +6419,7 @@ function SettingsPanel({
   }
 
   async function moderateSpot(spotId: string, action: "approve" | "reject" | "delete"): Promise<void> {
+    if (action === "delete" && !window.confirm(`Delete cruising spot ${spotId}? This cannot be undone.`)) return;
     const reason = action === "delete" ? undefined : (window.prompt(`${action === "approve" ? "Approval" : "Rejection"} reason (optional):`, "") ?? "");
     setAdminBusy(true);
     try {
@@ -6384,6 +6438,7 @@ function SettingsPanel({
   }
 
   async function moderatePosting(postingId: string, action: "approve" | "reject" | "delete"): Promise<void> {
+    if (action === "delete" && !window.confirm(`Delete posting ${postingId}? This cannot be undone.`)) return;
     const reason = action === "delete" ? undefined : (window.prompt(`${action === "approve" ? "Approval" : "Rejection"} reason (optional):`, "") ?? "");
     setAdminBusy(true);
     try {
@@ -6402,6 +6457,7 @@ function SettingsPanel({
   }
 
   async function moderateSubmission(submissionId: string, action: "approve" | "reject" | "delete"): Promise<void> {
+    if (action === "delete" && !window.confirm(`Delete submission ${submissionId}? This cannot be undone.`)) return;
     const reason = action === "delete" ? undefined : (window.prompt(`${action === "approve" ? "Approval" : "Rejection"} reason (optional):`, "") ?? "");
     setAdminBusy(true);
     try {
@@ -6657,6 +6713,10 @@ function SettingsPanel({
   }
 
   function adminCancelUserPlacement(): void {
+    if (adminPendingUserPlacement?.createdUserId) {
+      setAdminStatus(`Account ${adminPendingUserPlacement.createdUserId} already exists. Keep this panel open to retry profile setup.`);
+      return;
+    }
     setAdminPendingUserPlacement(null);
     setAdminStatus("User creation cancelled.");
   }
@@ -6995,6 +7055,10 @@ function SettingsPanel({
                 <div style={{ color: "#b9bec9", fontSize: 13 }}>
                   Drag the marker to position the user, then confirm placement.
                 </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+                  <label className="rd-field"><span>Latitude</span><input className="rd-input" type="number" step="0.000001" value={adminPendingUserPlacement.position.lat} onChange={(event) => adminUpdatePendingUserPosition({ lat: Number(event.target.value), lng: adminPendingUserPlacement.position.lng })} /></label>
+                  <label className="rd-field"><span>Longitude</span><input className="rd-input" type="number" step="0.000001" value={adminPendingUserPlacement.position.lng} onChange={(event) => adminUpdatePendingUserPosition({ lat: adminPendingUserPlacement.position.lat, lng: Number(event.target.value) })} /></label>
+                </div>
                 <div style={{ height: 400, border: "1px solid #444", borderRadius: 4, overflow: "hidden" }}>
                   <MapView
                     initialView={{
@@ -7027,7 +7091,7 @@ function SettingsPanel({
                     disabled={adminBusy}
                     onClick={() => void adminCancelUserPlacement()}
                   >
-                    CANCEL
+                    {adminPendingUserPlacement.createdUserId ? "KEEP ACCOUNT & RETRY PROFILE" : "CANCEL"}
                   </button>
                 </div>
               </div>

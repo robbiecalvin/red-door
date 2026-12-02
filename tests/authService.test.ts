@@ -122,7 +122,7 @@ describe("authService", () => {
       message: "Email verification required before login.",
       context: { email: "user@example.com", phoneE164: "+15555551234" }
     });
-    expect(sent.length).toBeGreaterThanOrEqual(1);
+    expect(sent).toHaveLength(1);
   });
 
   it("Given an issued code When verifyEmail is called with a valid code Then it verifies and returns JWT + session", () => {
@@ -921,6 +921,7 @@ describe("authService", () => {
     expect(login.ok).toBe(true);
     if (!login.ok) throw new Error("unreachable");
     expect(login.value.user.email).toBe("autoverify@example.com");
+    expect(svc.snapshotState().users.find(user => user.email === "autoverify@example.com")?.emailVerified).toBe(true);
   });
 
   it("Given a configured admin email with a stored non-admin role When login is called Then requires fresh email verification", () => {
@@ -965,6 +966,32 @@ describe("authService", () => {
     const verified = svc.verifyEmail("promote@example.com", "123456");
     if (!verified.ok) throw new Error(verified.error.message);
     expect(verified.value.session.role).toBe("admin");
+  });
+
+  it("Given a session issued before administrator promotion When verification succeeds Then the old session is revoked", () => {
+    const service = createAuthService({
+      jwtSecret: "test_secret",
+      initialState: { users: [], sessions: [] },
+      adminEmails: ["promote-session@example.com"],
+      verificationCodeGenerator: () => "123456",
+      onVerificationCodeIssued: () => undefined
+    });
+    const registered = service.register("promote-session@example.com", "StrongPass1!", "+15555551234");
+    expect(registered.ok).toBe(true);
+    const snapshot = service.snapshotState();
+    const user = snapshot.users[0];
+    service.replaceState({
+      users: snapshot.users,
+      sessions: [{
+        sessionToken: "pre-promotion-session", userType: "registered", tier: "free", role: "user", mode: "cruise",
+        userId: user.id, ageVerified: false, hybridOptIn: false, expiresAtMs: Date.now() + 60_000
+      }]
+    });
+    const verified = service.verifyEmail("promote-session@example.com", "123456");
+    expect(verified.ok).toBe(true);
+    if (!verified.ok) throw new Error("unreachable");
+    expect(verified.value.session.role).toBe("admin");
+    expect(service.getSession("pre-promotion-session")).toMatchObject({ ok: false, error: { code: "INVALID_SESSION" } });
   });
 
   it("Given a persisted user store with malformed user entries When service loads Then malformed entries are ignored", () => {

@@ -52,6 +52,10 @@ export function MediaReview({ baseUrl, token, admin }: { baseUrl: string; token:
     setPreview(undefined);
   }, []);
   useEffect(() => () => {
+    // Invalidate an in-flight preview before unmount. If the response resolves
+    // after cleanup, loadPreview will revoke its late object URL instead of
+    // retaining it in a detached panel.
+    previewRequest.current += 1;
     if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
     previewUrl.current = undefined;
   }, []);

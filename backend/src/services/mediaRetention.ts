@@ -13,12 +13,15 @@ export type RetainedMedia = {
   hold?: { reason: string; at: number; reviewerId?: string };
   holdReleasedAt?: number;
   purgeStartedAt?: number;
+  nextPurgeAttemptAt?: number;
+  purgeAttempts?: number;
   purgedAt?: number;
 };
 
 export function isMediaDue(row: RetainedMedia, now: number, referenced: boolean, lastReportAt?: number): boolean {
   if (row.purgedAt !== undefined || row.hold ||
       (lastReportAt !== undefined && lastReportAt > (row.holdReleasedAt ?? -1))) return false;
+  if (row.nextPurgeAttemptAt !== undefined && row.nextPurgeAttemptAt > now) return false;
   if (row.purgeStartedAt !== undefined) return true;
   const days = row.status === "uploading" ? MEDIA_RETENTION.incompleteDays :
     row.status === "pending" ? MEDIA_RETENTION.pendingDays :

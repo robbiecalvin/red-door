@@ -3,7 +3,7 @@ import { backroomLaunch } from "../../../shared/backroomLaunch";
 
 declare const __BACKROOM_EDITORIAL__: { slug: string; title: string; synopsis: string; alt: string }[];
 const editorialArticles = typeof __BACKROOM_EDITORIAL__ === "undefined" ? [] : __BACKROOM_EDITORIAL__;
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { Article } from "../../../shared/backroom";
 import type { apiClient, Session } from "./api";
 
@@ -18,17 +18,30 @@ const fields = [
 export function Backroom({ api, session }: Props) {
   const [articles, setArticles] = useState<Article[] | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [editorError, setEditorError] = useState("");
   const [draft, setDraft] = useState(empty);
   const [notice, setNotice] = useState("");
   const [working, setWorking] = useState(false);
   const [slug, setSlug] = useState(() => window.location.hash.slice(1));
   const token = session?.sessionToken;
+  const activeTokenRef = useRef(token);
+  activeTokenRef.current = token;
   function reload() {
+    const requestToken = token;
     return Promise.all([
       api.memberRequest<Article[]>("", "/backroom/articles").then(setArticles),
-      token && session?.userId && session.ageVerified
-        ? api.memberRequest<Editor>(token, "/backroom/editor").then(setEditor, () => setEditor(null))
-        : Promise.resolve(setEditor(null))
+      requestToken && session?.userId && session.ageVerified
+        ? api.memberRequest<Editor>(requestToken, "/backroom/editor").then(value => {
+            if (activeTokenRef.current === requestToken) { setEditor(value); setEditorError(""); }
+          }, failure => {
+            if (activeTokenRef.current === requestToken) {
+              setEditor(null);
+              setEditorError((failure as { message?: string }).message ?? "Couldn’t load the editorial desk.");
+            }
+          })
+        : Promise.resolve().then(() => {
+            if (activeTokenRef.current === requestToken) setEditor(null);
+          })
     ]);
   }
   useEffect(() => { void reload().catch(() => setNotice("Couldn’t load The Backroom.")); }, [api, token, session?.ageVerified]);
@@ -86,6 +99,7 @@ export function Backroom({ api, session }: Props) {
     </article> : articles?.length ? articles.map(item => <article className="rd-card rd-settings-body" key={item.slug}>
       <h2><a href={`#${item.slug}`}>{item.title}</a></h2><p>{item.synopsis}</p>
     </article>) : null}
+    {editorError ? <section className="rd-card rd-settings-body"><p role="alert" className="rd-error">{editorError}</p><button type="button" className="rd-btn" onClick={() => void reload()}>Retry editorial desk</button></section> : null}
     {editor ? <section className="rd-card rd-settings-body">
       <h2>{editor.admin ? "Editorial desk" : "Contribute an article"}</h2>
       {editor.articles.map(item => <details key={item.slug}>

@@ -59,6 +59,7 @@ export function PwaProvider({children}:{children:React.ReactNode}) {
     const cleanup = () => {
       clearTimeout(timer);
       worker.removeEventListener('statechange', stateChanged);
+      pendingReload.current = null;
       cancelReload.current = null;
     };
     const reload = () => {
@@ -70,9 +71,15 @@ export function PwaProvider({children}:{children:React.ReactNode}) {
         setUpdating(false);
       }
     };
-    // Old workers and some browsers may never report activation. The user has
-    // already requested a reload, so don't leave them on a stale page.
-    const timer = setTimeout(reload, 10000);
+    // Old workers and some browsers may never report activation. Restore the
+    // control and explain the timeout instead of reloading into an unverified
+    // worker state.
+    const timer = setTimeout(() => {
+      if (!cancelReload.current) return;
+      cleanup();
+      setUpdating(false);
+      setError('The update could not activate yet. Keep using this version and try again when you are online.');
+    }, 10000);
     cancelReload.current = cleanup;
     pendingReload.current = reload;
     worker.addEventListener('statechange', stateChanged);

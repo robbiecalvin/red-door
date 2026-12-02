@@ -30,12 +30,12 @@ Retain delivered messages for 120 days from sending, consistent with the new pri
 
 | Operation | Route |
 |---|---|
-| List inbox threads, sent, archived, or requests | `GET /inbox/threads?folder=…&cursor=…` |
-| Read one thread and its paginated messages | `GET /inbox/threads/:id` |
-| Start a thread or send a first-message request | `POST /inbox/threads` |
-| Reply in an existing thread | `POST /inbox/threads/:id/messages` |
-| Mark read, archive, hide, or respond to a request | `PATCH /inbox/threads/:id/participant` |
-| List, save, or discard drafts | `GET /inbox/drafts`, `PUT /inbox/drafts/:id`, `DELETE /inbox/drafts/:id` |
+| List inbox threads, sent, archived, or requests | `GET /private-inbox/threads?folder=…&cursor=…` |
+| Read one thread and its paginated messages | `GET /private-inbox/threads/:id` |
+| Start a thread or send a first-message request | `POST /private-inbox/threads` |
+| Reply in an existing thread | `POST /private-inbox/threads/:id/messages` |
+| Mark read, archive, hide, or respond to a request | `PATCH /private-inbox/threads/:id` |
+| List, save, or discard drafts | `GET /private-inbox/drafts`, `PUT /private-inbox/drafts/:id`, `DELETE /private-inbox/drafts/:id` |
 
 Authenticate every route, enforce participant access by default, and return private, non-cacheable responses. Use the realtime gateway only to signal a refresh or updated unread count. Delivery and history are available over HTTP when realtime is disconnected.
 
@@ -48,4 +48,4 @@ Authenticate every route, enforce participant access by default, and return priv
 
 ## Initial implementation
 
-The initial web implementation includes the toolbar entry, profile compose link, folders, first-message drafts, requests and preferences, participant-scoped conversation access, and 120-day retention. It uses the existing transactional community repository, backed by PostgreSQL in production. The draft’s dedicated tables, saved reply drafts, and background unread notifications are follow-up work. The release has not been deployed.
+The initial web implementation includes the toolbar entry, profile compose link, folders, first-message drafts, requests and preferences, participant-scoped conversation access, and 120-day retention. Its current routes are under `/private-inbox/*` and it uses the existing transactional community repository, backed by PostgreSQL in production. Dedicated inbox tables, bounded batch cleanup and background unread notifications remain a Phase 05 follow-up. The release has not been deployed.

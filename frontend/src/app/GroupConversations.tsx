@@ -24,7 +24,8 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
   const [reason, setReason] = useState("");
   const [reportSent, setReportSent] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [historyError, setHistoryError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [revision, setRevision] = useState(0);
   const group = groups.find(item => item.id === selected);
   const groupRoute = `${route}/${encodeURIComponent(selected)}`;
@@ -48,7 +49,7 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
         const { messages } = await api.memberRequest<{ messages: Message[] }>(session.sessionToken, `${groupRoute}/messages`);
         if (!live) return;
         setMessages(messages);
-        setError("");
+        setHistoryError("");
         const through = messages[messages.length - 1]?.createdAtMs ?? 0;
         if (through > readThrough && !document.hidden) {
           try {
@@ -60,7 +61,7 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
         }
       } catch (error) {
         if (live) {
-          setError((error as Error).message || "Unable to load group conversations.");
+          setHistoryError((error as Error).message || "Unable to load group conversations.");
         }
       } finally {
         if (live) timer = window.setTimeout(() => void refresh(), 3000);
@@ -72,9 +73,9 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
-    setError("");
+    setActionError("");
     try { await action(); }
-    catch (error) { setError((error as Error).message || "Unable to update the conversation."); }
+    catch (error) { setActionError((error as Error).message || "Unable to update the conversation."); }
     finally { setBusy(false); setRevision(value => value + 1); }
   }
 
@@ -101,7 +102,8 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
 
       {groups.length ? <div className="rd-row" aria-label="Conversations">{groups.map(row =>
         <button type="button" className="rd-btn" key={row.id} aria-pressed={row.id === selected} onClick={() => {
-          setMessages([]); setDraft(""); setError(""); setReporting(""); setReportSent(false); setSelected(row.id);
+          if (row.id === selected) return;
+          setMessages([]); setDraft(""); setActionError(""); setHistoryError(""); setReporting(""); setReportSent(false); setSelected(row.id);
         }}>
           {row.members.map(label).join(", ")}{row.unread ? ` · ${row.unread} unread` : ""}
           {row.accepted.length < row.members.length ? " · Invitation" : ""}
@@ -147,7 +149,11 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
         <form onSubmit={event => {
           event.preventDefault();
           if (!draft.trim()) return;
-          void run(async () => { await api.memberRequest(session.sessionToken, `${groupRoute}/messages`, { text: draft }); setDraft(""); });
+          void run(async () => {
+            const submitted = draft;
+            await api.memberRequest(session.sessionToken, `${groupRoute}/messages`, { text: submitted });
+            setDraft(current => current === submitted ? "" : current);
+          });
         }}>
           <label className="rd-field"><span>Message the group</span>
             <textarea className="rd-input" maxLength={1000} value={draft} onChange={event => setDraft(event.target.value)} />
@@ -155,7 +161,8 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
           <button className="rd-btn primary" disabled={!draft.trim() || busy}>Send message</button>
         </form>
       </> : null}
-      {error ? <p role="alert">{error}</p> : null}
+      {historyError ? <p role="alert">{historyError}</p> : null}
+      {actionError ? <p role="alert">{actionError}</p> : null}
     </div>
   </Sheet>;
 }

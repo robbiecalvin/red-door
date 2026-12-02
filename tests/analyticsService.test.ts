@@ -48,6 +48,15 @@ describe("Privacy-conscious baseline metrics", () => {
     now += 35 * DAY; expect(restored.summary().daily).toHaveLength(0); expect(JSON.parse(fs.readFileSync(filePath,"utf8")).participants).toEqual({});
     fs.rmSync(dir, { recursive: true });
   });
+  it("Given a consented account returning after retention cleanup When activity is recorded Then it is re-enrolled for the current day", () => {
+    let now = Date.parse("2026-10-01T12:00:00Z");
+    const svc = createAnalyticsService({ secret: "test", nowMs: () => now });
+    svc.registration("returning", "free", true);
+    now += 36 * DAY;
+    expect(svc.summary().cohorts.find(c => c.cohort === "free")?.participants).toBe(0);
+    svc.activity("returning", "free", Date.parse("2026-10-01T12:00:00Z"));
+    expect(svc.summary().daily.find(day => day.day === "2026-11-06")?.activeParticipants).toBe(1);
+  });
   it("Given collection disabled When operations occur Then records nothing", () => {
     const svc = createAnalyticsService({ secret: "test", enabled: false }); svc.registration("a", "free", true); svc.message("a", "b"); svc.billing("checkout_started", "checkout"); expect(svc.summary().totals).toEqual({}); expect(svc.summary().enabled).toBe(false);
   });

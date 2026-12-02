@@ -82,6 +82,24 @@ describe("Phase 09 browser-local demo contract", () => {
     await expect(api.login("banned-user@example.invalid", "Strong-Test123!")).resolves.toMatchObject({ session: { userId: user.userId } });
   });
 
+  it("derives local Plus access from the account and expires saved sessions", async () => {
+    const { apiClient } = loadApi();
+    const api = apiClient("__local__");
+    const session = await registered(api, "free-tier@example.invalid", "Free Tier");
+    expect(session.freePlus).toBe(false);
+    await expect(api.getPlus(session.sessionToken)).resolves.toMatchObject({ active: false, limits: { favorites: 20, pins: 3 } });
+
+    const raw = JSON.parse(localStorage.getItem("reddoor_local_state_v1")!);
+    raw.sessionsByToken[session.sessionToken].expiresAtMs = Date.now() - 1;
+    localStorage.setItem("reddoor_local_state_v1", JSON.stringify(raw));
+    const auth = JSON.parse(localStorage.getItem("reddoor_local_auth_state_v1")!);
+    auth.sessionsByToken[session.sessionToken].expiresAtMs = Date.now() - 1;
+    localStorage.setItem("reddoor_local_auth_state_v1", JSON.stringify(auth));
+    sessionStorage.setItem("reddoor_local_auth_state_v1", JSON.stringify(auth));
+    const refreshed = loadApi().apiClient("__local__");
+    await expect(refreshed.getSession(session.sessionToken)).rejects.toMatchObject({ code: "SESSION_NOT_FOUND" });
+  });
+
   it("hides rejected demo public postings and submissions", async () => {
     const { apiClient } = loadApi();
     const api = apiClient("__local__");
@@ -115,6 +133,30 @@ describe("Phase 09 browser-local demo contract", () => {
       code: "INVALID_INPUT", message: "Enter your name using 2-80 characters."
     });
     await expect(api.requestEarlyAccessSignup("Demo Member", "demo@example.invalid")).resolves.toEqual({ accepted: true });
+  });
+
+  it("migrates a legacy plaintext demo password on the first successful login", async () => {
+    const { apiClient } = loadApi();
+    const api = apiClient("__local__");
+    await api.register("legacy-demo@example.invalid", "Strong-Test123!", "+15555551234", profile("Legacy Demo"));
+    const stateKey = "reddoor_local_state_v1";
+    const authKey = "reddoor_local_auth_state_v1";
+    const state = JSON.parse(localStorage.getItem(stateKey)!);
+    const auth = JSON.parse(localStorage.getItem(authKey)!);
+    const userId = auth.userIdByEmail["legacy-demo@example.invalid"] as string;
+    const legacy = { ...auth.usersById[userId], password: "Legacy-Plaintext123!", passwordHash: "legacy-hash" };
+    state.usersById[userId] = legacy;
+    auth.usersById[userId] = legacy;
+    localStorage.setItem(stateKey, JSON.stringify(state));
+    localStorage.setItem(authKey, JSON.stringify(auth));
+    sessionStorage.setItem(authKey, JSON.stringify(auth));
+
+    const refreshed = loadApi().apiClient("__local__");
+    await expect(refreshed.login("legacy-demo@example.invalid", "Legacy-Plaintext123!")).resolves.toMatchObject({ session: { userId } });
+    for (const raw of [localStorage.getItem(stateKey), localStorage.getItem(authKey), sessionStorage.getItem(authKey)]) {
+      expect(raw).not.toContain("Legacy-Plaintext123!");
+      expect(raw).not.toMatch(/"password"\s*:/);
+    }
   });
 
   it("rejects stale tab writes without overwriting newer durable state, then permits a retry", async () => {

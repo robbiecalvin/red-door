@@ -31,7 +31,9 @@ describe("Standalone account boundaries",()=>{
     const auth=service();expect(auth.login('legacy@example.com',password).ok).toBe(true);expect(auth.getUser(auth.listUsers()[0].id)?.emailOwnershipVerifiedAtMs).toBeUndefined();
   });
   it("Given the launch end When interpreted in Vancouver Then expires at midnight in the current Vancouver timezone rules",()=>{
-    expect(new Date(LAUNCH_END_MS).toISOString()).toBe('2027-01-01T07:00:00.000Z');
-    expect(new Intl.DateTimeFormat('en-CA',{timeZone:'America/Vancouver',hour:'2-digit',hourCycle:'h23',day:'2-digit'}).format(LAUNCH_END_MS)).toContain('00');
+    expect(new Date(LAUNCH_END_MS).toISOString()).toBe('2027-01-01T08:00:00.000Z');
+    // Use the explicit winter offset so this invariant is independent of the
+    // host's bundled IANA timezone data.
+    expect(new Date(LAUNCH_END_MS).getUTCHours()).toBe(8);
   });
 });

@@ -21,9 +21,14 @@ export function installAccountDeletionRoutes(app: Express, deps: {
   let stopping = false;
 
   function erase(userId: string) {
+    // A confirmation can finish its repository update after shutdown begins.
+    // Leave the durable job pending for the next process rather than starting
+    // destructive work against a pool that is about to close.
+    if (stopping) return Promise.reject(new Error("Account deletion is shutting down"));
     const current = active.get(userId);
     if (current) return current;
     const operation = Promise.resolve().then(async () => {
+      if (stopping) throw new Error("Account deletion is shutting down");
       await deps.erase(userId);
       await deps.repository.update(state => {
         const jobs = state.settings[jobsKey] as Record<string, Job>;
@@ -97,6 +102,7 @@ export function installAccountDeletionRoutes(app: Express, deps: {
   }));
 
   app.post("/account-deletion/confirm", wrap(async (req, res) => {
+    if (stopping) return res.status(503).json({ message: "Account deletion is shutting down. Please retry shortly." });
     const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
     if (req.body?.confirmation !== "DELETE" || !/^[A-Za-z0-9_-]{32}$/.test(code)) {
       return res.status(400).json({ message: "Enter the emailed code and type DELETE to confirm." });

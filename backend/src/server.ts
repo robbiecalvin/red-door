@@ -18,7 +18,7 @@ import { registrationPolicy } from "./services/registrationPolicy";
 import { createGoogleSignIn } from "./services/googleSignIn";
 import { installGrowthRoutes } from "./routes/growthRoutes";
 import { createReferralLedger } from "./services/referralLedger";
-import { DEFAULT_PRIORITY_RADIUS_KM, FOUNDER_PRICE_CENTS, PRIORITY_ACTIVITY_MS, isPriorityInvitation, REFERRAL_INTRO_CENTS, REFERRAL_RENEWAL_CENTS, threeMonthsAfter, withinPriorityRadius } from "../../shared/membership";
+import { DEFAULT_PRIORITY_RADIUS_KM, FOUNDER_PRICE_CENTS, PRIORITY_ACTIVITY_MS, REFERRAL_INTRO_CENTS, REFERRAL_RENEWAL_CENTS, threeMonthsAfter, withinPriorityRadius } from "../../shared/membership";
 import { installLiveRoutes } from "./routes/liveRoutes";
 import { installGroupDmRoutes } from "./routes/groupDmRoutes";
 import { installLaunchReadiness } from "./services/launchReadiness";
@@ -158,8 +158,7 @@ function getSessionToken(req: Request): string | null {
 
 function parseAdminEmails(raw: string | undefined): ReadonlyArray<string> {
   const fromEnv = typeof raw === "string" ? raw.split(",").map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0) : [];
-  const merged = new Set<string>([...fromEnv, "admin@robbiecalvin.com"]);
-  return Array.from(merged.values());
+  return Array.from(new Set(fromEnv).values());
 }
 
 function getModeFromBody(req: Request): Mode | null {
@@ -185,12 +184,12 @@ function absolutizeStorageUrl(req: Request, url: string): string {
 type AllowedOrigins = Readonly<{
   exact: ReadonlySet<string>;
   allowAny: boolean;
-  wildcardSuffixes: ReadonlyArray<string>;
+  wildcardSuffixes: ReadonlyArray<{ protocol: string; suffix: string }>;
 }>;
 
 function parseAllowedOrigins(raw: string): AllowedOrigins {
   const exact = new Set<string>();
-  const wildcardSuffixes: string[] = [];
+  const wildcardSuffixes: Array<{ protocol: string; suffix: string }> = [];
   let allowAny = false;
   const values = raw
     .split(",")
@@ -204,9 +203,10 @@ function parseAllowedOrigins(raw: string): AllowedOrigins {
     const protoSplit = value.indexOf("://");
     const wildcardIndex = value.indexOf("*.");
     if (protoSplit > 0 && wildcardIndex === protoSplit + 3) {
+      const protocol = value.slice(0, protoSplit).trim().toLowerCase();
       const suffix = value.slice(wildcardIndex + 1).trim().toLowerCase();
-      if (suffix.length > 2 && suffix.startsWith(".")) {
-        wildcardSuffixes.push(suffix);
+      if ((protocol === "http" || protocol === "https") && suffix.length > 2 && suffix.startsWith(".")) {
+        wildcardSuffixes.push({ protocol, suffix });
         continue;
       }
     }
@@ -225,8 +225,9 @@ function isOriginAllowed(origin: string, allowed: AllowedOrigins): boolean {
     return false;
   }
   if (!host) return false;
-  for (const suffix of allowed.wildcardSuffixes) {
-    if (host.endsWith(suffix) && host !== suffix.slice(1)) {
+  const protocol = new URL(origin).protocol.replace(/:$/, "").toLowerCase();
+  for (const wildcard of allowed.wildcardSuffixes) {
+    if (protocol === wildcard.protocol && host.endsWith(wildcard.suffix) && host !== wildcard.suffix.slice(1)) {
       return true;
     }
   }
@@ -414,6 +415,28 @@ async function main(): Promise<void> {
   const promotedProfilesService = createPromotedProfilesService();
   const earlyAccessService = createEarlyAccessService();
   const earlyAccessWebhook = createEarlyAccessWebhook(process.env.GOOGLE_SHEETS_WEBHOOK_URL);
+  let earlyAccessRetryRunning: Promise<void> | null = null;
+  const drainEarlyAccessWebhooks = async (): Promise<void> => {
+    if (!earlyAccessWebhook.isEnabled() || earlyAccessRetryRunning) return earlyAccessRetryRunning ?? Promise.resolve();
+    const run = (async () => {
+      const pending = await earlyAccessService.claimPendingNotifications(Date.now(), 20);
+      for (const signup of pending) {
+        try {
+          await earlyAccessWebhook.notifySignup(signup);
+          await earlyAccessService.completeNotification(signup.email, true, Date.now());
+        } catch {
+          await earlyAccessService.completeNotification(signup.email, false, Date.now()).catch(() => {});
+          console.error("[Badehaus X] Failed to sync an early-access signup to Google Sheets; it will be retried.");
+        }
+      }
+    })();
+    earlyAccessRetryRunning = run.finally(() => { earlyAccessRetryRunning = null; });
+    await earlyAccessRetryRunning;
+  };
+  const earlyAccessRetryTimer = earlyAccessWebhook.isEnabled()
+    ? setInterval(() => { void drainEarlyAccessWebhooks().catch(() => console.error("[Badehaus X] Early-access webhook retry was unavailable.")); }, 60_000).unref()
+    : null;
+  void drainEarlyAccessWebhooks().catch(() => console.error("[Badehaus X] Early-access webhook delivery was unavailable."));
 
   const postgresSettings = resolvePostgresSettingsFromEnv();
   if (requireDatabase && !postgresSettings) {
@@ -525,7 +548,14 @@ async function main(): Promise<void> {
     repo: mediaRepo,
     profileRepo,
     storage: mediaStorage,
-    bucket: s3Bucket || "local-dev-bucket"
+    bucket: s3Bucket || "local-dev-bucket",
+    targetEntitlements(userId) {
+      const user = authService.getUser(userId);
+      return user ? {
+        userType: user.userType, userId: user.id, ageVerified: user.ageVerified,
+        tier: user.tier, plusExpiresAtMs: user.plusExpiresAtMs, role: user.role
+      } : undefined;
+    }
   });
 
   const communityRepository = await createCommunityRepository(postgresPool);
@@ -554,9 +584,20 @@ async function main(): Promise<void> {
   securedGuests=new Map(Object.entries(await communityRepository.setting<Record<string,number>>("securedGuests",()=>({}))).filter(([,expires])=>expires>Date.now()));
   persistGuests=()=>{for(const [id,expires] of securedGuests)if(expires<=Date.now())securedGuests.delete(id);const snapshot=Object.fromEntries(securedGuests);guestPersistQueue=communityRepository.update(s=>{s.settings.securedGuests=snapshot;}).then(()=>{guestPersistError=null;}).catch(e=>{guestPersistError=e;});};
   const initialSafety=await communityRepository.safety();
-  let safetyPersistence:Promise<unknown>=Promise.resolve(),safetyPersistenceError:unknown=null;
-  const blockService=createBlockService({initialBlocks:initialSafety.blocks,onStateChanged:blocks=>{safetyPersistence=communityRepository.update(s=>{s.blocks=blocks;}).then(()=>{safetyPersistenceError=null;}).catch(e=>{safetyPersistenceError=e;});}});
-  const reportService=createReportService({initialReports:initialSafety.reports,onStateChanged:reports=>{safetyPersistence=communityRepository.update(s=>{s.reports=reports;}).then(()=>{safetyPersistenceError=null;}).catch(e=>{safetyPersistenceError=e;});}});
+  let blockPersistence:Promise<unknown>=Promise.resolve();
+  let reportPersistence:Promise<unknown>=Promise.resolve();
+  let safetyPersistence:Promise<unknown>=Promise.resolve();
+  let blockPersistenceError:unknown=null;
+  let reportPersistenceError:unknown=null;
+  const refreshSafetyBarrier=()=>{safetyPersistence=Promise.all([blockPersistence,reportPersistence]);};
+  const blockService=createBlockService({initialBlocks:initialSafety.blocks,onStateChanged:blocks=>{
+    blockPersistence=communityRepository.update(s=>{s.blocks=blocks;}).then(()=>{blockPersistenceError=null;},e=>{blockPersistenceError=e;});
+    refreshSafetyBarrier();
+  }});
+  const reportService=createReportService({initialReports:initialSafety.reports,onStateChanged:reports=>{
+    reportPersistence=communityRepository.update(s=>{s.reports=reports;}).then(()=>{reportPersistenceError=null;},e=>{reportPersistenceError=e;});
+    refreshSafetyBarrier();
+  }});
   const pushService = await createPushService(communityRepository, authService, process.env.PUBLIC_APP_URL ?? "");
   const discoveryStateKey = "scheduledCustomerDiscovery";
   let scheduledDiscovery = await communityRepository.readSetting<ScheduledDiscoveryState>(discoveryStateKey) ?? { online: [], recent: [] };
@@ -712,7 +753,8 @@ async function main(): Promise<void> {
     next();
   });
   app.use(async (req, res, next) => {
-    if (req.path === "/health" || authPersistence?.healthy() !== false || await authPersistence.recoverForRequest()) return next();
+    if (req.path === "/health") return next();
+    if (!authPersistence || await authPersistence.recoverForRequest()) return next();
     return res.status(503).json({ code: "STORAGE_ERROR", message: "Account storage is temporarily unavailable. Please retry." });
   });
 
@@ -846,7 +888,8 @@ async function main(): Promise<void> {
     const token = getSessionToken(req);
     if (token) {
       const session = authService.getSession(token);
-      if (session.ok && session.value.userId && authService.getUser(session.value.userId)?.plusData?.analyticsConsent === true) recordMetric(() => metrics.activity(session.value.userId!));
+      const user = session.ok && session.value.userId ? authService.getUser(session.value.userId) : undefined;
+      if (session.ok && user?.plusData?.analyticsConsent === true) recordMetric(() => metrics.activity(user.id, cohortFor(user), user.createdAtMs));
     }
     next();
   });
@@ -869,12 +912,12 @@ async function main(): Promise<void> {
     res.status(200).json({
       mediaStorageConfigured: !googlePlayEdition,
       mediaStorageMode,
-      emailDeliveryConfigured: smtpConfigured,
+      emailDeliveryConfigured: Boolean(emailSender),
       smsDeliveryConfigured: smsConfigured
     });
   });
 
-  const uploadTickets = new Map<string, { key: string; mimeType: string; sizeBytes: number; expires: number }>();
+  const uploadTickets = new Map<string, { key: string; mimeType: string; sizeBytes: number; expires: number; inFlight?: boolean }>();
   function secureUploadUrl(url: string, key: string, mimeType: string, sizeBytes: number) {
     if (mediaStorageMode === "s3") return url;
     for (const [id, ticket] of uploadTickets) if (ticket.expires <= Date.now()) uploadTickets.delete(id);
@@ -882,12 +925,34 @@ async function main(): Promise<void> {
     uploadTickets.set(token, { key, mimeType, sizeBytes, expires: Date.now() + 300000 });
     return `${url}${url.includes("?") ? "&" : "?"}uploadToken=${token}`;
   }
-  function takeUploadTicket(req: Request, key: string) {
+  function peekUploadTicket(req: Request, key: string) {
     const token = typeof req.query.uploadToken === "string" ? req.query.uploadToken : "";
     const ticket = uploadTickets.get(token);
-    if (!ticket || ticket.key !== key || ticket.expires <= Date.now()) return null;
-    uploadTickets.delete(token);
-    return ticket;
+    if (!ticket || ticket.key !== key || ticket.expires <= Date.now() || ticket.inFlight) return null;
+    return { token, ticket };
+  }
+  function claimUploadTicket(req: Request, key: string) {
+    const entry = peekUploadTicket(req, key);
+    if (!entry) return null;
+    entry.ticket.inFlight = true;
+    return entry;
+  }
+  function finishUploadTicket(token: string, success: boolean) {
+    const ticket = uploadTickets.get(token);
+    if (!ticket) return;
+    if (success) uploadTickets.delete(token);
+    else ticket.inFlight = false;
+  }
+  function uploadTicketGuard(mode: "local" | "postgres") {
+    return (req: Request, res: Response, next: () => void) => {
+      if (mediaStorageMode !== mode) return res.status(404).json({ code: "NOT_FOUND", message: `${mode === "local" ? "Local" : "PostgreSQL"} storage endpoint is disabled.` });
+      const encodedKey = (req.params as any)?.encodedKey;
+      if (typeof encodedKey !== "string" || encodedKey.trim() === "") return res.status(400).json({ code: "INVALID_INPUT", message: "Missing object key." });
+      let key: string;
+      try { key = decodeURIComponent(encodedKey); } catch { return res.status(400).json({ code: "INVALID_INPUT", message: "Invalid object key." }); }
+      if (!peekUploadTicket(req, key)) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+      next();
+    };
   }
   const handleLocalStorageUpload = (req: Request, res: Response): Response => {
     if (mediaStorageMode !== "local") {
@@ -899,18 +964,25 @@ async function main(): Promise<void> {
       return res.status(400).json({ code: "INVALID_INPUT", message: "Missing object key." });
     }
     const key = decodeURIComponent(encodedKey);
-    const ticket = takeUploadTicket(req, key);
-    if (!ticket) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
-    const mimeTypeRaw = ticket.mimeType;
-    const mimeType = typeof mimeTypeRaw === "string" && mimeTypeRaw.trim() ? mimeTypeRaw.trim() : "application/octet-stream";
+    const preview = peekUploadTicket(req, key);
+    if (!preview) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+    const mimeType = typeof preview.ticket.mimeType === "string" && preview.ticket.mimeType.trim() ? preview.ticket.mimeType.trim() : "application/octet-stream";
     if (!Buffer.isBuffer(req.body)) return res.status(400).json({ code: "INVALID_UPLOAD_BODY", message: "Send the file with its declared Content-Type." });
     const body = req.body;
-    if (body.length > ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
-    localStorage.putObject(key, body, mimeType);
-    return res.status(200).end();
+    if (body.length > preview.ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
+    const entry = claimUploadTicket(req, key);
+    if (!entry) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+    try {
+      localStorage.putObject(key, body, mimeType);
+      finishUploadTicket(entry.token, true);
+      return res.status(200).end();
+    } catch {
+      finishUploadTicket(entry.token, false);
+      return res.status(502).json({ code: "STORAGE_ERROR", message: "Failed to store object." });
+    }
   };
-  app.put("/storage/local/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
-  app.put("/api/storage/local/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
+  app.put("/storage/local/upload/:encodedKey", uploadTicketGuard("local"), express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
+  app.put("/api/storage/local/upload/:encodedKey", uploadTicketGuard("local"), express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
 
   const handleLocalStorageDownload = (req: Request, res: Response): Response => {
     if (mediaStorageMode !== "local") {
@@ -944,23 +1016,27 @@ async function main(): Promise<void> {
         return res.status(400).json({ code: "INVALID_INPUT", message: "Missing object key." });
       }
       const key = decodeURIComponent(encodedKey);
-    const ticket = takeUploadTicket(req, key);
-    if (!ticket) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
-      const mimeTypeRaw = ticket.mimeType;
-      const mimeType = typeof mimeTypeRaw === "string" && mimeTypeRaw.trim() ? mimeTypeRaw.trim() : "application/octet-stream";
+      const preview = peekUploadTicket(req, key);
+      if (!preview) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+      const mimeType = typeof preview.ticket.mimeType === "string" && preview.ticket.mimeType.trim() ? preview.ticket.mimeType.trim() : "application/octet-stream";
     if (!Buffer.isBuffer(req.body)) return res.status(400).json({ code: "INVALID_UPLOAD_BODY", message: "Send the file with its declared Content-Type." });
     const body = req.body;
-    if (body.length > ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
+    if (body.length > preview.ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
+      const entry = claimUploadTicket(req, key);
+      if (!entry) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
       await pgStorage.putObject(key, body, mimeType);
+      finishUploadTicket(entry.token, true);
       return res.status(200).end();
     } catch {
+      const token = typeof req.query.uploadToken === "string" ? req.query.uploadToken : "";
+      finishUploadTicket(token, false);
       return res.status(502).json({ code: "STORAGE_ERROR", message: "Failed to store object." });
     }
   };
-  app.put("/storage/postgres/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
+  app.put("/storage/postgres/upload/:encodedKey", uploadTicketGuard("postgres"), express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
     void handlePostgresStorageUpload(req, res);
   });
-  app.put("/api/storage/postgres/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
+  app.put("/api/storage/postgres/upload/:encodedKey", uploadTicketGuard("postgres"), express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
     void handlePostgresStorageUpload(req, res);
   });
 
@@ -1039,8 +1115,8 @@ async function main(): Promise<void> {
     if (!await playMediaReview?.retainReportedMedia(mediaId, childSafetyPriority(reason) === "exploitation")) return res.status(404).json({ message: "Media is unavailable." });
     const result = reportService.reportMedia(domainSession(session), { kind, mediaId, targetKey: `user:${ownerId}` }, reason);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;
-    if (safetyPersistenceError) return res.status(503).json({ message: "Unable to persist the media report." });
+    await reportPersistence;
+    if (reportPersistenceError) return res.status(503).json({ message: "Unable to persist the media report." });
     return res.json({ reportId: result.value.reportId });
   }
 
@@ -1094,8 +1170,8 @@ async function main(): Promise<void> {
       async report(session, mediaId, ownerId, reason) {
         const result = reportService.reportMedia(session, { kind: "profile-media", mediaId, targetKey: `user:${ownerId}` }, reason);
         if (!result.ok) throw new Error(result.error.message);
-        await safetyPersistence;
-        if (safetyPersistenceError) throw new Error("Unable to persist the media report.");
+        await reportPersistence;
+        if (reportPersistenceError) throw new Error("Unable to persist the media report.");
         return result.value.reportId;
       },
       reportedMedia(reportId) {
@@ -1121,7 +1197,9 @@ async function main(): Promise<void> {
         if (mediaStorageMode === "postgres") return (await (mediaStorage as PostgresObjectStorage).getObject(key))?.data ?? null;
         const url = await mediaStorage.presignGetObject({ bucket, key, expiresInSeconds: 60 });
         const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(20_000) });
-        return readPhotoResponse(response, () => true, maxSizeBytesFor("photo_private"));
+        // Review uploads are normalized under the shared 20 MiB review cap;
+        // keep private-profile delivery's smaller cap separate.
+        return readPhotoResponse(response, () => true, 20 * 1024 * 1024);
       },
       async remove(key) {
         if (!mediaStorage.deleteObject) throw new Error("Media storage does not support deletion.");
@@ -1257,13 +1335,19 @@ async function main(): Promise<void> {
       }
     }
   }
-  const priorityCleanup = setInterval(() => void purgeExpiredPriorityData().catch(() => {}), 60 * 60 * 1000).unref();
+  let priorityCleanupRunning: Promise<void> | undefined;
+  const runPriorityCleanup = () => {
+    if (priorityCleanupRunning) return priorityCleanupRunning;
+    priorityCleanupRunning = purgeExpiredPriorityData().catch(() => {}).finally(() => { priorityCleanupRunning = undefined; });
+    return priorityCleanupRunning;
+  };
+  const priorityCleanup = setInterval(() => void runPriorityCleanup(), 60 * 60 * 1000).unref();
   app.post("/membership/priority/apply", async (req, res) => {
     const actor = plusUser(req, res); if (!actor) return;
-    if (!isPriorityInvitation(req.body?.code)) return res.status(400).json({ message: "Invalid invitation code." });
     try {
       const { id, plusData: data = {} } = actor.user;
       if (data.priorityApprovedAtMs !== undefined) return res.json({ ok: true });
+      if (data.priorityInvited !== true) return res.status(403).json({ message: "Priority membership is invitation-only." });
       if (data.membershipAudit?.some(row => row.action === "revoke-priority")) {
         return res.status(403).json({ message: "Contact support to restore your Priority membership." });
       }
@@ -1350,6 +1434,9 @@ async function main(): Promise<void> {
       updates.founderAtMs = now;
       updates.founderTrialEndsAtMs = threeMonthsAfter(now);
       updates.founderRateEligible = true;
+    } else if (action === "invite-priority") {
+      if (data.priorityApprovedAtMs !== undefined || data.priorityInvited === true) return res.json({ ok: true });
+      updates.priorityInvited = true;
     } else if (action === "approve-priority") {
       if (data.priorityApprovedAtMs !== undefined) return res.json({ ok: true });
       updates.priorityRequestedAtMs = undefined;
@@ -1628,7 +1715,12 @@ async function main(): Promise<void> {
         if(!customer){const created=await stripeRequest("customers",new URLSearchParams({email:actor.user.email,"metadata[userId]":actor.user.id}),`reddoor-customer:${actor.user.id}`);customer=created.id;authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCustomerId:customer}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save customer.");}
         const setupParams=new URLSearchParams({mode:"setup",customer:customer!,currency:"cad",client_reference_id:actor.user.id,"metadata[userId]":actor.user.id,"metadata[flow]":"launch-renewal","setup_intent_data[metadata][userId]":actor.user.id,success_url:appUrl+"?billing=success",cancel_url:appUrl+"?billing=cancelled","custom_text[submit][message]":"Save your payment method and enroll in Badehaus X Plus: CAD $7.99 monthly starting January 1, 2027 (Pacific time), until you cancel. No charge today."});
         const checkout=await stripeRequest("checkout/sessions",setupParams,`reddoor-enroll:${actor.user.id}:${priorCheckoutId ?? "initial"}`);
-        authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCheckoutSessionId:checkout.id}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save checkout.");return res.json({url:checkout.url});
+        const latestUser = authService.getUser(actor.user.id);
+        if (!latestUser || latestUser.bannedAtMs) {
+          if (checkout.status === "open") await stripeRequest(`checkout/sessions/${encodeURIComponent(checkout.id)}/expire`, new URLSearchParams()).catch(() => {});
+          return res.status(409).json({ message: "Account deletion is in progress. Checkout was not opened." });
+        }
+        authService.updatePlus(actor.user.id,{plusData:{...latestUser.plusData,stripeCheckoutSessionId:checkout.id}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save checkout.");return res.json({url:checkout.url});
       }
       const params = new URLSearchParams({ mode: "subscription", "line_items[0][price]": priceId, "line_items[0][quantity]": "1", "subscription_data[metadata][userId]": actor.user.id, client_reference_id: actor.user.id, success_url: appUrl + "?billing=success", cancel_url: appUrl + "?billing=cancelled" });
       if (founder) {
@@ -1655,7 +1747,11 @@ async function main(): Promise<void> {
       if (actor.user.plusData?.stripeCustomerId) params.set("customer", actor.user.plusData.stripeCustomerId);
       else params.set("customer_email", actor.user.email);
       const checkout = await stripeRequest("checkout/sessions", params, `reddoor-plus:${actor.user.id}:${deferred?"renewal":founder?"founder":referral?"referral":"paid"}:${priorCheckoutId ?? "initial"}`);
-      const latestUser = authService.getUser(actor.user.id)!;
+      const latestUser = authService.getUser(actor.user.id);
+      if (!latestUser || latestUser.bannedAtMs) {
+        if (checkout.status === "open") await stripeRequest(`checkout/sessions/${encodeURIComponent(checkout.id)}/expire`, new URLSearchParams()).catch(() => {});
+        return res.status(409).json({ message: "Account deletion is in progress. Checkout was not opened." });
+      }
       authService.updatePlus(actor.user.id, { plusData: { ...latestUser.plusData, stripeCheckoutSessionId: checkout.id, ...(referral ? { priorityReferralOwnerId: referralOwnerId } : {}) } });
       if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save checkout. Please retry." });
       recordMetric(() => metrics.billing(price.livemode === true ? "checkout_started" : "test_checkout_started", checkout.id));
@@ -1675,6 +1771,35 @@ async function main(): Promise<void> {
   });
 
   // Auth
+  const authRequestWindows = new Map<string, { start: number; count: number }>();
+  const authOperation = (path: string): string => {
+    const normalized = path.toLowerCase().replace(/\/$/, "");
+    if (normalized === "/guest") return "guest";
+    if (normalized.startsWith("/google")) return "google";
+    if (normalized.startsWith("/register")) return "register";
+    if (normalized.startsWith("/login")) return "login";
+    if (normalized.startsWith("/verify-email")) return "verify-email";
+    if (normalized.startsWith("/resend-verification")) return "resend-verification";
+    if (normalized.startsWith("/password-reset")) return "password-reset";
+    return "other";
+  };
+  app.use("/auth", (req, res, next) => {
+    if (req.method !== "POST") return next();
+    const now = Date.now();
+    for (const [key, value] of authRequestWindows) if (now - value.start >= 900000) authRequestWindows.delete(key);
+    const key = `${req.socket.remoteAddress ?? "unknown"}:${authOperation(req.path)}`;
+    const window = authRequestWindows.get(key) ?? { start: now, count: 0 };
+    if (window.count >= 60) return res.status(429).json({ code: "RATE_LIMITED", message: "Too many attempts. Please wait 15 minutes." });
+    window.count++;
+    authRequestWindows.set(key, window);
+    // Keep the in-memory guard bounded if an attacker rotates source IPs.
+    if (authRequestWindows.size > 10000) {
+      const oldest = authRequestWindows.keys().next().value;
+      if (typeof oldest === "string") authRequestWindows.delete(oldest);
+    }
+    return next();
+  });
+
   app.post("/auth/guest", async (_req, res) => {
     const result = authService.createGuestSession();
     if (!result.ok) return sendError(res, result.error);
@@ -1683,17 +1808,6 @@ async function main(): Promise<void> {
       return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to create a guest session. Please retry." });
     }
     return res.status(200).json({...result.value,session:clientSession(result.value.session)});
-  });
-
-  const authRequestWindows = new Map<string, { start: number; count: number }>();
-  app.use("/auth", (req, res, next) => {
-    if (req.method !== "POST") return next();
-    const now = Date.now();
-    for (const [key, value] of authRequestWindows) if (now - value.start >= 900000) authRequestWindows.delete(key);
-    const key = `${req.socket.remoteAddress}:${req.path}`;
-    const window = authRequestWindows.get(key) ?? { start: now, count: 0 };
-    if (window.count >= 60) return res.status(429).json({ code: "RATE_LIMITED", message: "Too many attempts. Please wait 15 minutes." });
-    window.count++; authRequestWindows.set(key, window); next();
   });
 
   app.get("/auth/registration-policy", (_req, res) => {
@@ -1730,6 +1844,19 @@ async function main(): Promise<void> {
     const result = authService.loginWithGoogle(identity);
     if (!result.ok) return sendError(res, result.error);
     if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your session. Please try again." });
+    return res.json(result.value);
+  });
+
+  app.post("/auth/google/link", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
+    const session = authService.getSession(getSessionToken(req) ?? "");
+    if (!session.ok || !session.value.userId) return res.status(401).json({ code: "INVALID_SESSION", message: "Sign in before linking Google." });
+    const identity = await verifyGoogleCredential(req, res, googleSignIn);
+    if (!identity) return;
+    const result = authService.linkGoogle(session.value.userId, identity);
+    if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your Google link. Please try again." });
     return res.json(result.value);
   });
 
@@ -1836,7 +1963,12 @@ async function main(): Promise<void> {
   });
   app.post("/auth/password-reset/confirm", async (req, res) => {
     const result = authService.resetPassword(req.body?.token, req.body?.password);
-    if (!result.ok) return sendError(res, result.error);
+    if (!result.ok) {
+      if (result.error.code === "STORAGE_ERROR") {
+        return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save your password. Request a new reset link and try again." });
+      }
+      return sendError(res, result.error);
+    }
     if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your password. Please retry." });
     return res.json({ ok: true });
   });
@@ -1864,11 +1996,7 @@ async function main(): Promise<void> {
   app.post("/early-access/signup", async (req, res) => {
     const result = await earlyAccessService.registerInterest((req.body as any)?.name, (req.body as any)?.email);
     if (!result.ok) return sendError(res, result.error);
-    if (earlyAccessWebhook.isEnabled() && !result.value.existing) {
-      void earlyAccessWebhook.notifySignup(result.value).catch(() => {
-        console.error("[Badehaus X] Failed to sync early access signup to Google Sheets.");
-      });
-    }
+    if (earlyAccessWebhook.isEnabled()) void drainEarlyAccessWebhooks().catch(() => console.error("[Badehaus X] Early-access webhook delivery was unavailable."));
     res.set("Cache-Control", "private, no-store");
     return res.status(200).json({ accepted: true });
   });
@@ -2285,8 +2413,8 @@ async function main(): Promise<void> {
       targetKey: `user:${message.authorUserId}`, text: message.text
     }, req.body?.reason);
     if (!report.ok) return sendError(res, report.error);
-    await safetyPersistence;
-    if (safetyPersistenceError) return res.status(503).json({ message: "Unable to save the report. Please retry." });
+    await reportPersistence;
+    if (reportPersistenceError) return res.status(503).json({ message: "Unable to save the report. Please retry." });
     return res.status(201).json({ reportId: report.value.reportId });
   });
 
@@ -2306,14 +2434,10 @@ async function main(): Promise<void> {
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
     const address = typeof (req.body as any)?.address === "string" ? (req.body as any).address : "";
     const geocoded = await geocodeAddress(address);
-    const bodyLat = Number((req.body as any)?.lat);
-    const bodyLng = Number((req.body as any)?.lng);
-    const fallbackLatRaw = Number(process.env.DUALMODE_DEFAULT_CENTER_LAT ?? "40.7484");
-    const fallbackLngRaw = Number(process.env.DUALMODE_DEFAULT_CENTER_LNG ?? "-73.9857");
-    const fallbackLat = Number.isFinite(fallbackLatRaw) ? fallbackLatRaw : 40.7484;
-    const fallbackLng = Number.isFinite(fallbackLngRaw) ? fallbackLngRaw : -73.9857;
-    const lat = geocoded?.lat ?? (Number.isFinite(bodyLat) ? bodyLat : fallbackLat);
-    const lng = geocoded?.lng ?? (Number.isFinite(bodyLng) ? bodyLng : fallbackLng);
+    const bodyLat = typeof (req.body as any)?.lat === "number" ? (req.body as any).lat : Number.NaN;
+    const bodyLng = typeof (req.body as any)?.lng === "number" ? (req.body as any).lng : Number.NaN;
+    const lat = geocoded?.lat ?? (Number.isFinite(bodyLat) ? bodyLat : Number.NaN);
+    const lng = geocoded?.lng ?? (Number.isFinite(bodyLng) ? bodyLng : Number.NaN);
     const result = cruisingSpotsService.create(domainSession(sessionResult.value), {
       name: (req.body as any)?.name,
       description: (req.body as any)?.description,
@@ -2673,7 +2797,7 @@ async function main(): Promise<void> {
 
   // Standalone release: the preserved bridge module is deliberately not registered.
   app.use(["/md", "/integrations/md", "/api/md", "/api/integrations/md"], (_req, res) => res.status(404).json({ code: "FEATURE_DISABLED", message: "This feature is unavailable in the standalone release." }));
-  installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>(authPersistence?.healthy() ?? true)&&!chatPersistenceError&&!safetyPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
+  installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>(authPersistence?.healthy() ?? true)&&!chatPersistenceError&&!blockPersistenceError&&!reportPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
   const live = installLiveRoutes(app, {
     disabled: googlePlayEdition,
     session: (req, res) => plusUser(req, res)?.session ?? null,
@@ -2689,8 +2813,8 @@ async function main(): Promise<void> {
     report: async (session, broadcastId, hostId, reason) => {
       const result = reportService.reportLive(session, broadcastId, `user:${hostId}`, reason);
       if (!result.ok) throw new MemberError(result.error.code, result.error.message);
-      await safetyPersistence;
-      if (safetyPersistenceError) throw new Error("Report persistence failed.");
+      await reportPersistence;
+      if (reportPersistenceError) throw new Error("Report persistence failed.");
       return result.value.reportId;
     }
   });
@@ -2712,8 +2836,8 @@ async function main(): Promise<void> {
         kind: "private-inbox-message", conversationId, messageId: message.id, targetKey: `user:${message.sender}`, text: message.body
       }, reason);
       if (!result.ok) throw new MemberError(result.error.code, result.error.message);
-      await safetyPersistence;
-      if (safetyPersistenceError) throw new Error("Report persistence failed.");
+      await reportPersistence;
+      if (reportPersistenceError) throw new Error("Report persistence failed.");
       return result.value.reportId;
     }
   });
@@ -2721,7 +2845,7 @@ async function main(): Promise<void> {
     void cleanPrivateInbox().catch(() => console.error("[Badehaus X] Private inbox retention cleanup failed."));
   }, 3600000);
 
-  installGroupDmRoutes(app, {
+  const cleanGroupConversations = installGroupDmRoutes(app, {
     repository: communityRepository,
     session: (req, res) => plusUser(req, res)?.session ?? null,
     eligible: id => { const user = authService.getUser(id); return Boolean(user?.ageVerified && !user.bannedAtMs); },
@@ -2733,11 +2857,15 @@ async function main(): Promise<void> {
         kind: "group-dm-message", conversationId, messageId: message.id, targetKey: `user:${message.authorId}`, text: message.text
       }, reason);
       if (!result.ok) throw new MemberError(result.error.code, result.error.message);
-      await safetyPersistence;
-      if (safetyPersistenceError) throw new Error("Report persistence failed.");
+      await reportPersistence;
+      if (reportPersistenceError) throw new Error("Report persistence failed.");
       return result.value.reportId;
     }
   });
+  const groupConversationCleanup = setInterval(() => {
+    void cleanGroupConversations().catch(() => console.error("[Badehaus X] Group conversation retention cleanup failed."));
+  }, 3600000);
+  groupConversationCleanup.unref();
 
   installMemberRoutes(app,{
     googlePlayEdition,
@@ -2957,9 +3085,22 @@ async function main(): Promise<void> {
     const result = chatService.sendMessage(domainSession(sessionResult.value), { chatKind, toKey, text, media });
     if (!result.ok) return sendError(res, result.error);
     try {
-      if (chatStateRepo) await chatPersistenceAcks.get(result.value.messageId);
+      if (chatStateRepo) {
+        const acknowledgement = chatPersistenceAcks.get(result.value.messageId);
+        if (acknowledgement) await acknowledgement;
+      }
     } catch {
+        // The message was deliberately not acknowledged to the caller. Remove
+        // it from memory and queue a durable tombstone so a client retry cannot
+        // create a second copy, including when the original transaction
+        // actually committed before its acknowledgement failed.
+        if (chatService.removeMessage(result.value.messageId)) {
+          try { await queueChatStateSave({ deletedMessageIds: [result.value.messageId] }); }
+          catch { /* the tombstone remains buffered for the next recovery pass */ }
+        }
       return res.status(503).json({ code: "STORAGE_ERROR", message: "Messaging is temporarily unavailable. Please retry." });
+    } finally {
+      chatPersistenceAcks.delete(result.value.messageId);
     }
     if (sessionResult.value.userId && typeof toKey === "string" && toKey.startsWith("user:") && authService.getUser(sessionResult.value.userId)?.plusData?.analyticsConsent === true && authService.getUser(toKey.slice(5))?.plusData?.analyticsConsent === true && !/^GROUP_INVITE_/.test(text ?? "")) recordMetric(() => metrics.message(sessionResult.value.userId!, toKey.slice(5)));
     safeBroadcast(gateway.broadcast, "chat_message", { message: result.value });
@@ -3159,6 +3300,8 @@ async function main(): Promise<void> {
     if (mediaStorageMode === "s3") return res.redirect(await mediaStorage.presignGetObject({ bucket: s3Bucket, key: ticket.key, expiresInSeconds: Math.max(1, Math.floor((ticket.expires - Date.now()) / 1000)) }));
     const object = mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(ticket.key) : await (mediaStorage as PostgresObjectStorage).getObject(ticket.key);
     if (!object) return res.status(404).end();
+    const latest = authService.getSession(ticket.sessionToken);
+    if (!latest.ok || !mayReadChatMedia(latest.value, ticket.key)) return res.status(403).end();
     res.setHeader("Content-Type", object.mimeType); return res.send(object.data);
   });
 
@@ -3229,11 +3372,11 @@ async function main(): Promise<void> {
       try {
         await live.revokeBlockedViewers(blockerId, result.value.blockedKey.slice(5));
       } catch {
-        await safetyPersistence;
+        await blockPersistence;
         return res.status(503).json({ message: "Unable to confirm live broadcast closure. Please retry." });
       }
     }
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await blockPersistence;if(blockPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ block: result.value });
   });
 
@@ -3244,7 +3387,7 @@ async function main(): Promise<void> {
     const { targetKey } = req.body as any;
     const result = blockService.unblock(domainSession(sessionResult.value), targetKey);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await blockPersistence;if(blockPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ ok: true });
   });
 
@@ -3271,7 +3414,7 @@ async function main(): Promise<void> {
     }
     const result = reportService.reportUser(domainSession(sessionResult.value), targetKey, reason);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await reportPersistence;if(reportPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ report: result.value });
   });
 
@@ -3296,7 +3439,7 @@ async function main(): Promise<void> {
     }
     const result = reportService.reportMessage(session, messageId, reason, targetKey, evidence);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await reportPersistence;if(reportPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ report: result.value });
   });
 
@@ -3320,6 +3463,12 @@ async function main(): Promise<void> {
         throw new Error("Account storage is temporarily unavailable");
       }
       const user = authService.getUser(userId);
+      // Eligibility is checked again immediately before destructive work. A
+      // deletion challenge issued while an account was ordinary must not erase
+      // an account that an administrator promoted in the meantime.
+      if (user && (user.role === "admin" || user.emailVerified !== true)) {
+        throw new Error("Account deletion eligibility changed; administrator review is required");
+      }
       const billing = user?.plusData;
       if (user) {
         authService.banUser(userId, "Account deletion in progress");
@@ -3363,8 +3512,8 @@ async function main(): Promise<void> {
             accepted: group.accepted.filter(id => id !== userId), messages: group.messages.filter(message => message.authorId !== userId) }];
         });
       });
-      await Promise.all([chatPersistQueue, safetyPersistence, metricsQueue]);
-      if (chatPersistenceError || favoritesPersistenceError || safetyPersistenceError || metricsWriteError) throw new Error("Account data cleanup could not be persisted");
+      await Promise.all([chatPersistQueue, blockPersistence, reportPersistence, metricsQueue]);
+      if (chatPersistenceError || favoritesPersistenceError || blockPersistenceError || reportPersistenceError || metricsWriteError) throw new Error("Account data cleanup could not be persisted");
       await playMediaReview?.eraseOwner(userId);
       await communityRepository.update(state => {
         const likes = state.settings.profileLikes as Record<string, string[]> | undefined;
@@ -3420,11 +3569,15 @@ async function main(): Promise<void> {
       clearInterval(chatCleanupTimer);
       clearInterval(authSessionCleanupTimer);
       if (privateInboxCleanup) clearInterval(privateInboxCleanup);
+      clearInterval(groupConversationCleanup);
       clearInterval(priorityCleanup);
+      if (priorityCleanupRunning) await priorityCleanupRunning;
       stopGrowth();
       clearInterval(autoReplyTimer);
       clearInterval(scheduledDiscoveryTimer);
-      await Promise.allSettled([waitForAuthSave(), chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
+      if (earlyAccessRetryTimer) clearInterval(earlyAccessRetryTimer);
+      if (earlyAccessRetryRunning) await earlyAccessRetryRunning;
+      await Promise.allSettled([waitForAuthSave(), chatPersistQueue, metricsQueue, guestPersistQueue, blockPersistence, reportPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
       if (postgresPool) await postgresPool.end();
     })();
     return shutdownPromise;

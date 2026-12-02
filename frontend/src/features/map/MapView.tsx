@@ -44,9 +44,9 @@ function escapeHtml(s: string): string {
   });
 }
 
-function markerEl(m: MapMarker): HTMLButtonElement {
-  const el = document.createElement("button");
+function updateMarkerElement(el: HTMLButtonElement, m: MapMarker): void {
   el.type = "button";
+  el.replaceChildren();
   el.setAttribute("aria-label", m.label ?? "Presence marker");
   el.style.width = "40px";
   el.style.height = "40px";
@@ -54,6 +54,10 @@ function markerEl(m: MapMarker): HTMLButtonElement {
   el.style.border = `2px solid ${m.color}`;
   el.style.touchAction = "manipulation";
   el.style.userSelect = "none";
+  el.style.backgroundImage = "";
+  el.style.background = "";
+  el.style.display = "";
+  el.style.color = "";
   if (m.markerType === "spot" || m.markerType === "group") {
     if (typeof m.imageUrl === "string" && m.imageUrl.trim() !== "") {
       el.style.backgroundImage = `url("${m.imageUrl}")`;
@@ -79,8 +83,30 @@ function markerEl(m: MapMarker): HTMLButtonElement {
   el.style.padding = "0";
   el.style.cursor = typeof m.onClick === "function" ? "pointer" : "default";
   el.style.pointerEvents = "auto";
+  const rightNowRemaining = (m.rightNowExpiresAtMs ?? 0) - Date.now();
+  if (rightNowRemaining > 0) {
+    const badge = document.createElement("span");
+    badge.className = "rd-map-right-now";
+    badge.setAttribute("aria-hidden", "true");
+    badge.textContent = "⚡";
+    el.append(badge);
+    const label = el.getAttribute("aria-label") ?? "Member";
+    el.setAttribute("aria-label", `${label}, Right Now`);
+  }
+}
+
+function markerEl(m: MapMarker): HTMLButtonElement {
+  const el = document.createElement("button");
+  updateMarkerElement(el, m);
   return el;
 }
+
+type MarkerEntry = {
+  marker: MlMarker;
+  element: HTMLButtonElement;
+  click?: (event: Event) => void;
+  drag?: () => void;
+};
 
 export function MapView({
   initialView,
@@ -88,7 +114,8 @@ export function MapView({
   interactive,
   visible,
   onMapClick,
-  cursor
+  cursor,
+  explicitCenter
 }: Readonly<{
   initialView: MapViewOptions;
   markers: ReadonlyArray<MapMarker>;
@@ -96,13 +123,15 @@ export function MapView({
   visible?: boolean;
   onMapClick?: (position: LngLat) => void;
   cursor?: "default" | "crosshair";
+  explicitCenter?: LngLat | null;
 }>): React.ReactElement {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<MapLibreRuntime | null>(null);
   const mapRef = useRef<MlMap | null>(null);
-  const markersRef = useRef<Array<MlMarker>>([]);
+  const markerEntriesRef = useRef<Map<string, MarkerEntry>>(new Map());
   const onMapClickRef = useRef<typeof onMapClick>(onMapClick);
   const userAdjustedViewRef = useRef<boolean>(false);
+  const explicitCenterKeyRef = useRef<string | null>(null);
 
   const [status, setStatus] = useState<MapState>("loading");
   const [mapVersion, setMapVersion] = useState(0);
@@ -111,6 +140,7 @@ export function MapView({
   const initialCenter: LngLat = useMemo(() => initialView.center, [initialView.center]);
   const isInteractive = interactive !== false;
   const isVisible = visible !== false;
+  const explicitCenterKey = explicitCenter ? `${explicitCenter.lat}:${explicitCenter.lng}` : null;
 
   useEffect(() => {
     onMapClickRef.current = onMapClick;
@@ -132,7 +162,7 @@ export function MapView({
       if (map) {
         // Rebuild the style after a resource failure so MapLibre does not
         // retain a partially loaded style on subsequent retries.
-        map.setStyle(mapStyleUrl(typeof __DUALMODE_MAP_STYLE_URL__ === "string" ? __DUALMODE_MAP_STYLE_URL__ : undefined));
+        map.setStyle(mapStyleUrl(typeof __DUALMODE_MAP_STYLE_URL__ === "string" ? __DUALMODE_MAP_STYLE_URL__ : undefined), { diff: false });
       }
     });
     recoveryRef.current=controller;
@@ -171,7 +201,7 @@ export function MapView({
         contextRestored=()=>{map.resize();controller.retry();};
         map.getCanvas().addEventListener("webglcontextlost",contextLost);
         map.getCanvas().addEventListener("webglcontextrestored",contextRestored);
-        resume=()=>{if(document.visibilityState==="visible"){map.resize();if(!resourceFailed && map.areTilesLoaded())controller.ready();else controller.error();}};
+        resume=()=>{if(document.visibilityState==="visible"){map.resize();if(!resourceFailed && map.isStyleLoaded() && map.areTilesLoaded())controller.ready();else controller.error();}};
         document.addEventListener("visibilitychange",resume);
         window.addEventListener("pageshow",resume);
         window.addEventListener("orientationchange",resume);
@@ -230,8 +260,8 @@ export function MapView({
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (resizeHandler) window.removeEventListener("resize", resizeHandler);
       ro?.disconnect();
-      for (const marker of markersRef.current) marker.remove();
-      markersRef.current = [];
+      for (const entry of markerEntriesRef.current.values()) entry.marker.remove();
+      markerEntriesRef.current.clear();
       if (mapClickHandler && mapRef.current) {
         mapRef.current.off("click", mapClickHandler);
       }
@@ -250,6 +280,10 @@ export function MapView({
     const map = mapRef.current;
     if (!map) return;
     if (!isVisible) return;
+    if (explicitCenterKey !== explicitCenterKeyRef.current) {
+      explicitCenterKeyRef.current = explicitCenterKey;
+      userAdjustedViewRef.current = false;
+    }
     map.resize();
     // Some mobile webviews need a post-layout tick before the map paints tiles.
     const t = window.setTimeout(() => {
@@ -259,7 +293,7 @@ export function MapView({
       map.setZoom(initialView.zoom);
     }, 80);
     return () => window.clearTimeout(t);
-  }, [initialView.center.lat, initialView.center.lng, initialView.zoom, isVisible, mapVersion]);
+  }, [explicitCenterKey, initialView.center.lat, initialView.center.lng, initialView.zoom, isVisible, mapVersion]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -275,11 +309,38 @@ export function MapView({
     const ml = runtimeRef.current;
     if (!map || !ml) return;
 
-    for (const marker of markersRef.current) marker.remove();
-    markersRef.current = [];
+    const nextIds = new Set(markers.map(marker => marker.id));
+    for (const [id, entry] of markerEntriesRef.current) {
+      if (nextIds.has(id)) continue;
+      entry.marker.remove();
+      markerEntriesRef.current.delete(id);
+    }
 
-    const badgeTimers: number[] = [];
     for (const m of markers) {
+      const existing = markerEntriesRef.current.get(m.id);
+      if (existing) {
+        updateMarkerElement(existing.element, m);
+        const nextPopup = typeof m.label === "string" && m.label.trim() !== ""
+          ? new ml.Popup({ closeButton: false, closeOnClick: true }).setHTML(
+              `<div style="font-family: var(--ui); font-size: 12px; line-height: 1.35;"><div style="font-weight: 600;">${escapeHtml(m.label)}</div></div>`
+            )
+          : undefined;
+        existing.marker.setPopup(nextPopup);
+        if (existing.click) existing.element.removeEventListener("click", existing.click);
+        if (typeof m.onClick === "function") {
+          const trigger = (evt: Event): void => {
+            evt.preventDefault();
+            evt.stopPropagation();
+            m.onClick?.();
+          };
+          existing.element.addEventListener("click", trigger);
+          existing.click = trigger;
+        } else {
+          existing.click = undefined;
+        }
+        existing.marker.setLngLat([m.position.lng, m.position.lat]);
+        continue;
+      }
       const popup =
         typeof m.label === "string" && m.label.trim() !== ""
           ? new ml.Popup({ closeButton: false, closeOnClick: true }).setHTML(
@@ -290,33 +351,15 @@ export function MapView({
           : undefined;
 
       const markerButton = markerEl(m);
-      const remaining = (m.rightNowExpiresAtMs ?? 0) - Date.now();
-      if (remaining > 0) {
-        const badge = document.createElement("span");
-        badge.className = "rd-map-right-now";
-        badge.setAttribute("aria-hidden", "true");
-        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg.setAttribute("viewBox", "0 0 24 24");
-        const bolt = document.createElementNS(svg.namespaceURI, "path");
-        bolt.setAttribute("d", "m13 2-9 12h7l-1 8 10-12h-7l1-8Z");
-        svg.append(bolt);
-        badge.append(svg);
-        markerButton.append(badge);
-        const label = markerButton.getAttribute("aria-label") ?? "Member";
-        markerButton.setAttribute("aria-label", `${label}, Right Now`);
-        badgeTimers.push(window.setTimeout(() => {
-          badge.remove();
-          markerButton.setAttribute("aria-label", label);
-        }, remaining));
-      }
+      let click: ((evt: Event) => void) | undefined;
       if (typeof m.onClick === "function") {
-        const trigger = (evt: Event): void => {
+        click = (evt: Event): void => {
           evt.preventDefault();
           evt.stopPropagation();
           m.onClick?.();
         };
         // Native button clicks follow a completed tap, while MapLibre handles pans and drags.
-        markerButton.addEventListener("click", trigger);
+        markerButton.addEventListener("click", click);
       }
       const marker = new ml.Marker({ 
         element: markerButton,
@@ -325,22 +368,28 @@ export function MapView({
         .setLngLat([m.position.lng, m.position.lat]);
       if (popup) marker.setPopup(popup);
       
+      let drag: (() => void) | undefined;
       if (m.draggable && typeof m.onDragEnd === "function") {
-        marker.on("dragend", () => {
+        drag = () => {
           const lngLat = marker.getLngLat();
           m.onDragEnd?.({ lng: lngLat.lng, lat: lngLat.lat });
-        });
+        };
+        marker.on("dragend", drag);
       }
       
       marker.addTo(map);
-      markersRef.current.push(marker);
+      markerEntriesRef.current.set(m.id, { marker, element: markerButton, click, drag });
     }
-    return () => badgeTimers.forEach(timer => window.clearTimeout(timer));
+    return () => undefined;
   }, [markers, mapVersion]);
 
   const messages:Record<MapState,string>={loading:"Loading dark map…",ready:"",degraded:"Map coverage is incomplete. People and chat are still available.",offline:"You are offline. Map tiles may be unavailable.",fatal:"Map rendering is unavailable on this device. Use People to continue."};
   return <div style={{position:"relative",width:"100%",height:"100%",background:"#141418"}}>
-    <div ref={containerRef} className="rd-maplibre" style={{width:"100%",height:"100%",background:"#141418",borderRadius:8,overflow:"hidden",cursor:cursor==="crosshair"?"crosshair":"default"}} aria-label="Cruise map"/>
+    <div ref={containerRef} className={`rd-maplibre${cursor === "crosshair" ? " maplibregl-crosshair" : ""}`} style={{width:"100%",height:"100%",background:"#141418",borderRadius:8,overflow:"hidden",cursor:cursor==="crosshair"?"crosshair":"default"}} aria-label="Cruise map"/>
+    {cursor === "crosshair" ? <button type="button" className="rd-btn" style={{ position: "absolute", left: 10, bottom: 10, zIndex: 4 }} onClick={() => {
+      const center = mapRef.current?.getCenter();
+      if (center) onMapClickRef.current?.({ lng: center.lng, lat: center.lat });
+    }}>Use map center</button> : null}
     {status!=="ready"?<div className="rd-map-status" role="status" aria-live="polite"><span>{messages[status]}</span>{status!=="loading" && status!=="fatal"?<button className="rd-btn" onClick={()=>recoveryRef.current?.retry()} disabled={status==="offline"}>Retry map</button>:null}<button className="rd-btn" onClick={()=>{window.location.hash="#/discover-chat";window.dispatchEvent(new CustomEvent("rd:discover-control",{detail:{action:"show_people"}}));}}>Open People</button></div>:null}
   </div>;
 }

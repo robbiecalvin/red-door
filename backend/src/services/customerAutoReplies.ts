@@ -84,7 +84,7 @@ function answer(intent: ReplyIntent, user: StoredUser, question: string): string
 
 type PendingReply = {
   key: string; fromKey: string; recipientId: string; intent: ReplyIntent; question: string; dueAt: number; expiresAt: number;
-  readGapMs?: number; readAtMs?: number; triggerAtMs?: number; sequence?: number;
+  readGapMs?: number; readAtMs?: number; triggerAtMs?: number; sequence?: number; claimedUntil?: number;
 };
 const queueKey = "customerAutoReplyQueue";
 
@@ -184,16 +184,27 @@ export function createCustomerAutoReplies(
         const pending = (state.settings[queueKey] ?? []) as PendingReply[];
         const blockedBy = new Map<string, number>();
         for (const job of pending) {
+          if (job.claimedUntil && job.claimedUntil > time) continue;
           if (job.expiresAt < time || (job.readAtMs !== undefined && nextActionAt(job) <= time)) continue;
           blockedBy.set(job.key, Math.min(blockedBy.get(job.key) ?? Infinity, job.sequence ?? 0));
         }
-        const ready = new Set(pending.filter(job => job.expiresAt < time || (nextActionAt(job) <= time &&
-          (job.readAtMs === undefined || (job.sequence ?? 0) <= (blockedBy.get(job.key) ?? Infinity)))));
-        state.settings[queueKey] = pending.filter(job => !ready.has(job));
-        return [...ready].sort((a, b) => a.dueAt - b.dueAt || (a.sequence ?? 0) - (b.sequence ?? 0));
+        const ready = pending.filter(job => !job.claimedUntil || job.claimedUntil <= time).filter(job =>
+          job.expiresAt < time || (nextActionAt(job) <= time &&
+            (job.readAtMs === undefined || (job.sequence ?? 0) <= (blockedBy.get(job.key) ?? Infinity))));
+        const claimed = new Set(ready);
+        state.settings[queueKey] = pending.map(job => claimed.has(job) ? { ...job, claimedUntil: time + 5 * 60_000 } : job);
+        return ready.map(job => ({ ...job, claimedUntil: time + 5 * 60_000 }))
+          .sort((a, b) => a.dueAt - b.dueAt || (a.sequence ?? 0) - (b.sequence ?? 0));
       });
       for (const job of due) {
         let delivered = false;
+        const removeClaim = async (replacement?: PendingReply) => repository.update(state => {
+          const pending = (state.settings[queueKey] ?? []) as PendingReply[];
+          const index = pending.findIndex(existing => existing.key === job.key && existing.sequence === job.sequence);
+          if (index < 0) return;
+          if (replacement) pending[index] = replacement;
+          else pending.splice(index, 1);
+        });
         try {
           const progress = await repository.readSetting<Record<string, ReplyProgress>>("customerAutoReplyWindow");
           const recipient = auth.getUser(job.recipientId);
@@ -211,30 +222,43 @@ export function createCustomerAutoReplies(
               const queued = await repository.update(state => {
                 const byThread = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
                 if (!byThread?.[job.key] || byThread[job.key].stopped) return false;
-                (state.settings[queueKey] as PendingReply[]).push({ ...job, readAtMs });
+                const pending = state.settings[queueKey] as PendingReply[];
+                const index = pending.findIndex(existing => existing.key === job.key && existing.sequence === job.sequence);
+                if (index < 0) return false;
+                pending[index] = { ...pending[index], readAtMs, claimedUntil: undefined };
                 return true;
               });
               if (queued) notifyRead(`user:${recipient.id}`, job.fromKey);
                 continue;
             }
           } else {
-            const sent = chat.sendMessage(session, { chatKind: "cruise", toKey: job.fromKey, text: reply });
+            const sent = chat.sendMessage(session, { chatKind: "cruise", toKey: job.fromKey, text: reply,
+              messageId: `auto-reply:${job.key}:${job.sequence ?? 0}` });
             if (sent.ok) {
               deliver(sent.value);
               delivered = true;
+              await removeClaim();
+              continue;
+            }
+            if (sent.error.code === "RATE_LIMITED") {
+              const retryAt = Math.min(job.expiresAt - 1, now() + 60_000);
+              if (retryAt > now()) await removeClaim({ ...job, dueAt: retryAt, claimedUntil: undefined });
+              else await removeClaim();
               continue;
             }
           }
           }
+          await removeClaim();
           if (job.intent === "photo") await repository.update(state => {
             const progress = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
             if (progress?.[job.key]) progress[job.key].photoSent = false;
           });
         } catch {
-          if (!delivered) await repository.update(state => {
-            const pending = (state.settings[queueKey] ??= []) as PendingReply[];
-            if (!pending.some(existing => existing.key === job.key && existing.sequence === job.sequence)) pending.push(job);
-          });
+          if (!delivered) {
+            const retryAt = Math.min(job.expiresAt - 1, now() + 60_000);
+            if (retryAt > now()) await removeClaim({ ...job, dueAt: retryAt, claimedUntil: undefined });
+            else await removeClaim();
+          }
         }
       }
     } finally {

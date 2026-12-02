@@ -1,6 +1,6 @@
 import { childSafetyPriority } from "../../../shared/childSafety";
 import { isMediaDue, type RetainedMedia } from "../services/mediaRetention";
-import express, { type Express, type Request, type Response } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -147,11 +147,22 @@ export function installMediaReviewRoutes(app: Express, deps: {
     return await deps.profileVisible(row.ownerId) ? row : null;
   }
 
-  app.get("/media/public/:id/url", wrap(async (req, res) => {
+  app.get("/media/public/:id/url", async (req: Request, res: Response, next: NextFunction) => {
     const id = String(req.params.id);
-    if (!await publishedProfileMedia(id)) return res.status(404).json({ message: "Media is unavailable." });
-    return res.json({ downloadUrl: deps.publicUrl(req, `/media-review/published/${id}`) });
-  }));
+    try {
+      // IDs outside the review store belong to the legacy profile-media
+      // handler registered later in server.ts. Review-controlled rows still
+      // terminate here and cannot fall through to that legacy path.
+      if (!await publishedProfileMedia(id)) {
+        const rows = await readRows();
+        if (!Object.prototype.hasOwnProperty.call(rows, id)) return next();
+        return res.status(404).json({ message: "Media is unavailable." });
+      }
+      return res.json({ downloadUrl: deps.publicUrl(req, `/media-review/published/${id}`) });
+    } catch {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Media review is temporarily unavailable." });
+    }
+  });
 
   app.get("/media-review/published/:id", wrap(async (req, res) => {
     const id = String(req.params.id);
@@ -186,6 +197,10 @@ export function installMediaReviewRoutes(app: Express, deps: {
     if ((evidence.childSafety || row.childSafetyRestricted) && !deps.childSafetyReviewer(admin)) return res.status(403).end();
     const bytes = await deps.read(keyFor(row.id));
     if (!bytes) return res.status(404).end();
+    const latestRows = await readRows();
+    const latest = latestRows[evidence.mediaId];
+    if (!latest || latest.purgeStartedAt !== undefined) return res.status(404).end();
+    if ((evidence.childSafety || latest.childSafetyRestricted) && !deps.childSafetyReviewer(admin)) return res.status(403).end();
     return res.set("X-Content-Type-Options", "nosniff").type(row.mimeType).send(bytes);
   }));
 
@@ -244,12 +259,28 @@ export function installMediaReviewRoutes(app: Express, deps: {
         status: "pending", submittedAt: Date.now() };
       await deps.repository.update(state => {
         const entries = (state.settings[settingsKey] ??= {}) as Record<string, Submission>;
+        const deletionJobs = state.settings.accountDeletionJobs as Record<string, unknown> | undefined;
+        if (deletionJobs?.[account.userId!]) throw new Error("Account deletion is in progress");
         if (Object.values(entries).filter(row => row.ownerId === account.userId && ["uploading", "pending"].includes(row.status)).length >= 5) {
           throw new Error("Pending submission limit reached");
         }
         entries[id] = { ...submission, status: "uploading" };
       });
-      await deps.put(keyFor(id), normalized.bytes, normalized.mimeType);
+      try {
+        await deps.put(keyFor(id), normalized.bytes, normalized.mimeType);
+      } catch {
+        await deps.repository.update(state => {
+          const entries = state.settings[settingsKey] as Record<string, Submission> | undefined;
+          const row = entries?.[id];
+          if (row?.status === "uploading") {
+            row.status = "removed";
+            row.reason = "Upload storage failed";
+            row.decidedAt = Date.now();
+          }
+        });
+        await deps.remove(keyFor(id)).catch(() => {});
+        return res.status(502).json({ code: "STORAGE_ERROR", message: "Failed to store media. Please retry the upload." });
+      }
       const committed = await deps.repository.update(state => {
         const rows = state.settings[settingsKey] as Record<string, Submission>;
         if (rows[id]?.status !== "uploading") return false;
@@ -491,6 +522,7 @@ export function installMediaReviewRoutes(app: Express, deps: {
           if (!row || !isMediaDue(row, now, liveReferences(Object.values(entries ?? {})).has(row.id),
               deps.reportedMediaTimes().get(row.id))) return false;
           row.purgeStartedAt ??= now;
+          delete row.nextPurgeAttemptAt;
           if (["approved", "pending", "uploading"].includes(row.status)) row.status = "expired";
           return true;
         });
@@ -502,6 +534,14 @@ export function installMediaReviewRoutes(app: Express, deps: {
         });
         deleted++;
       } catch {
+        await deps.repository.update(state => {
+          const entries = state.settings[settingsKey] as Record<string, Submission> | undefined;
+          const row = entries?.[item.id];
+          if (!row || row.purgedAt !== undefined) return;
+          const attempts = (row.purgeAttempts ?? 0) + 1;
+          row.purgeAttempts = attempts;
+          row.nextPurgeAttemptAt = Date.now() + Math.min(60 * 60_000, 60_000 * 2 ** Math.min(attempts - 1, 6));
+        }).catch(() => {});
         failed++;
       }
     }

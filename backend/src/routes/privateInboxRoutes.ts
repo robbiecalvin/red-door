@@ -6,7 +6,7 @@ import type { Session } from "../services/authService";
 import { CHAT_RETENTION_MS } from "../../../shared/chatRetention";
 
 type Message = { id: string; sender: string; body: string; at: number; requestId: string };
-type Thread = { id: string; sender: string; recipient: string; subject: string; status: "pending" | "accepted" | "closed"; messages: Message[]; archived: string[]; hidden: string[]; read: Record<string, number> };
+type Thread = { id: string; sender: string; recipient: string; subject: string; status: "pending" | "accepted" | "closed"; messages: Message[]; archived: string[]; hidden: string[]; read: Record<string, number>; createdAtMs?: number };
 type Draft = { id: string; owner: string; recipient: string; subject: string; body: string; conversationId?: string; revision: number; updatedAt: number };
 type Preference = "requests" | "connections" | "nobody";
 type Inbox = { threads: Thread[]; drafts: Draft[]; preferences?: Record<string, Preference> };
@@ -150,14 +150,15 @@ export function installPrivateInboxRoutes(app: Express, deps: {
         throw new InboxError(403, "This member is not accepting new private conversations.");
       }
       if (related.some(thread => thread.status === "pending")) throw new InboxError(409, "There is already a pending request with this member.");
-      const recentFromUser = state.threads.filter(thread => thread.sender === user && thread.messages[0].at > now - day);
+      const recentFromUser = state.threads.filter(thread => thread.sender === user &&
+        (thread.createdAtMs ?? thread.messages[0]?.at ?? 0) > now - day);
       if (recentFromUser.length >= 5 || recentFromUser.filter(thread => thread.recipient === recipient).length >= 1) {
         throw new InboxError(429, "You’ve reached the daily limit for new conversations.");
       }
       const thread: Thread = { id: randomUUID(), sender: user, recipient, subject,
         status: connected ? "accepted" : "pending",
         messages: [{ id: randomUUID(), sender: user, body, at: now, requestId }],
-        archived: [], hidden: [], read: { [user]: now } };
+        archived: [], hidden: [], read: { [user]: now }, createdAtMs: now };
       state.threads.push(thread);
       state.drafts = state.drafts.filter(draft => draft.owner !== user || draft.id !== requestId);
       return thread.id;
@@ -191,7 +192,11 @@ export function installPrivateInboxRoutes(app: Express, deps: {
       const thread = requireThread(state, req.params.id, user);
       if (action === "accept" && thread.status === "pending" && thread.recipient === user) {
         thread.status = "accepted";
-        const body = clean(req.body?.body, 3000);
+        const suppliedBody = req.body?.body;
+        if (suppliedBody !== undefined && (typeof suppliedBody !== "string" || suppliedBody.length > 3000 || containsDisallowedKidVariation(suppliedBody))) {
+          throw new InboxError(400, "Enter a shorter reply without prohibited content.");
+        }
+        const body = clean(suppliedBody, 3000);
         if (body) thread.messages.push({ id: randomUUID(), sender: user, body, at: now,
           requestId: validId(req.body?.requestId) ? req.body.requestId : randomUUID() });
       }

@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { boundedFetch } from "./request";
 
 export const deletionPage = "?account-deletion=1";
 
@@ -15,7 +16,7 @@ export function AccountDeletion({ apiBase }: { apiBase: string }) {
     setBusy(true);
     setError("");
     try {
-      const response = await fetch(`${apiBase}/account-deletion/${action}`, {
+      const response = await boundedFetch(`${apiBase}/account-deletion/${action}`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data), cache: "no-store"
       });
       const body = await response.json();

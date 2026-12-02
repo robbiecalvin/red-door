@@ -8,7 +8,7 @@ Phase 06 was completed on the existing hardening branch without changing the est
 | --- | --- |
 | B012 | Fixed. Upload rejection responses retain safe messages and now expose stable error codes. |
 | B032 | Fixed. Gallery completion preserves existing references and rejects only additions beyond the plan limit. |
-| B033 | Disproved. Review media must be normalized server-side before storage; direct browser PUT would bypass the format, metadata and bounded-output controls. |
+| B033 | Fixed by documented exception. Review media remains backend-mediated so normalization, metadata and bounded-output controls run before storage; the direct-to-S3 rule is not applied to this reviewed-media path. |
 | B034 | Fixed. Media-review validation and rate-limit responses use stable codes. |
 | B035 | Fixed. Approved chat video and audio now have owner-scoped preview, send, filtering, signed download, retention and report paths. |
 | B036 | Fixed. Profile-video review submissions require active Plus before normalization or persistence. |

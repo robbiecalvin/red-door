@@ -2,7 +2,7 @@ import { createContext, useEffect, useState } from "react";
 import type { apiClient, Session } from "./api";
 
 export type Broadcast = { id: string; hostId: string; label: string; live: boolean };
-type LiveState = { enabled: boolean; broadcasts: Broadcast[] };
+export type LiveState = { enabled: boolean; broadcasts: Broadcast[]; error?: string };
 const disabled: LiveState = { enabled: false, broadcasts: [] };
 export const LiveContext = createContext(disabled);
 
@@ -24,7 +24,10 @@ export function useLiveState(api: ReturnType<typeof apiClient>, session: Session
         setResult({ token, state });
         if (state.enabled) timer = window.setTimeout(() => void refresh(), 5000);
       } catch {
-        if (active) { setResult({ token, state: disabled }); timer = window.setTimeout(() => void refresh(), 30_000); }
+        if (active) {
+          setResult({ token, state: { ...disabled, error: "Live service is temporarily unavailable." } });
+          timer = window.setTimeout(() => void refresh(), 30_000);
+        }
       }
     }
     void refresh();

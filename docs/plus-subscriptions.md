@@ -31,7 +31,7 @@ Plus is available from the badge next to the Badehaus X brand. The panel contain
 
 ## Launch offer
 
-New registrations can enter **THEREDDOORLAUNCH** in the main-page registration form. Codes are trimmed and case-insensitive. Valid redemption grants complimentary Plus until **January 1, 2027 at 00:00 America/Vancouver** (2027-01-01T07:00:00Z), exclusively. This means all of December 31, 2026 is included. Codes cannot be redeemed at or after that instant. The end is fixed, not one year from signup. Invalid/expired codes reject registration before creating the account. Duplicate registration never extends an existing grant.
+New registrations can enter **THEREDDOORLAUNCH** in the main-page registration form. Codes are trimmed and case-insensitive. Valid redemption grants complimentary Plus until **January 1, 2027 at 00:00 America/Vancouver** (2027-01-01T08:00:00Z), exclusively. This means all of December 31, 2026 is included. Codes cannot be redeemed at or after that instant. The end is fixed, not one year from signup. Invalid/expired codes reject registration before creating the account. Duplicate registration never extends an existing grant.
 
 The grant is persisted with the account in JSON storage or PostgreSQL and survives signing out and server restarts. Registered sessions derive their tier from the account and expiry on every server lookup. The UI refreshes session status periodically and on focus. No card is collected for the offer; it does not create a Stripe subscription or automatically charge the user when it ends. There is no fake "paid invoice" for complimentary access.
 

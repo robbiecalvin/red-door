@@ -134,17 +134,18 @@ export function CruiseMap({
   }, [defaultCenter, defaultZoom, geo, selectedTravelCenter]);
 
   const banner: React.ReactNode = useMemo(() => {
+    const locationLabel = selectedTravelCenter ? "your saved travel location" : "the default map view";
     if (geo.kind === "denied") {
-      return "Location permission denied. Showing the default map view.";
+      return `Location permission denied. Showing ${locationLabel}.`;
     }
     if (geo.kind === "unavailable") {
-      return "Geolocation is unavailable. Showing the default map view.";
+      return `Geolocation is unavailable. Showing ${locationLabel}.`;
     }
     if (geo.kind === "error") {
-      return `Geolocation error: ${geo.message}`;
+      return `Geolocation error: ${geo.message}${selectedTravelCenter ? " Showing your saved travel location." : ""}`;
     }
     return null;
-  }, [geo]);
+  }, [geo, selectedTravelCenter]);
 
   return (
     <section aria-label="Cruise mode map" style={{ background: "#000000", color: "#FFFFFF", fontFamily: "var(--ui)", display: "flex", flexDirection: "column", gap: 0, minHeight: 0, height: "100%" }}>
@@ -184,7 +185,9 @@ export function CruiseMap({
         </div>
       ) : null}
 
-      {geo.kind !== "granted" ? <p className="rd-caption" role="status">Showing the default map view. This does not publish your location.</p> : null}
+      {geo.kind !== "granted" ? <p className="rd-caption" role="status">
+        {selectedTravelCenter ? "Showing your saved travel location. This does not publish your device location." : "Showing the default map view. This does not publish your location."}
+      </p> : null}
       <div style={{ flex: 1, minHeight: 0, background: "#141418", border: 0, borderRadius: 0, overflow: "hidden", height: typeof height === "number" || typeof height === "string" ? height : 520, position: "relative" }}>
         <MapView
           initialView={view}
@@ -192,6 +195,7 @@ export function CruiseMap({
           visible={visible}
           onMapClick={onTravelLocationSelected}
           cursor={travelPickerArmed ? "crosshair" : "default"}
+          explicitCenter={selectedTravelCenter}
         />
         {typeof onToggleTravelPicker === "function" ? (
           <button

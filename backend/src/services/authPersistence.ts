@@ -174,6 +174,12 @@ export function createAuthPersistence(repository: AuthStateRepository, initial: 
     flush: () => latest,
     healthy: () => !unhealthy && !reconcile,
     recoverForRequest() {
+      // PostgreSQL may be shared by multiple application processes. Refresh
+      // an otherwise-idle snapshot before serving a protected request so a
+      // revocation committed by another process is observed here as well.
+      if (!pending.length && !reloading && !reconcile) {
+        reloading = reconcile = true;
+      }
       if (!recovery) {
         recovery = schedule(pending[pending.length - 1])
           .then(() => !unhealthy && !reconcile)

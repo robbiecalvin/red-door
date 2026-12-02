@@ -84,15 +84,27 @@ export function createAnalyticsService(deps: { secret: string; enabled?: boolean
       state.days[day()] ??= {};
       persist();
     },
-    activity(id: string) {
+    activity(id: string, cohort?: AnalyticsCohort, createdAtMs?: number) {
       if (!enabled) return;
-      const participant = state.participants[tag("actor", id)];
+      const actor = tag("actor", id);
+      let participant = state.participants[actor];
+      // Retention cleanup may remove an inactive participant. A later
+      // consented session is authoritative evidence that measurement is still
+      // allowed, so restore only the pseudonymous participant shell supplied
+      // by the caller; never recreate opted-out accounts implicitly.
+      if (!participant && cohort && Number.isFinite(createdAtMs)) {
+        const signupDay = new Date(createdAtMs as number).toISOString().slice(0, 10);
+        participant = state.participants[actor] = { cohort, signupDay, startedDay: day(), activeDays: [], milestones: [] };
+      }
       if (!participant || participant.activeDays.includes(day())) return;
       participant.activeDays.push(day()); state.days[day()] ??= {}; persist();
     },
     profileCompleted(id: string) { if (enabled) { milestone(id, "profile_completed"); persist(); } },
     message(fromId: string, toId: string) {
       if (!enabled || fromId === toId) return;
+      // Expired conversation relationships must not classify a new message as
+      // a reply before the retention pass runs during persistence.
+      prune();
       const from = tag("actor", fromId), to = tag("actor", toId);
       // Both people must consent before a conversation relationship is measured.
       if (!state.participants[from] || !state.participants[to]) return;

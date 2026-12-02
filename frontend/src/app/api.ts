@@ -2031,10 +2031,15 @@ async function readJsonOrThrow(res: Response): Promise<any> {
   const contentType = res.headers.get("content-type") ?? "";
   const looksJson = contentType.includes("application/json") || (trimmed.startsWith("{") || trimmed.startsWith("["));
   if (looksJson) {
-    const parsed = trimmed.length ? JSON.parse(trimmed) : null;
+    let parsed: any = null;
+    try { parsed = trimmed.length ? JSON.parse(trimmed) : null; } catch { parsed = null; }
     if (res.ok) return parsed;
-    // Backend errors are already in {code,message,context?}; surface verbatim.
-    throw parsed as ServiceError;
+    if (parsed && typeof parsed === "object" && typeof parsed.code === "string" && typeof parsed.message === "string") throw parsed as ServiceError;
+    throw {
+      code: "HTTP_ERROR",
+      message: `API returned ${res.status} ${res.statusText || ""}`.trim(),
+      context: { status: res.status, statusText: res.statusText, bodyPreview: trimmed.slice(0, 160) }
+    } as ServiceError;
   }
   if (res.ok) return null;
   throw {
@@ -2092,11 +2097,12 @@ type LocalChatMediaRecord = Readonly<{
 type LocalUser = Readonly<{
   id: string;
   email: string;
-  password: string;
+  passwordHash: string;
   phoneE164: string;
   verified: boolean;
   userType: "registered" | "subscriber";
   tier: "free" | "premium";
+  role?: "user" | "admin";
   plusExpiresAtMs?: number;
   plusData?: PlusData;
   bannedAtMs?: number | null;
@@ -2121,6 +2127,7 @@ type LocalState = Readonly<{
   presenceByKey: Record<string, LocalPresence>;
   messages: ReadonlyArray<LocalChatMessage>;
   likes: Record<string, ReadonlyArray<string>>;
+  matches: ReadonlyArray<SwipeResponse["match"]>;
   reports: ReadonlyArray<Readonly<{ type: "user" | "message"; actorKey: string; targetKey?: string; messageId?: string; reason: string; createdAtMs: number }>>;
   mediaById: Record<string, LocalMediaRecord>;
   mediaIdByObjectKey: Record<string, string>;
@@ -2161,6 +2168,13 @@ function isLocalApiMode(basePath: string): boolean {
 
 function nowMs(): number {
   return Date.now();
+}
+
+async function hashLocalPassword(password: string): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw { code: "SERVICE_UNAVAILABLE", message: "Local sign-in is unavailable in this browser." } as ServiceError;
+  const digest = await subtle.digest("SHA-256", new TextEncoder().encode(password));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function normalizeLocalMembershipCode(value: string): string {
@@ -2308,6 +2322,7 @@ function emptyLocalState(): LocalState {
     presenceByKey: {},
     messages: [],
     likes: {},
+    matches: [],
     reports: [],
     mediaById: {},
     mediaIdByObjectKey: {},
@@ -2370,21 +2385,22 @@ function readPersistedLocalState(): { revision: number; raw: string | null; stat
 
 function saveLocalState(next: LocalState, revision: number): string | null {
   if (!LOCAL_PERSIST_ENABLED) return null;
+  let serialized: string | null = null;
   try {
     const cutoff = nowMs() - CHAT_RETENTION_MS;
-    const serialized = JSON.stringify({
+    serialized = JSON.stringify({
       ...next, presenceByKey: {}, spotCheckIns: [], spotActions: [],
       cruisingSpots: next.cruisingSpots.map(spot => ({ ...spot, checkInCount: 0 })),
       messages: next.messages.filter(message => message.chatKind !== "cruise" || message.createdAtMs > cutoff),
       [LOCAL_STATE_REVISION_FIELD]: revision
     });
     localStorage.setItem(LOCAL_STATE_KEY, serialized);
-    saveLocalAuthState(next);
-    return serialized;
   } catch {
-    // Storage can be unavailable; local mode degrades to in-memory for this session.
-    return null;
+    // Large media/history snapshots can exceed quota. Continue below so the
+    // lightweight account/session backup still has a chance to persist.
   }
+  saveLocalAuthState(next);
+  return serialized;
 }
 
 function emptyLocalAuthState(): LocalAuthState {
@@ -2501,7 +2517,10 @@ function requireSession(state: LocalState, sessionToken: string): Session {
   if (user && typeof user.bannedAtMs === "number") {
     throw { code: "SESSION_NOT_FOUND", message: "Session not found." } as ServiceError;
   }
-  return user ? { ...session, freePlus: true, tier: hasPlus(user) ? "premium" : "free", plusExpiresAtMs: user.plusExpiresAtMs } : session;
+  if (session.expiresAtMs <= nowMs()) {
+    throw { code: "SESSION_NOT_FOUND", message: "Session expired." } as ServiceError;
+  }
+  return user ? { ...session, freePlus: hasPlus(user), tier: hasPlus(user) ? "premium" : "free", plusExpiresAtMs: user.plusExpiresAtMs } : session;
 }
 
 function requireUserSession(state: LocalState, sessionToken: string): Session {
@@ -2522,6 +2541,10 @@ function requireAdminSession(state: LocalState, sessionToken: string): Session {
 
 function roleForLocalEmail(email: string): "user" | "admin" {
   return LOCAL_ADMIN_EMAILS.has(email.trim().toLowerCase()) ? "admin" : "user";
+}
+
+function roleForLocalUser(user: Pick<LocalUser, "email" | "role">): "user" | "admin" {
+  return user.role ?? roleForLocalEmail(user.email);
 }
 
 function withUpdatedSession(state: LocalState, session: Session): LocalState {
@@ -2702,7 +2725,7 @@ function createLocalApiClient(): Readonly<{
   listChatThreads(
     sessionToken: string,
     chatKind: "cruise" | "date"
-  ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage }>> }>;
+  ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage; unreadCount?: number }>> }>;
   markChatRead(sessionToken: string, chatKind: "cruise" | "date", otherKey: string): Promise<{ readAtMs: number }>;
   initiateChatMediaUpload(
     sessionToken: string,
@@ -2904,7 +2927,7 @@ function createLocalApiClient(): Readonly<{
       const user: LocalUser = {
         id: userId,
         email: normalizedEmail,
-        password,
+        passwordHash: await hashLocalPassword(password),
         phoneE164,
         verified: true,
         userType: "registered",
@@ -2941,10 +2964,10 @@ function createLocalApiClient(): Readonly<{
       const session: Session = {
         sessionToken,
         userType: verifiedUser.userType,
-        freePlus: true,
+        freePlus: hasPlus(verifiedUser),
         tier: hasPlus(verifiedUser) ? "premium" : "free",
         plusExpiresAtMs: verifiedUser.plusExpiresAtMs,
-        role: roleForLocalEmail(normalizedEmail),
+        role: roleForLocalUser(verifiedUser),
         mode: "hybrid",
         userId,
         ageVerified: true,
@@ -2985,15 +3008,21 @@ function createLocalApiClient(): Readonly<{
       const user = state.usersById[userId];
       if (!user.verified) throw { code: "NOT_VERIFIED", message: "Verify your email first." } as ServiceError;
       if (typeof user.bannedAtMs === "number") throw { code: "INVALID_CREDENTIALS", message: "Invalid credentials." } as ServiceError;
-      if (user.password !== password) throw { code: "INVALID_CREDENTIALS", message: "Invalid credentials." } as ServiceError;
+      const passwordHash = await hashLocalPassword(password);
+      const legacyPassword = (user as LocalUser & { password?: unknown }).password;
+      if (user.passwordHash !== passwordHash && legacyPassword !== password) throw { code: "INVALID_CREDENTIALS", message: "Invalid credentials." } as ServiceError;
+      const migratedUser: LocalUser = user.passwordHash === passwordHash ? user : (() => {
+        const { password: _password, ...withoutPlaintext } = user as LocalUser & { password?: unknown };
+        return { ...withoutPlaintext, passwordHash } as LocalUser;
+      })();
       const sessionToken = randomId("session");
       const session: Session = {
         sessionToken,
         userType: user.userType,
-        freePlus: true,
+        freePlus: hasPlus(user),
         tier: hasPlus(user) ? "premium" : "free",
         plusExpiresAtMs: user.plusExpiresAtMs,
-        role: roleForLocalEmail(normalizedEmail),
+        role: roleForLocalUser(migratedUser),
         mode: "hybrid",
         userId,
         ageVerified: true,
@@ -3002,6 +3031,7 @@ function createLocalApiClient(): Readonly<{
       };
       writeState({
         ...state,
+        usersById: { ...state.usersById, [userId]: migratedUser },
         sessionsByToken: { ...state.sessionsByToken, [sessionToken]: session }
       });
       return {
@@ -3085,7 +3115,11 @@ function createLocalApiClient(): Readonly<{
             if (!presence.key.startsWith("user:")) return true;
             const userId = presence.key.slice("user:".length).trim();
             return !bannedUserIds.has(userId);
-          })
+          }).map((presence) => ({
+            ...presence,
+            lat: approximateCoordinate(presence.lat),
+            lng: approximateCoordinate(presence.lng)
+          }))
         )
       };
     },
@@ -3126,11 +3160,21 @@ function createLocalApiClient(): Readonly<{
       if (direction === "like") current.add(toUserId);
       else current.delete(toUserId);
       const likes = { ...state.likes, [from]: [...current] };
-      writeState({ ...state, likes });
+      const existing = state.matches.find(match => match && new Set([match.userA, match.userB]).size === 2 &&
+        match.userA === (from < toUserId ? from : toUserId) && match.userB === (from < toUserId ? toUserId : from));
       const reciprocal = (likes[toUserId] ?? []).includes(from);
-      return reciprocal
-        ? { matchCreated: true, match: { matchId: randomId("match"), userA: from, userB: toUserId, createdAtMs: nowMs() } }
-        : { matchCreated: false };
+      if (reciprocal) {
+        if (existing) {
+          writeState({ ...state, likes });
+          return { matchCreated: false, match: clone(existing) };
+        }
+        const match = { matchId: randomId("match"), userA: from < toUserId ? from : toUserId,
+          userB: from < toUserId ? toUserId : from, createdAtMs: nowMs() } as const;
+        writeState({ ...state, likes, matches: [...state.matches, match] });
+        return { matchCreated: true, match };
+      }
+      writeState({ ...state, likes });
+      return { matchCreated: false };
     },
     async sendChat(
       sessionToken: string,
@@ -3180,23 +3224,25 @@ function createLocalApiClient(): Readonly<{
     async listChatThreads(
       sessionToken: string,
       chatKind: "cruise" | "date"
-    ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage }>> }> {
+  ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage; unreadCount?: number }>> }> {
       const state = readState();
       const session = requireSession(state, sessionToken);
       const me = actorKeyForSession(session);
       const latestByPeer = new Map<string, LocalChatMessage>();
+      const unreadByPeer = new Map<string, number>();
       for (const message of state.messages) {
         if (message.chatKind !== chatKind) continue;
         if (chatKind === "cruise" && isCruiseSpotThreadKey(message.toKey)) continue;
         if (message.fromKey !== me && message.toKey !== me) continue;
         const peer = message.fromKey === me ? message.toKey : message.fromKey;
+        if (message.fromKey === peer && message.toKey === me && !message.readAtMs) unreadByPeer.set(peer, (unreadByPeer.get(peer) ?? 0) + 1);
         const current = latestByPeer.get(peer);
         if (!current || message.createdAtMs > current.createdAtMs) {
           latestByPeer.set(peer, message);
         }
       }
       const threads = Array.from(latestByPeer.entries())
-        .map(([otherKey, lastMessage]) => ({ otherKey, lastMessage }))
+        .map(([otherKey, lastMessage]) => ({ otherKey, lastMessage, unreadCount: unreadByPeer.get(otherKey) ?? 0 }))
         .sort((a, b) => b.lastMessage.createdAtMs - a.lastMessage.createdAtMs);
       return { threads: clone(threads) };
     },
@@ -3349,7 +3395,10 @@ function createLocalApiClient(): Readonly<{
     },
     async getPublicMediaUrl(mediaId: string): Promise<{ downloadUrl: string }> {
       const state = readState();
-      if (state.mediaById[mediaId]?.kind === "photo_private") throw { code: "FORBIDDEN", message: "Private album access required." };
+      const media = state.mediaById[mediaId];
+      if (!media || !["photo_main", "photo_gallery", "video"].includes(media.kind)) {
+        throw { code: "FORBIDDEN", message: "This media is not public." } as ServiceError;
+      }
       return { downloadUrl: resolveMediaDataUrl(state, mediaId) };
     },
     async upsertMyProfile(sessionToken: string, payload: ProfileUpdatePayload): Promise<{ profile: UserProfile }> {
@@ -3808,7 +3857,7 @@ function createLocalApiClient(): Readonly<{
       const state = readState();
       const cutoff = nowMs() - ACTIVE_SPOT_CHECK_IN_MS;
       const active = state.spotCheckIns.filter(row => row.checkedInAtMs > cutoff);
-      return { spots: clone(state.cruisingSpots.map(spot => ({
+      return { spots: clone(state.cruisingSpots.filter(spot => spot.moderationStatus !== "rejected").map(spot => ({
         ...spot, checkInCount: active.filter(row => row.spotId === spot.spotId).length
       }))) };
     },
@@ -3916,6 +3965,7 @@ function createLocalApiClient(): Readonly<{
       const idx = state.submissions.findIndex((s) => s.submissionId === submissionId);
       if (idx < 0) throw { code: "SUBMISSION_NOT_FOUND", message: "Submission not found." } as ServiceError;
       const current = state.submissions[idx];
+      if (current.moderationStatus === "rejected") throw { code: "SUBMISSION_NOT_FOUND", message: "Submission not found." } as ServiceError;
       const updated: Submission = { ...current, viewCount: current.viewCount + 1 };
       const next = [...state.submissions];
       next[idx] = updated;
@@ -3926,6 +3976,10 @@ function createLocalApiClient(): Readonly<{
       const state = readState();
       const idx = state.submissions.findIndex((s) => s.submissionId === submissionId);
       if (idx < 0) throw { code: "SUBMISSION_NOT_FOUND", message: "Submission not found." } as ServiceError;
+      if (state.submissions[idx].moderationStatus === "rejected") {
+        throw { code: "SUBMISSION_NOT_FOUND", message: "Submission not found." } as ServiceError;
+      }
+      if (!Number.isFinite(stars)) throw { code: "RATING_OUT_OF_RANGE", message: "Rating must be a finite number." } as ServiceError;
       const bounded = Math.max(1, Math.min(5, Math.round(stars)));
       const current = state.submissions[idx];
       const updated: Submission = {
@@ -3947,7 +4001,7 @@ function createLocalApiClient(): Readonly<{
           email: user.email,
           userType: user.userType,
           tier: user.tier,
-          role: roleForLocalEmail(user.email),
+          role: roleForLocalUser(user),
           ageVerified: true,
           emailVerified: user.verified === true,
           bannedAtMs: user.bannedAtMs ?? null,
@@ -4001,11 +4055,12 @@ function createLocalApiClient(): Readonly<{
       const user: LocalUser = {
         id: userId,
         email: normalizedEmail,
-        password: userData.password,
+        passwordHash: await hashLocalPassword(userData.password),
         phoneE164: userData.phoneE164 || "",
         verified: true,
         userType: userData.userType === "subscriber" ? "subscriber" : "registered",
-        tier: userData.tier
+        tier: userData.tier,
+        role: userData.role
       };
       writeState({
         ...state,
@@ -4313,7 +4368,7 @@ export function apiClient(basePath = "/api"): Readonly<{
   listChatThreads(
     sessionToken: string,
     chatKind: "cruise" | "date"
-  ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage }>> }>;
+  ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage; unreadCount?: number }>> }>;
   markChatRead(sessionToken: string, chatKind: "cruise" | "date", otherKey: string): Promise<{ readAtMs: number }>;
   initiateChatMediaUpload(
     sessionToken: string,
@@ -4436,7 +4491,11 @@ export function apiClient(basePath = "/api"): Readonly<{
     },
     async memberPhoto(token,userId,purpose) {const route=purpose==="approved-photo-preview"?`/media-review/photos/${encodeURIComponent(userId)}/preview`:purpose==="approved-chat-media-preview"?`/media-review/chat-media/${encodeURIComponent(userId)}/preview`:purpose==="group-photo-preview"?`/media-review/group-photos/${encodeURIComponent(userId)}/preview`:purpose==="group-photo"?`/public-postings/event/${encodeURIComponent(userId)}/photo`:purpose==="reported-media"?`/admin/safety-reports/${encodeURIComponent(userId)}/media`:purpose==="priority"?`/admin/membership/priority/${encodeURIComponent(userId)}/proof`:`/admin/photo-verifications/${encodeURIComponent(userId)}/photo`;const response=await fetch(`${basePath}${route}`,{headers:headers(token),cache:"no-store"});if(!response.ok){await readJsonOrThrow(response);throw new Error("Media unavailable.");}return response.blob();},
     async requestPasswordReset(email) { return readJsonOrThrow(await fetch(`${basePath}/auth/password-reset/request`, { method: "POST", headers: headers(), body: JSON.stringify({ email }) })) as Promise<{ message: string }>; },
-    async confirmPasswordReset(token, password) { return readJsonOrThrow(await fetch(`${basePath}/auth/password-reset/confirm`, { method: "POST", headers: headers(), body: JSON.stringify({ token, password }) })) as Promise<{ ok: true }>; },
+    async confirmPasswordReset(token, password) {
+      const result = await readJsonOrThrow(await fetch(`${basePath}/auth/password-reset/confirm`, { method: "POST", headers: headers(), body: JSON.stringify({ token, password }) }));
+      if (!result || result.ok !== true) throw { code: "INVALID_RESPONSE", message: "Password reset confirmation was not acknowledged." } as ServiceError;
+      return { ok: true };
+    },
     async getGoogleSignInChallenge() {
       const response = await fetch(`${basePath}/auth/google/challenge`, { method: "POST", cache: "no-store" });
       if (response.status === 404) return null;
@@ -4629,11 +4688,11 @@ export function apiClient(basePath = "/api"): Readonly<{
     async listChatThreads(
       sessionToken: string,
       chatKind: "cruise" | "date"
-    ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage }>> }> {
+    ): Promise<{ threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage; unreadCount?: number }>> }> {
       const url = new URL(`${basePath}/chat/threads`, window.location.origin);
       url.searchParams.set("chatKind", chatKind);
       const res = await fetch(url.toString(), { method: "GET", headers: headers(sessionToken) });
-      return (await readJsonOrThrow(res)) as { threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage }>> };
+      return (await readJsonOrThrow(res)) as { threads: ReadonlyArray<Readonly<{ otherKey: string; peerDisplayName?: string; lastMessage: LocalChatMessage; unreadCount?: number }>> };
     },
     async markChatRead(sessionToken: string, chatKind: "cruise" | "date", otherKey: string): Promise<{ readAtMs: number }> {
       const res = await fetch(`${basePath}/chat/read`, {

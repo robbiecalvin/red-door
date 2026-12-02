@@ -144,9 +144,20 @@ export function installGroupDmRoutes(app: Express, deps: {
         throw new MemberError("RATE_LIMITED", "Wait before sending another message.", 429);
       }
       const message = { id: randomUUID(), authorId: user.userId, text: content, createdAtMs };
-      group.messages = [...messages, message].slice(-200);
+      // Retention, rather than an arbitrary count, owns message deletion. Keep
+      // older unexpired rows available for paginated/read and report paths.
+      group.messages = [...messages, message];
       return message;
     });
     return res.status(201).json({ message });
   }));
+
+  // The scheduled server sweep calls this without requiring a group member to
+  // open the conversation. Keep the read-path filter as a second safeguard.
+  return () => write(groups => {
+    const cutoff = Date.now() - CHAT_RETENTION_MS;
+    for (const group of groups) {
+      group.messages = group.messages.filter(message => message.createdAtMs >= cutoff);
+    }
+  });
 }

@@ -123,7 +123,7 @@ export function createSubmissionsService(deps?: Readonly<{ nowMs?: () => number;
     recordView(submissionId: unknown): Result<Submission> {
       if (typeof submissionId !== "string" || submissionId.trim() === "") return err("INVALID_INPUT", "Invalid submission id.");
       const existing = byId.get(submissionId.trim());
-      if (!existing) return err("SUBMISSION_NOT_FOUND", "Submission not found.");
+      if (!existing || existing.moderationStatus !== "approved") return err("SUBMISSION_NOT_FOUND", "Submission not found.");
       const next: Submission = { ...existing, viewCount: existing.viewCount + 1 };
       byId.set(next.submissionId, next);
       return ok(next);
@@ -132,7 +132,7 @@ export function createSubmissionsService(deps?: Readonly<{ nowMs?: () => number;
     rate(submissionId: unknown, stars: unknown): Result<Submission> {
       if (typeof submissionId !== "string" || submissionId.trim() === "") return err("INVALID_INPUT", "Invalid submission id.");
       const existing = byId.get(submissionId.trim());
-      if (!existing) return err("SUBMISSION_NOT_FOUND", "Submission not found.");
+      if (!existing || existing.moderationStatus !== "approved") return err("SUBMISSION_NOT_FOUND", "Submission not found.");
 
       if (typeof stars !== "number" || !Number.isFinite(stars) || Math.trunc(stars) !== stars) {
         return err("RATING_OUT_OF_RANGE", "Rating must be an integer from 1 to 5.", { min: 1, max: 5 });

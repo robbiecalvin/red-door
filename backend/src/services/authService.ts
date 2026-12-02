@@ -1,6 +1,5 @@
 import type { PolicyAcceptance } from "../../../shared/registrationPolicy";
 import { MARKETING_CONSENT_VERSION } from "../../../shared/marketing";
-import { isPriorityInvitation } from "../../../shared/membership";
 import { effectivePlusExpiry, hasPlus, launchGrant, promoCode as normalizePromoCode, PROVIDER_LAUNCH_CODE, type PlusData } from "../../../shared/plus";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -24,7 +23,8 @@ export type ErrorCode =
   | "EMAIL_VERIFICATION_REQUIRED"
   | "INVALID_VERIFICATION_CODE"
   | "USER_NOT_FOUND"
-  | "USER_BANNED";
+  | "USER_BANNED"
+  | "STORAGE_ERROR";
 
 export type ServiceError = {
   code: ErrorCode;
@@ -106,6 +106,7 @@ export type AuthService = Readonly<{
   resendVerificationCode(email: string): Result<RegisterResult>;
   login(email: string, password: string): Result<VerifyEmailResult>;
   loginWithGoogle(identity: GoogleIdentity): Result<LoginResult>;
+  linkGoogle(userId: string, identity: GoogleIdentity): Result<LoginResult>;
   registerWithGoogle(identity: GoogleIdentity, age: number, phoneE164: string, promoCode?: string, analyticsConsent?: boolean, marketingConsent?: boolean, acceptedPolicy?: PolicyAcceptance): Result<LoginResult>;
   resolveJWT(token: string): Result<Session>;
   issueJWT(user: Pick<StoredUser, "id" | "email" | "userType" | "tier" | "role">): Result<string>;
@@ -588,8 +589,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       ? [...usersById.values()].find(u => u.plusData?.priorityReferralCode === requestedCode &&
         u.plusData.priorityApprovedAtMs !== undefined && !u.bannedAtMs && u.emailVerified)
       : undefined;
-    const priorityInvited = isPriorityInvitation(requestedCode);
-    try { if (!referralOwner && !priorityInvited) plusExpiresAtMs = launchGrant(promoCode, nowMs()); }
+    try { if (!referralOwner) plusExpiresAtMs = launchGrant(promoCode, nowMs()); }
     catch (e) { return err("UNAUTHORIZED_ACTION", (e as Error).message); }
     const salt = crypto.randomBytes(PASSWORD_SALT_BYTES);
     const hash = hashPassword(password, salt);
@@ -605,9 +605,6 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       plusData: { analyticsConsent: analyticsConsent === true, ...(acceptedPolicy ? { registrationPolicy: { ...acceptedPolicy, acceptedAtMs: now, source: "registration" as const } } : {}), ...(marketingConsent === true ? {
         marketing: { enabled: true, token: crypto.randomBytes(32).toString("hex"),
           history: [{ enabled: true, atMs: now, source: "registration", version: MARKETING_CONSENT_VERSION }] }
-      } : {}), ...(priorityInvited ? {
-        priorityInvited: true, priorityApprovedAtMs: now,
-        priorityReferralCode: `BX-${crypto.randomUUID().replace(/-/g, "").toUpperCase()}`
       } : {}), ...(referralOwner ? { priorityReferralOwnerId: referralOwner.id } : {}), ...(plusExpiresAtMs ? {redeemedPromoCodes:[normalizePromoCode(promoCode)],providerTutorialPending:!deps.emailOnlyVerification && normalizePromoCode(promoCode)===PROVIDER_LAUNCH_CODE} : {}) },
       role: "user",
       ageVerified: Boolean(google),
@@ -656,9 +653,18 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       if (!user || !user.passwordResetExpiresAtMs || nowMs() >= user.passwordResetExpiresAtMs || typeof user.bannedAtMs === "number") return err("UNAUTHORIZED_ACTION", "Invalid or expired reset link.");
       const salt = crypto.randomBytes(PASSWORD_SALT_BYTES);
       const next: StoredUser = { ...user, ...(user.plusData?.customerImport?.completed ? { emailVerified: true, emailOwnershipVerifiedAtMs: nowMs() } : {}), passwordSaltB64: salt.toString("base64"), passwordHashB64: hashPassword(password, salt).toString("base64"), passwordResetTokenHash: undefined, passwordResetExpiresAtMs: undefined };
+      const previousSessions = [...sessionsByToken.entries()];
       usersByEmail.set(next.email, next); usersById.set(next.id, next);
-      for (const [key, session] of sessionsByToken) if (session.userId === user.id) sessionsByToken.delete(key);
-      persistUsers(); notifyStateChanged(); return ok(undefined);
+      for (const [key, session] of previousSessions) if (session.userId === user.id) sessionsByToken.delete(key);
+      try {
+        persistUsers();
+      } catch {
+        usersByEmail.set(user.email, user); usersById.set(user.id, user);
+        sessionsByToken.clear();
+        for (const [key, session] of previousSessions) sessionsByToken.set(key, session);
+        return err("STORAGE_ERROR", "Unable to save account changes. Please retry.");
+      }
+      notifyStateChanged(); return ok(undefined);
     },
     createGuestSession(): Result<GuestSessionResult> {
       const session = createGuestSessionInternal(nowMs());
@@ -725,6 +731,7 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
         return err("INVALID_VERIFICATION_CODE", "Invalid or expired verification code.");
       }
 
+      const wasAdmin = normalizeRole(user.role) === "admin";
       const verifiedUser: StoredUser = {
         ...user,
         emailVerified: true,
@@ -738,6 +745,15 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       usersByEmail.set(verifiedUser.email, verifiedUser);
       usersById.set(verifiedUser.id, verifiedUser);
       persistUsers();
+
+      // Promotion invalidates every session issued before the administrator
+      // verification. The freshly issued session below is the only session
+      // that may carry the new role.
+      if (!wasAdmin && verifiedUser.role === "admin") {
+        for (const [token, session] of sessionsByToken) {
+          if (session.userId === verifiedUser.id) sessionsByToken.delete(token);
+        }
+      }
 
       const now = nowMs();
       const session = createSessionForUser(verifiedUser, now);
@@ -829,6 +845,22 @@ export function createAuthService(deps: AuthServiceDeps): AuthService {
       }
       const banned = assertNotBanned(user);
       if (!banned.ok) return banned;
+      if (user.googleSubject === subject) return ok(signInUser(user));
+      if (user.googleSubject || googleSubjectInUse(subject)) {
+        return err("UNAUTHORIZED_ACTION", "Use the Google account linked to your Badehaus X account.");
+      }
+      return err("UNAUTHORIZED_ACTION", "Sign in with your password before linking a Google account.");
+    },
+    linkGoogle(userId, { email, subject }) {
+      const user = usersById.get(userId);
+      if (!user || normalizeEmail(email) !== user.email || !user.emailVerified) {
+        return err("UNAUTHORIZED_ACTION", "The Google account email must match your verified Badehaus X account.");
+      }
+      const banned = assertNotBanned(user);
+      if (!banned.ok) return banned;
+      if (user.role === "admin" || adminEmails.has(user.email)) {
+        return err("UNAUTHORIZED_ACTION", "Administrator accounts must use password sign-in.");
+      }
       if (user.googleSubject === subject) return ok(signInUser(user));
       if (user.googleSubject || googleSubjectInUse(subject)) {
         return err("UNAUTHORIZED_ACTION", "Use the Google account linked to your Badehaus X account.");

@@ -33,7 +33,14 @@ it("stores approximate imported schedules and does not activate member travel mo
       });
       expect(await response.json()).toMatchObject({ results: [{ status: "imported" }] });
       const imported = auth.snapshotState().users.find(row => row.email === email);
-      expect(imported?.plusData?.customerImport?.scheduledLocations).toMatchObject([{ area: "Fixture", lat: 49.28, lng: -123.12 }]);
+      const importedPoint = imported?.plusData?.customerImport?.scheduledLocations?.[0];
+      expect(importedPoint?.area).toBe("Fixture");
+      expect(importedPoint?.lat).toBeGreaterThanOrEqual(49.27);
+      expect(importedPoint?.lat).toBeLessThanOrEqual(49.29);
+      expect(importedPoint?.lng).toBeGreaterThanOrEqual(-123.13);
+      expect(importedPoint?.lng).toBeLessThanOrEqual(-123.11);
+      expect(importedPoint?.lat).not.toBe(49.28);
+      expect(importedPoint?.lng).not.toBe(-123.12);
       const profile = await repo.getByUserId(imported!.id);
       expect(profile).toMatchObject({ displayName: "Fixture import" });
       expect(profile?.travelMode).toBeUndefined();

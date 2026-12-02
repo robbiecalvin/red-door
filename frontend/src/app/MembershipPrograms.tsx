@@ -1,6 +1,5 @@
 import { PayoutContact } from "./PayoutContact";
 import { referralCurrency, type ReferralSummary } from "../../../shared/referralSummary";
-import { PRIORITY_INVITATION_CODE } from "../../../shared/membership";
 import React, { useEffect, useState } from "react";
 import type { apiClient, PlusStatus, Session } from "./api";
 
@@ -11,8 +10,8 @@ export function MembershipPrograms({ api, session }: Props) {
   const [referrals, setReferrals] = useState<ReferralSummary | null>(null);
   const [status, setStatus] = useState<PlusStatus | null>(null);
   const [queue, setQueue] = useState<Queue | null>(null);
-  const [code, setCode] = useState("");
   const [email, setEmail] = useState("");
+  const [priorityEmail, setPriorityEmail] = useState("");
   const [radius, setRadius] = useState("100");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -22,7 +21,7 @@ export function MembershipPrograms({ api, session }: Props) {
   useEffect(() => {
     let active = true;
     if (!session.userId) return;
-    void api.getPlus(token).then(result => { if (active) { setStatus(result); if (result.priorityInvited || result.priorityPending) setCode(PRIORITY_INVITATION_CODE); } }).catch((cause: { message?: string }) => { if (active) setError(cause.message ?? "Unable to load membership status."); });
+    void api.getPlus(token).then(result => { if (active) setStatus(result); }).catch((cause: { message?: string }) => { if (active) setError(cause.message ?? "Unable to load membership status."); });
     if (session.role === "admin") {
       void api.memberRequest<Queue>(token, "/admin/membership/priority").then(result => {
         if (active) { setQueue(result); setRadius(String(result.radiusKm)); }
@@ -97,13 +96,13 @@ export function MembershipPrograms({ api, session }: Props) {
           </section>}
       </div>}
       <button type="button" className="rd-btn rd-priority-resign" disabled={busy} onClick={() => void run(() => api.memberRequest(token, "/membership/priority/resign", {}), "Priority membership ended.")}>Resign from Priority</button>
-    </> : <form onSubmit={event => {
+    </> : status?.priorityInvited ? <form onSubmit={event => {
       event.preventDefault();
-      void run(() => api.memberRequest(token, "/membership/priority/apply", { code }), "Priority membership activated.");
+      void run(() => api.memberRequest(token, "/membership/priority/apply", {}), "Priority membership activated.");
     }}>
-      <label className="rd-field"><span>Priority invitation code</span><input className="rd-input" autoComplete="off" maxLength={80} value={code} onChange={event => setCode(event.target.value)} required /></label>
-      <button className="rd-btn" disabled={busy || !code.trim()}>Redeem Priority code</button>
-    </form>}
+      <p>Your account has a Priority invitation.</p>
+      <button className="rd-btn" disabled={busy}>Redeem Priority invitation</button>
+    </form> : <p>Priority membership is invitation-only. Contact an administrator if you have been invited.</p>}
     {queue ? <>
       <h3>Membership administration</h3>
       <form onSubmit={event => {
@@ -112,6 +111,13 @@ export function MembershipPrograms({ api, session }: Props) {
       }}>
         <label className="rd-field"><span>Founding Member account email</span><input className="rd-input" type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
         <button className="rd-btn" disabled={busy || !email.trim()}>Grant Founding Membership</button>
+      </form>
+      <form onSubmit={event => {
+        event.preventDefault();
+        void run(() => api.memberRequest(token, "/admin/membership", { action: "invite-priority", email: priorityEmail }), "Priority invitation granted.");
+      }}>
+        <label className="rd-field"><span>Priority account email</span><input className="rd-input" type="email" value={priorityEmail} onChange={event => setPriorityEmail(event.target.value)} required /></label>
+        <button className="rd-btn" disabled={busy || !priorityEmail.trim()}>Grant Priority invitation</button>
       </form>
       <form onSubmit={event => {
         event.preventDefault();

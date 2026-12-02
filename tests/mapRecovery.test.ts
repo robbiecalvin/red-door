@@ -17,6 +17,13 @@ describe("Map failure recovery independent of GPS and presence",()=>{
     const publish=jest.fn(),reload=jest.fn(),map=new MapRecovery(publish,reload);
     map.error();map.ready();jest.advanceTimersByTime(90000);expect(reload).not.toHaveBeenCalled();map.dispose();
   });
+  it("resets the retry budget after a recovered render",()=>{
+    const publish=jest.fn(),reload=jest.fn(),map=new MapRecovery(publish,reload);
+    map.error();jest.advanceTimersByTime(1000);map.error();jest.advanceTimersByTime(3000);map.error();jest.advanceTimersByTime(8000);
+    expect(reload).toHaveBeenCalledTimes(3);
+    map.ready();map.error();jest.advanceTimersByTime(1000);
+    expect(reload).toHaveBeenCalledTimes(4);map.dispose();
+  });
   it("Given renderer failure or a StrictMode cleanup When timers advance Then never reinitializes or publishes after disposal",()=>{
     const publish=jest.fn(),reload=jest.fn(),map=new MapRecovery(publish,reload);
     map.error(true);map.retry();map.ready();expect(publish).toHaveBeenLastCalledWith("fatal");map.dispose();publish.mockClear();map.error();map.connectivity(true);jest.advanceTimersByTime(90000);expect(publish).not.toHaveBeenCalled();expect(reload).not.toHaveBeenCalled();

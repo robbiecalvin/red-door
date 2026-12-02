@@ -102,6 +102,7 @@ export type PostingInput = Readonly<{
 export type PublicPostingsState = Readonly<{
   posts: ReadonlyArray<Posting>;
   groupDiscussions?: Readonly<Record<string, readonly GroupDiscussionMessage[]>>;
+  groupDiscussionRate?: Readonly<Record<string, readonly number[]>>;
 }>;
 
 export type EventInvite = Readonly<{
@@ -195,6 +196,7 @@ export function createPublicPostingsService(
   const idFactory = deps?.idFactory ?? (() => `post_${Math.random().toString(16).slice(2)}_${Date.now()}`);
   const posts: Array<Posting> = [];
   const groupDiscussions = new Map<string, readonly GroupDiscussionMessage[]>();
+  const groupMessageRate = new Map<string, number[]>();
 
   const persistenceFilePath = deps?.persistenceFilePath;
   const onStateChanged = deps?.onStateChanged;
@@ -205,9 +207,10 @@ export function createPublicPostingsService(
 
   function snapshotStateInternal(): PublicPostingsState {
     const now = nowMs();
+    const rate = Object.fromEntries([...groupMessageRate].map(([key, timestamps]) => [key, timestamps.filter(time => time > now - 60_000)]));
     return { posts: [...posts], groupDiscussions: Object.fromEntries(
       [...groupDiscussions].map(([postingId, messages]) => [postingId, recentDiscussion(messages, now)])
-    ) };
+    ), ...(Object.keys(rate).length ? { groupDiscussionRate: rate } : {}) };
   }
 
   function notifyStateChanged(): void {
@@ -248,6 +251,7 @@ export function createPublicPostingsService(
     const initial = deps?.initialState;
     if (initial && Array.isArray(initial.posts)) {
       posts.splice(0, posts.length, ...initial.posts);
+      loadRate(initial.groupDiscussionRate);
       if (loadDiscussions(initial.groupDiscussions)) persistState();
       return;
     }
@@ -255,10 +259,20 @@ export function createPublicPostingsService(
     if (!fs.existsSync(persistenceFilePath)) return;
     const raw = fs.readFileSync(persistenceFilePath, "utf8");
     if (!raw.trim()) return;
-    const parsed = JSON.parse(raw) as { version?: unknown; posts?: unknown; groupDiscussions?: PublicPostingsState["groupDiscussions"] };
+    const parsed = JSON.parse(raw) as { version?: unknown; posts?: unknown; groupDiscussions?: PublicPostingsState["groupDiscussions"]; groupDiscussionRate?: PublicPostingsState["groupDiscussionRate"] };
     if (parsed.version !== 1 || !Array.isArray(parsed.posts)) return;
     posts.splice(0, posts.length, ...(parsed.posts as Posting[]));
+    loadRate(parsed.groupDiscussionRate);
     if (loadDiscussions(parsed.groupDiscussions)) persistState();
+  }
+
+  function loadRate(stored?: PublicPostingsState["groupDiscussionRate"]): void {
+    const now = nowMs();
+    for (const [key, values] of Object.entries(stored ?? {})) {
+      if (!Array.isArray(values)) continue;
+      const recent = values.filter(value => typeof value === "number" && Number.isFinite(value) && value > now - 60_000);
+      if (recent.length) groupMessageRate.set(key, recent);
+    }
   }
 
   function loadDiscussions(stored?: PublicPostingsState["groupDiscussions"]): boolean {
@@ -287,6 +301,7 @@ export function createPublicPostingsService(
     for (let i = posts.length - 1; i >= 0; i -= 1) {
       if (isEventExpired(posts[i]) || isAdExpired(posts[i])) {
         groupDiscussions.delete(posts[i].postingId);
+        for (const key of groupMessageRate.keys()) if (key.startsWith(`${posts[i].postingId}::`)) groupMessageRate.delete(key);
         posts.splice(i, 1);
       }
     }
@@ -332,11 +347,14 @@ export function createPublicPostingsService(
     const [posting] = posts.splice(index, 1);
     const messages = groupDiscussions.get(posting.postingId);
     groupDiscussions.delete(posting.postingId);
+    const rateEntries = [...groupMessageRate.entries()].filter(([key]) => key.startsWith(`${posting.postingId}::`));
+    for (const [key] of rateEntries) groupMessageRate.delete(key);
     try {
       persistState();
     } catch (error) {
       posts.splice(index, 0, posting);
       if (messages) groupDiscussions.set(posting.postingId, messages);
+      for (const [key, values] of rateEntries) groupMessageRate.set(key, values);
       throw error;
     }
     return { postingId: posting.postingId };
@@ -374,6 +392,7 @@ export function createPublicPostingsService(
         if (removed.has(id)) groupDiscussions.delete(id);
         else groupDiscussions.set(id, messages.filter(message => message.authorUserId !== userId));
       }
+      for (const key of groupMessageRate.keys()) if (key.endsWith(`::${userId}`)) groupMessageRate.delete(key);
       persistState();
     },
 
@@ -712,9 +731,13 @@ export function createPublicPostingsService(
       const previous = groupDiscussions.get(posting.postingId);
       const now = nowMs();
       const messages = recentDiscussion(previous ?? [], now);
-      if (messages.filter(message => message.authorUserId === userId && now - message.createdAtMs < 60_000).length >= 20) {
+      const rateKey = `${posting.postingId}::${userId}`;
+      const timestamps = (groupMessageRate.get(rateKey) ?? []).filter(time => time > now - 60_000);
+      if (timestamps.length >= 20) {
         return err("RATE_LIMITED", "Wait before sending another message.");
       }
+      timestamps.push(now);
+      groupMessageRate.set(rateKey, timestamps);
       const message = { messageId: randomUUID(), authorUserId: userId, text, createdAtMs: now };
       groupDiscussions.set(posting.postingId, [...messages, message].slice(-100));
       try {
@@ -722,6 +745,7 @@ export function createPublicPostingsService(
       } catch (error) {
         if (previous) groupDiscussions.set(posting.postingId, previous);
         else groupDiscussions.delete(posting.postingId);
+        groupMessageRate.set(rateKey, timestamps.slice(0, -1));
         throw error;
       }
       return ok(message);
@@ -746,15 +770,22 @@ export function createPublicPostingsService(
       if (idx < 0) return err("POSTING_NOT_FOUND", "Posting not found.");
       const adminUserId = typeof adminSession.userId === "string" && adminSession.userId.trim() ? adminSession.userId : "system";
       const reasonText = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 500) : undefined;
-      posts[idx] = {
+      const previous = posts[idx];
+      const next: Posting = {
         ...posts[idx],
         moderationStatus: "approved",
         moderatedAtMs: nowMs(),
         moderatedByUserId: adminUserId,
         ...(reasonText ? { moderationReason: reasonText } : {})
       };
-      persistState();
-      return ok(redactPostingForViewer(posts[idx], adminSession, nowMs()));
+      posts[idx] = next;
+      try {
+        persistState();
+      } catch (error) {
+        posts[idx] = previous;
+        throw error;
+      }
+      return ok(redactPostingForViewer(next, adminSession, nowMs()));
     },
 
     reject(adminSession: SessionLike, postingId: unknown, reason?: unknown): Result<Posting> {
@@ -764,15 +795,22 @@ export function createPublicPostingsService(
       if (idx < 0) return err("POSTING_NOT_FOUND", "Posting not found.");
       const adminUserId = typeof adminSession.userId === "string" && adminSession.userId.trim() ? adminSession.userId : "system";
       const reasonText = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 500) : undefined;
-      posts[idx] = {
+      const previous = posts[idx];
+      const next: Posting = {
         ...posts[idx],
         moderationStatus: "rejected",
         moderatedAtMs: nowMs(),
         moderatedByUserId: adminUserId,
         ...(reasonText ? { moderationReason: reasonText } : {})
       };
-      persistState();
-      return ok(redactPostingForViewer(posts[idx], adminSession, nowMs()));
+      posts[idx] = next;
+      try {
+        persistState();
+      } catch (error) {
+        posts[idx] = previous;
+        throw error;
+      }
+      return ok(redactPostingForViewer(next, adminSession, nowMs()));
     },
 
     remove(postingId: unknown): Result<{ postingId: string }> {

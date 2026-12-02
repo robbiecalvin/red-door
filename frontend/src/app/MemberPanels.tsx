@@ -7,9 +7,32 @@ import { Sheet } from "./Sheet";
 type Props={api:ReturnType<typeof apiClient>;session:Session};
 export function useMember({api,session}:Props){
   const [data,setData]=useState<MemberSettings|null>(null),[error,setError]=useState(""),[busy,setBusy]=useState(false);
-  async function refresh(){if(!session.userId)return;try{setData(await api.memberRequest<MemberSettings>(session.sessionToken,"/members/me"));setError("");}catch(e){setError((e as Error).message);}}
+  const refreshGeneration = useRef(0);
+  async function refresh(){
+    if(!session.userId)return;
+    const generation = ++refreshGeneration.current;
+    try {
+      const next = await api.memberRequest<MemberSettings>(session.sessionToken,"/members/me");
+      if (generation !== refreshGeneration.current) return;
+      setData(next); setError("");
+    } catch(e) {
+      if (generation === refreshGeneration.current) setError((e as Error).message);
+    }
+  }
   useEffect(()=>{void refresh();const update=()=>void refresh();window.addEventListener("rd:member-updated",update);return()=>window.removeEventListener("rd:member-updated",update);},[api,session.sessionToken,session.tier,session.plusExpiresAtMs]);
-  async function save(input:unknown){setBusy(true);setError("");try{const next=await api.memberRequest<MemberSettings>(session.sessionToken,"/members/me",input,"PUT");setData(next);window.dispatchEvent(new Event("rd:member-updated"));return true;}catch(e){setError((e as Error).message);return false;}finally{setBusy(false);}}
+  async function save(input:unknown){
+    setBusy(true); setError("");
+    const generation = ++refreshGeneration.current;
+    try {
+      const next=await api.memberRequest<MemberSettings>(session.sessionToken,"/members/me",input,"PUT");
+      if (generation === refreshGeneration.current) setData(next);
+      window.dispatchEvent(new Event("rd:member-updated"));
+      return true;
+    } catch(e) {
+      if (generation === refreshGeneration.current) setError((e as Error).message);
+      return false;
+    } finally { setBusy(false); }
+  }
   return {data,error,busy,save,refresh};
 }
 export function IntentBadge({member}:{member?:PublicMember}){if(!member?.intent || (member.intentExpiresAtMs ?? 0)<=Date.now())return null;return <span className={`rd-intent-badge intent-${member.intent}`}>{INTENTS[member.intent]}</span>;}

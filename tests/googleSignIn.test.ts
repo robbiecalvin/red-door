@@ -68,6 +68,14 @@ describe("Google credential verification", () => {
     await expect(google.verify(credential(nonce), nonce)).resolves.toMatchObject({ subject: "google-member" });
   });
 
+  it("treats malformed ES256 signatures as rejected credentials rather than provider outages", async () => {
+    const google = createGoogleSignIn(clientId);
+    const { nonce } = google.challenge()!;
+    jest.spyOn(OAuth2Client.prototype, "verifySignedJwtWithCertsAsync")
+      .mockRejectedValueOnce(new Error('"ES256" signatures must be "64" bytes, saw "3"'));
+    await expect(google.verify(credential(nonce), nonce)).resolves.toBeNull();
+  });
+
   it("bounds outstanding challenges and makes room when they expire", () => {
     const time = jest.spyOn(Date, "now").mockReturnValue(1000);
     const google = createGoogleSignIn(clientId);
@@ -149,7 +157,11 @@ describe("Badehaus X accounts using Google", () => {
     const verified = auth.verifyEmail(member.email, "123456");
     if (!verified.ok) throw new Error(verified.error.message);
     const id = verified.value.user.id;
-    expect(auth.loginWithGoogle(member)).toMatchObject({ ok: true, value: { session: { userId: id, ageVerified: false } } });
+    expect(auth.loginWithGoogle(member)).toMatchObject({
+      ok: false, error: { code: "UNAUTHORIZED_ACTION", message: "Sign in with your password before linking a Google account." }
+    });
+    expect(auth.linkGoogle(id, member)).toMatchObject({ ok: true, value: { session: { userId: id, ageVerified: false } } });
+    expect(auth.loginWithGoogle(member)).toMatchObject({ ok: true, value: { session: { userId: id } } });
     auth.banUser(id, "Policy violation");
     expect(auth.loginWithGoogle(member)).toMatchObject({ ok: false, error: { code: "USER_BANNED" } });
   });

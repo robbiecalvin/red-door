@@ -57,6 +57,15 @@ const namedAreas = new Map<string, { lat: number; lng: number }>([
   ["west end", { lat: 49.286, lng: -123.134 }],
 ]);
 
+function randomizedImportCoordinate(value: number, min: number, max: number): number {
+  const rounded = approximateCoordinate(value);
+  // Move the imported point to a neighbouring 0.01-degree cell. The
+  // direction is selected server-side with cryptographic randomness so a
+  // stable source coordinate cannot be recovered from repeated exports.
+  const direction = randomBytes(1)[0] % 2 === 0 ? -1 : 1;
+  return Number(Math.min(max, Math.max(min, rounded + direction * 0.01)).toFixed(2));
+}
+
 function timeInMinutes(value: unknown, allowEndOfDay = false): number {
   if (allowEndOfDay && value === "24:00") return 1440;
   if (typeof value !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) {
@@ -83,7 +92,9 @@ function parseScheduledLocations(json: string): ScheduledCustomerLocation[] {
         !Number.isFinite(point.lat) || !Number.isFinite(point.lng) || Math.abs(point.lat) > 90 || Math.abs(point.lng) > 180) {
       throw invalid("Supply valid approximate coordinates for each area without a built-in point.");
     }
-    return { area, startMinute, endMinute, lat: approximateCoordinate(point.lat), lng: approximateCoordinate(point.lng) };
+    return { area, startMinute, endMinute,
+      lat: randomizedImportCoordinate(point.lat, -90, 90),
+      lng: randomizedImportCoordinate(point.lng, -180, 180) };
   }).sort((left, right) => left.startMinute - right.startMinute);
   if (windows.some((window, index) => index > 0 && window.startMinute < windows[index - 1].endMinute)) {
     throw invalid("Scheduled location windows cannot overlap.");

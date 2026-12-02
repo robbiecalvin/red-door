@@ -18,8 +18,18 @@ export async function createCommunityRepository(
   if(pool) {
     await pool.query("CREATE TABLE IF NOT EXISTS community_state (id TEXT PRIMARY KEY, data JSONB NOT NULL)");
     await pool.query("CREATE TABLE IF NOT EXISTS private_inbox_state (id TEXT PRIMARY KEY CHECK (id = 'main'), data JSONB NOT NULL)");
-    await pool.query("INSERT INTO private_inbox_state (id,data) VALUES ('main',$1::jsonb) ON CONFLICT DO NOTHING", [JSON.stringify({ threads: [], drafts: [], preferences: {} })]);
     await pool.query("INSERT INTO community_state (id,data) VALUES ('main',$1::jsonb) ON CONFLICT DO NOTHING",[JSON.stringify(state)]);
+    // Migrate the embedded inbox used by older deployments before seeding the
+    // new table. The copy is conditional on the new row being absent, so a
+    // restart cannot overwrite an inbox that has already been migrated.
+    const existingInbox = await pool.query("SELECT data FROM private_inbox_state WHERE id='main'");
+    if (!existingInbox.rowCount) {
+      const community = await pool.query("SELECT data FROM community_state WHERE id='main'");
+      const legacyInbox = community.rows[0]?.data?.settings?.privateInbox;
+      await pool.query("INSERT INTO private_inbox_state (id,data) VALUES ('main',$1::jsonb) ON CONFLICT DO NOTHING", [
+        JSON.stringify(legacyInbox ?? { threads: [], drafts: [], preferences: {} })
+      ]);
+    }
   } else if(fs.existsSync(filePath)) state=JSON.parse(fs.readFileSync(filePath,"utf8"));
   let queue: Promise<unknown> = Promise.resolve();
 

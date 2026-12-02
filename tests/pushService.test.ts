@@ -27,4 +27,22 @@ describe("Discreet browser push",()=>{
     const repo=await createCommunityRepository(null,path.join(dir,"unconfigured.json")),auth=createAuthService({jwtSecret:"test-only",userStoreFilePath:path.join(dir,"other.json")});
     const service=await createPushService(repo,auth,"");expect(service.configured).toBe(false);const send=jest.spyOn(webpush,"sendNotification").mockRejectedValue(new Error("Must not be called"));await service.notify("missing");expect(send).not.toHaveBeenCalled();send.mockRestore();
   });
+  it("allows only HTTPS publicly and does not remove a replacement subscription",async()=>{
+    const repo=await createCommunityRepository(null,path.join(dir,"scheme.json"));
+    const auth=createAuthService({jwtSecret:"test-only",userStoreFilePath:path.join(dir,"scheme-auth.json")});
+    const created=auth.adminCreateUser("scheme@example.com","Test-password123!",null,"registered","free","user");
+    if(!created.ok) throw new Error("Expected test user");
+    const oldSubscription={endpoint:"https://fcm.googleapis.com/fcm/send/old",keys:{p256dh:"a".repeat(87),auth:"b".repeat(22)}};
+    const replacement={endpoint:oldSubscription.endpoint,keys:{p256dh:"c".repeat(87),auth:"d".repeat(22)}};
+    auth.updatePlus(created.value.id,{plusData:{pushSubscriptions:[oldSubscription]}});
+    expect((await createPushService(repo,auth,"ftp://localhost/app/")).configured).toBe(false);
+    const service=await createPushService(repo,auth,"http://localhost:3012/");
+    const send=jest.spyOn(webpush,"sendNotification").mockImplementationOnce(async()=>{
+      auth.updatePlus(created.value.id,{plusData:{pushSubscriptions:[replacement]}});
+      throw {statusCode:410};
+    });
+    await service.notify(created.value.id);
+    expect(auth.getUser(created.value.id)?.plusData?.pushSubscriptions).toEqual([replacement]);
+    send.mockRestore();
+  });
 });
