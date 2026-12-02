@@ -22,7 +22,7 @@ export function MembershipPrograms({ api, session }: Props) {
   useEffect(() => {
     let active = true;
     if (!session.userId) return;
-    void api.getPlus(token).then(result => { if (active) { setStatus(result); if (result.priorityInvited || result.priorityPending) setCode(PRIORITY_INVITATION_CODE); } }).catch(() => {});
+    void api.getPlus(token).then(result => { if (active) { setStatus(result); if (result.priorityInvited || result.priorityPending) setCode(PRIORITY_INVITATION_CODE); } }).catch((cause: { message?: string }) => { if (active) setError(cause.message ?? "Unable to load membership status."); });
     if (session.role === "admin") {
       void api.memberRequest<Queue>(token, "/admin/membership/priority").then(result => {
         if (active) { setQueue(result); setRadius(String(result.radiusKm)); }
@@ -35,7 +35,7 @@ export function MembershipPrograms({ api, session }: Props) {
     let active = true;
     if (status?.priority) {
       void api.memberRequest<ReferralSummary>(token, "/membership/referrals")
-        .then(value => { if (active) setReferrals(value); }).catch(() => {});
+        .then(value => { if (active) setReferrals(value); }).catch((cause: { message?: string }) => { if (active) setError(cause.message ?? "Unable to load referral details."); });
     }
     return () => { active = false; };
   }, [api, status?.priority, token]);
