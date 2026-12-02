@@ -502,6 +502,10 @@ function CruiseSurface({
   threadProfileOpener?: React.Ref<(request: ThreadProfileRequest) => void>;
   onUnreadCountChange?(count: number): void;
 }>): React.ReactElement {
+  useEffect(() => {
+    // Read cursors are client-only and must not survive an identity change.
+    safeLocalStorageSet(CHAT_READ_CURSOR_STORAGE_KEY, "{}");
+  }, [session.sessionToken]);
   const [filteredPeopleKeys, setFilteredPeopleKeys] = useState<ReadonlySet<string> | null>(null);
   useEffect(() => { const update = (event: Event) => { const keys=(event as CustomEvent<{keys:string[] | null}>).detail.keys; setFilteredPeopleKeys(keys ? new Set(keys) : null); }; window.addEventListener("rd:people-filter", update); return () => window.removeEventListener("rd:people-filter", update); }, []);
   const [mobileTab, setMobileTab] = useState<MobileCruiseTab>(discoverScreen);
