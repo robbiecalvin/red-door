@@ -32,7 +32,7 @@ export function erasePrivateInboxUser(state: Record<string, unknown>, userId: st
 }
 
 class InboxError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public code = "INBOX_ERROR") { super(message); }
 }
 
 export function installPrivateInboxRoutes(app: Express, deps: {
@@ -59,7 +59,7 @@ export function installPrivateInboxRoutes(app: Express, deps: {
       if (!actor?.userId) return;
       void handler(req, res, { ...actor, userId: actor.userId }).catch(error => {
         if (!res.headersSent) res.status(error instanceof InboxError ? error.status : 503)
-          .json({ message: error instanceof InboxError ? error.message : "Private inbox is temporarily unavailable." });
+          .json({ code: error instanceof InboxError ? error.code : "INBOX_UNAVAILABLE", message: error instanceof InboxError ? error.message : "Private inbox is temporarily unavailable." });
       });
     };
   }

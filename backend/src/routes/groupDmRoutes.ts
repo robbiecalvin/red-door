@@ -42,7 +42,7 @@ export function installGroupDmRoutes(app: Express, deps: {
       if (!session?.userId) return;
       void handler(req, res, { ...session, userId: session.userId }).catch(error => {
         if (!res.headersSent) res.status(error instanceof MemberError ? error.status : 503)
-          .json({ message: error instanceof MemberError ? error.message : "Group messaging is temporarily unavailable." });
+          .json({ code: error instanceof MemberError ? error.code : "GROUP_MESSAGING_UNAVAILABLE", message: error instanceof MemberError ? error.message : "Group messaging is temporarily unavailable." });
       });
     };
   }
