@@ -51,10 +51,20 @@ Phase 06 was completed after independent source verification of all camera, medi
 
 The [Phase 06 review findings register](PHASE_06_REVIEW_FINDINGS.csv) and [Phase 06 implementation report](../phase-06-hardening-report.md) record the evidence. Targeted media, profile, chat and reporting tests, the Play media delivery smoke regression, typechecking and diff checks passed. No source was transmitted and no production data was changed.
 
-The hosted LiveKit credential-revocation condition and the approved, independently verified legacy production privacy migration and backup handling remain open release blockers. Phase 07 has not started.
+The hosted LiveKit credential-revocation condition and the approved, independently verified legacy production privacy migration and backup handling remain open release blockers. Phase 07 subsequently started from checkpoint `693ea4a`.
 
 ## Phase 07 local implementation
 
 Phase 07 was checked from the Phase 06 closure checkpoint `693ea4a`. B046 and B047 remain fixed. F023 was disproved against the current source: the backend cruising-spots loader and list service merge and protect the permanent seed set before every remote response, while the local client mirrors that authoritative policy. The [Phase 07 review findings register](PHASE_07_REVIEW_FINDINGS.csv) and [Phase 07 implementation report](../phase-07-hardening-report.md) record the evidence. No source changes were required and no production data was changed.
 
-The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. Phase 08 has not started.
+The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. Phase 08 subsequently started from checkpoint `830fddd` on `hardening/phase-08-final`.
+
+## Phase 08 local implementation
+
+Phase 08 was independently checked from the clean Phase 07 closure checkpoint `830fddd`. B048, B082, B083, B085, B087, B088, F088, F089 and F091 were confirmed and fixed. F062 and F075 were disproved as false positives; F071 and F077 remain fixed from earlier work. The [Phase 08 review findings register](PHASE_08_REVIEW_FINDINGS.csv) and [Phase 08 implementation report](../phase-08-hardening-report.md) record the source evidence and regression coverage.
+
+The MD bridge now preserves provider revocations across delayed redemption responses, including the response-before-local-row race. Marketing workers skip only campaigns blocked solely by uncertain claims. Billing health and Checkout share strict public URL validation; metered prices are rejected; deferred renewal webhooks revalidate the canonical price and flush durable setup state before acknowledging replays. Growth dashboard payout and campaign state now reconcile against refreshed data and preserve in-flight edits.
+
+Full local validation passed: 52 suites and 436 tests with 92.61% statements, 86.44% branches, 90.95% functions and 96.60% lines; typechecking; both edition builds; offline dependency audit with zero vulnerabilities; and `git diff --check`. Phase 08 stops at the independent review gate. No source was transmitted and no production data was changed.
+
+The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. B013 and B053 remain recorded as Phase 05 follow-up work.

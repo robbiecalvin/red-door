@@ -583,8 +583,15 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const checkout=await request("/billing/enroll",{acceptRenewal:true},member.token);expect(checkout.url).toContain("setup-fixture");expect(checkoutParams.get("mode")).toBe("setup");expect(checkoutParams.get("line_items[0][price]")).toBeNull();expect(checkoutParams.get("custom_text[submit][message]")).toContain("CAD $7.99 monthly starting January 1, 2027");
     expect((await request("/plus",undefined,member.token)).hasPaymentMethod).toBe(false);
     const paid=await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_launch");expect(paid.status).toBe(200);const enabled=await request("/plus",undefined,member.token);expect(enabled.hasPaymentMethod).toBe(true);expect(enabled.autoRenew).toBe(true);expect(enabled.expiresAtMs).toBe(LAUNCH_END_MS);expect(enabled.nextBillingAtMs).toBe(LAUNCH_END_MS);expect(scheduleState.start_date*1000).toBe(LAUNCH_END_MS);expect(scheduleCreates).toBe(1);
+    // A redelivery after a process restart must still wait for the durable
+    // processed-setup state before acknowledging and must not create a second schedule.
+    backend.kill("SIGTERM"); await once(backend, "exit"); await startBackend();
+    const reauthenticate = async (email: string) => { const login = await request("/auth/login", { email, password: "Smoke-test123!" }); return { token: login.session.sessionToken, id: login.session.userId }; };
+    admin = await reauthenticate("smoke-admin@example.com"); alice = await reauthenticate("alice@example.com"); bob = await reauthenticate("bob@example.com");
+    const reloaded=await request("/auth/login",{email:"renewal-enrollment@example.com",password:"Smoke-test123!"});
+    expect((await request("/plus",undefined,reloaded.session.sessionToken)).autoRenew).toBe(true);
     expect((await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_replay")).status).toBe(200);expect(scheduleCreates).toBe(1);
-    await request("/billing/enrollment/cancel",{},member.token);expect((await request("/plus",undefined,member.token)).autoRenew).toBe(false);expect((await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_replay_after_cancel")).status).toBe(200);expect(scheduleCreates).toBe(1);expect((await request("/plus",undefined,member.token)).autoRenew).toBe(false);
+    await request("/billing/enrollment/cancel",{},reloaded.session.sessionToken);expect((await request("/plus",undefined,reloaded.session.sessionToken)).autoRenew).toBe(false);expect((await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_replay_after_cancel")).status).toBe(200);expect(scheduleCreates).toBe(1);expect((await request("/plus",undefined,reloaded.session.sessionToken)).autoRenew).toBe(false);
   });
   it("Given registration or guest entry When age is missing, invalid or under eighteen Then enforces the server boundary",async()=>{
     for(const age of [undefined,null,"18",17,18.5,121]){

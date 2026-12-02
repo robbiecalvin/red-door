@@ -54,6 +54,12 @@ Phase 06 media and private-album findings are dispositioned in `FINDINGS_REGISTE
 
 This does not change the outstanding production conditions. Keep Live disabled until hosted LiveKit credential revocation is verified. Obtain approval and independent verification before handling legacy production coordinates, actor-linked venue history, browser state or backups. Mandatory privacy requirements remain release blockers.
 
+## Phase 08 verification
+
+Phase 08 payments, subscription and referral findings are dispositioned in `FINDINGS_REGISTER.csv` and `PHASE_08_REVIEW_FINDINGS.csv`. Deferred renewal setup processing now revalidates the canonical fixed monthly price and waits for durable auth state before acknowledging redeliveries. MD redemption, marketing campaign selection and the Growth dashboard retain their authoritative revocation, uncertain-send and payout invariants. Synthetic tests passed; no production billing or marketing operation was executed.
+
+This does not change the outstanding production conditions. Keep Live disabled until the hosted provider rejects earlier LiveKit credentials after room closure. Obtain approval and independent verification before handling legacy production coordinates, actor-linked venue history, browser state or backups. Mandatory privacy requirements remain release blockers. B013 and B053 remain Phase 05 follow-up work.
+
 
 ## Phase 01 local verification
 

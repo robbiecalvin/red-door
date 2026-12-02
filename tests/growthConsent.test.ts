@@ -127,3 +127,43 @@ it.each([false, true])("retries suppression failures without duplicating sends (
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+it("skips an unresolved claim so a later due campaign can still send", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "marketing-claim-"));
+  const env = ["MARKETING_SEND_ENABLED", "MARKETING_FROM", "MARKETING_CONTACT_ADDRESS", "MARKETING_PUBLIC_API_URL"] as const;
+  const previous = env.map(key => process.env[key]);
+  Object.assign(process.env, { MARKETING_SEND_ENABLED: "true", MARKETING_FROM: "fixture@example.invalid",
+    MARKETING_CONTACT_ADDRESS: "Fixture address", MARKETING_PUBLIC_API_URL: "https://example.invalid" });
+  jest.useFakeTimers();
+  const stop = [] as Array<() => void>;
+  try {
+    const repository = await createCommunityRepository(null, join(directory, "community.json"));
+    const auth = createAuthService({ jwtSecret: "fixture", initialState: { users: [], sessions: [] } });
+    const member = auth.adminCreateUser("claimed@example.invalid", "Fixture-pass123!", null, "registered", "free", "user");
+    if (!member.ok) throw new Error("Expected a fixture account.");
+    auth.updatePlus(member.value.id, { plusData: { marketing: { enabled: true, token: "b".repeat(64), history: [] } } });
+    await repository.update(state => { state.settings.marketingCampaigns = [
+      { id: "blocked", subject: "Blocked", body: "Fixture", segment: "all", status: "sending", atMs: 0, deliveries: { [member.value.id]: "claimed" } },
+      { id: "later", subject: "Later", body: "Fixture", segment: "all", status: "scheduled", atMs: 0, deliveries: {} }
+    ]; });
+    const send = jest.fn().mockResolvedValue(undefined);
+    stop.push(installGrowthRoutes(express(), {
+      auth, repository, ledger: createReferralLedger(repository), persist: async () => {}, member: () => null,
+      admin: () => null, displayName: async () => undefined, analytics: () => ({ enabled: false, daily: [] }),
+      notify: () => {}, send
+    }));
+    await jest.advanceTimersByTimeAsync(15_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0].subject).toBe("Later");
+    const rows = await repository.readSetting<Array<{ id: string; status: string; deliveries: Record<string, string> }>>("marketingCampaigns");
+    expect(rows).toMatchObject([
+      { id: "blocked", status: "sending", deliveries: { [member.value.id]: "claimed" } },
+      { id: "later", deliveries: { [member.value.id]: "accepted" } }
+    ]);
+  } finally {
+    stop.forEach(fn => fn());
+    jest.useRealTimers();
+    env.forEach((key, index) => { if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index]; });
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -36,8 +36,19 @@ export async function stripeRequest(path: string, body?: URLSearchParams, idempo
   return result;
 }
 export function assertPlusPrice(price: any, requireActive = true, amount = PLUS_PRICE_CENTS): void {
-  if (!price || (requireActive && !price.active) || price.currency !== PLUS_CURRENCY || price.unit_amount !== amount || price.recurring?.interval !== "month" || price.recurring?.interval_count !== 1) {
+  if (!price || (requireActive && !price.active) || price.currency !== PLUS_CURRENCY || price.unit_amount !== amount || price.recurring?.interval !== "month" || price.recurring?.interval_count !== 1 || price.recurring?.usage_type === "metered") {
     throw new Error(`Configure an active CAD $${(amount / 100).toFixed(2)} monthly Stripe price.`);
+  }
+}
+
+/** Parse the operator-controlled public origin used for hosted billing links. */
+export function parsePublicAppUrl(value: unknown): URL | undefined {
+  try {
+    const url = new URL(typeof value === "string" ? value.trim() : "");
+    if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.search || url.hash) return undefined;
+    return url;
+  } catch {
+    return undefined;
   }
 }
 
@@ -52,8 +63,7 @@ export function validAlbumAccess(secret: string, owner: string, viewer: string, 
 const BILLING_VARIABLES = ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PLUS_PRICE_ID", "PUBLIC_APP_URL"] as const;
 export function billingConfiguration(env: NodeJS.ProcessEnv = process.env) {
   const missing = BILLING_VARIABLES.filter(name => !env[name]?.trim());
-  let publicUrlValid = false;
-  try { publicUrlValid = new URL(env.PUBLIC_APP_URL?.trim() ?? "").protocol === "https:"; } catch { /* Invalid configuration. */ }
+  const publicUrlValid = Boolean(parsePublicAppUrl(env.PUBLIC_APP_URL));
   return { configured: missing.length === 0 && publicUrlValid, missing, publicUrlValid };
 }
 

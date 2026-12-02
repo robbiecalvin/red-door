@@ -138,9 +138,17 @@ export function installGrowthRoutes(app: Express, deps: {
     if (!sendingEnabled || sending || shuttingDown) return;
     sending = true;
     try {
-      const due = (await campaigns()).find(row => (row.status === "scheduled" || row.status === "sending") && row.atMs <= Date.now());
-      if (!due) return;
+      const dueRows = (await campaigns()).filter(row => (row.status === "scheduled" || row.status === "sending") && row.atMs <= Date.now());
+      if (!dueRows.length) return;
       const pending = await pendingOptOuts();
+      // A claimed delivery has an unknown provider outcome and is deliberately
+      // never retried automatically. It must not, however, prevent a later due
+      // campaign from making progress after a worker or process disappeared.
+      const due = dueRows.find(row => {
+        const audience = users().some(user => !pending[user.id] && inAudience(user, row.segment) && !row.deliveries[user.id]);
+        return audience || !Object.values(row.deliveries).includes("claimed");
+      });
+      if (!due) return;
       const audience = users().filter(user => !pending[user.id] && inAudience(user, due.segment) && !due.deliveries[user.id]).slice(0, 10);
       if (!audience.length) {
         if (Object.values(due.deliveries).includes("claimed")) return;

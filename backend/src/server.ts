@@ -32,7 +32,7 @@ import { analyticsRepository } from "./repositories/analyticsRepository";
 import { type AnalyticsCohort } from "../../shared/analytics";
 import { LAUNCH_END_MS, launchGrant, promoCode } from "../../shared/plus";
 import { hasPlus, limits, type PlusData, type SavedSearch } from "../../shared/plus";
-import { stripeRequest, verifyStripeEvent, assertPlusPrice, signAlbumAccess, validAlbumAccess, billingConfiguration, inspectBilling } from "./services/subscriptionService";
+import { stripeRequest, verifyStripeEvent, assertPlusPrice, signAlbumAccess, validAlbumAccess, billingConfiguration, inspectBilling, parsePublicAppUrl } from "./services/subscriptionService";
 import http from "node:http";
 import { execFile } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
@@ -688,7 +688,7 @@ async function main(): Promise<void> {
     return hasPlus(user) ? "other_plus" : "free";
   }
   const app = express();
-  let publicAppOrigin="";try{const configured=new URL(process.env.PUBLIC_APP_URL ?? "");if(configured.protocol==="https:")publicAppOrigin=configured.origin;}catch{}
+  let publicAppOrigin="";const configuredPublicAppUrl=parsePublicAppUrl(process.env.PUBLIC_APP_URL);if(configuredPublicAppUrl)publicAppOrigin=configuredPublicAppUrl.origin;
   const allowedOrigins=parseAllowedOrigins([process.env.CORS_ALLOWED_ORIGINS ?? "capacitor://localhost,http://localhost,http://127.0.0.1,ionic://localhost",publicAppOrigin,"https://badehausx.com","https://www.badehausx.com"].filter(Boolean).join(","));
 
   app.disable("x-powered-by");
@@ -718,16 +718,20 @@ async function main(): Promise<void> {
     const user=authService.getUser(checkout.metadata?.userId);if(user && user.plusData?.stripeCheckoutSessionId!==checkout.id)return;
     if(!user || user.bannedAtMs || user.plusData?.stripeCustomerId!==checkout.customer || !(user.plusData?.redeemedPromoCodes?.length || user.plusExpiresAtMs===LAUNCH_END_MS))throw new Error("Invalid renewal account.");
     const setup=await stripeRequest(`setup_intents/${encodeURIComponent(typeof checkout.setup_intent==="string"?checkout.setup_intent:checkout.setup_intent?.id)}`);
-    if(user.plusData?.stripeProcessedSetupIds?.includes(setup.id))return;
+    if(user.plusData?.stripeProcessedSetupIds?.includes(setup.id)){if((await waitForAuthSave())!=="saved")throw new Error("Renewal persistence failed.");return;}
     const method=typeof setup.payment_method==="string"?setup.payment_method:setup.payment_method?.id;
     if(setup.status!=="succeeded" || setup.customer!==checkout.customer || setup.metadata?.userId!==user.id || !method)throw new Error("Payment setup is not complete.");
+    const priceId=process.env.STRIPE_PLUS_PRICE_ID?.trim();
+    if(!priceId)throw new Error("The Plus renewal price is not configured.");
+    const price=await stripeRequest(`prices/${encodeURIComponent(priceId)}`);
+    assertPlusPrice(price,true);
     await stripeRequest(`customers/${encodeURIComponent(checkout.customer)}`,new URLSearchParams({"invoice_settings[default_payment_method]":method}));
     const current=authService.getUser(user.id)!;
     if(Date.now()<LAUNCH_END_MS){
-      const scheduled=await stripeRequest("subscription_schedules",scheduleParameters(user.id,checkout.customer,method,process.env.STRIPE_PLUS_PRICE_ID!),`reddoor-renewal:${setup.id}`);
+      const scheduled=await stripeRequest("subscription_schedules",scheduleParameters(user.id,checkout.customer,method,priceId),`reddoor-renewal:${setup.id}`);
       authService.updatePlus(user.id,{plusData:{...authService.getUser(user.id)!.plusData,stripePaymentMethodSaved:true,stripeAutoRenew:true,stripeNextBillingAtMs:LAUNCH_END_MS,stripeScheduleId:scheduled.id,stripeScheduleStatus:scheduled.status,stripeProcessedSetupIds:[...(current.plusData?.stripeProcessedSetupIds ?? []),setup.id]}});
     }else{
-      const subscription=await stripeRequest("subscriptions",new URLSearchParams({customer:checkout.customer,default_payment_method:method,"items[0][price]":process.env.STRIPE_PLUS_PRICE_ID!,"metadata[userId]":user.id,"metadata[renewalConsent]":"stripe-hosted-setup",payment_behavior:"default_incomplete"}),`reddoor-renewal:${setup.id}`);
+      const subscription=await stripeRequest("subscriptions",new URLSearchParams({customer:checkout.customer,default_payment_method:method,"items[0][price]":priceId,"metadata[userId]":user.id,"metadata[renewalConsent]":"stripe-hosted-setup",payment_behavior:"default_incomplete"}),`reddoor-renewal:${setup.id}`);
       authService.updatePlus(user.id,{plusData:{...authService.getUser(user.id)!.plusData,stripePaymentMethodSaved:true,stripeAutoRenew:["active","trialing"].includes(subscription.status),stripeSubscriptionId:subscription.id,stripeSubscriptionStatus:subscription.status,stripeProcessedSetupIds:[...(current.plusData?.stripeProcessedSetupIds ?? []),setup.id]}});
     }
     if ((await waitForAuthSave()) !== "saved")throw new Error("Renewal persistence failed.");
@@ -1583,10 +1587,9 @@ async function main(): Promise<void> {
       const complimentary=actor.user.plusExpiresAtMs===LAUNCH_END_MS && hasPlus(actor.session);
       if(deferred && (req.body?.acceptRenewal!==true || !complimentary))return res.status(400).json({message:"Monthly renewal enrollment requires your explicit consent and active launch access."});
       if(hasPlus(actor.session) && !deferred && !(founder && actor.session.plusExpiresAtMs !== undefined && actor.session.plusExpiresAtMs <= founderEndsAt))return res.status(409).json({message:"You already have Plus. Use billing enrollment to keep it after complimentary access ends."});
-      const appUrl = process.env.PUBLIC_APP_URL?.trim();
+      const appUrl = parsePublicAppUrl(process.env.PUBLIC_APP_URL)?.href;
       const priceId = (founder ? process.env.STRIPE_FOUNDER_PRICE_ID : referral ? process.env.STRIPE_PRIORITY_RENEWAL_PRICE_ID : process.env.STRIPE_PLUS_PRICE_ID)?.trim();
       if (!billingConfiguration().configured || !appUrl || !priceId) return res.status(503).json({ message: "Subscriptions are not available for purchase yet." });
-      if (!/^https:\/\//.test(appUrl)) throw new Error("Configure a secure public app URL.");
       if(deferred && actor.user.plusData?.stripeScheduleId){const schedule=await stripeRequest(`subscription_schedules/${encodeURIComponent(actor.user.plusData.stripeScheduleId)}`);if(!["canceled","aborted","completed","released"].includes(schedule.status))return res.status(409).json({message:"Your renewal is already scheduled. Manage billing or cancel that schedule first."});}
       if (actor.user.plusData?.stripeSubscriptionId) {
         const existing = await stripeRequest(`subscriptions/${encodeURIComponent(actor.user.plusData.stripeSubscriptionId)}`);
