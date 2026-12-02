@@ -540,21 +540,17 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     const activeSession = session;
     const meKey = actorKey(activeSession);
 
-    async function safeListThreads(chatKind: "cruise" | "date"): Promise<ReadonlyArray<Readonly<{ otherKey: string }>>> {
-      if (activeSession.mode !== "hybrid" && activeSession.mode !== chatKind) return [];
-      try {
-        const res = await api.listChatThreads(activeSession.sessionToken, chatKind);
-        return Array.isArray(res.threads) ? (res.threads as ReadonlyArray<Readonly<{ otherKey: string }>>) : [];
-      } catch {
-        return [];
-      }
-    }
-
     async function refreshUnreadCount(force=false): Promise<void> {
       if (cancelled || unreadSyncInFlightRef.current || (!force && document.hidden)) return;
       unreadSyncInFlightRef.current = true;
       try {
-        const [cruiseThreads, dateThreads] = await Promise.all([safeListThreads("cruise"), safeListThreads("date")]);
+        let incomplete = false;
+        const listThreads = async (kind: "cruise" | "date") => {
+          if (activeSession.mode !== "hybrid" && activeSession.mode !== kind) return [];
+          try { return (await api.listChatThreads(activeSession.sessionToken, kind)).threads; }
+          catch { incomplete = true; return []; }
+        };
+        const [cruiseThreads, dateThreads] = await Promise.all([listThreads("cruise"), listThreads("date")]);
         const pairs = new Map<string, { chatKind: "cruise" | "date"; otherKey: string }>();
         for (const row of cruiseThreads) {
           const otherKey = normalizePeerKey(String(row?.otherKey ?? ""));
@@ -594,7 +590,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
           }
         }
         if (!cancelled) {
-          setUnreadChatCount((prev) => (prev === unreadTotal ? prev : unreadTotal));
+          if (!incomplete) setUnreadChatCount((prev) => (prev === unreadTotal ? prev : unreadTotal));
         }
       } finally {
         unreadSyncInFlightRef.current = false;

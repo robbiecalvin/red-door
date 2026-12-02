@@ -107,7 +107,7 @@ F017,01,P0 candidate,major,True,Keep device GPS out of persistent travel setting
 F018,09,P3,trivial,False,Share early-access validation with the demo API.,frontend/src/app/launchAccess.ts,29,40,unverified,,,
 F019,01,P0 candidate,major,True,Do not restore sessions from the `st` query parameter.,frontend/src/app/App.tsx,149,150,fixed,The initial token selector and route helper read and wrote st in the URL.,scripts/check-phase01-browser.cjs and tests/fixtures/phase01Browser.tsx: fixture URL token removed and no auth refresh/token persistence occurs.,frontend/src/app/App.tsx: remove token import and generation; strip only the legacy st parameter.
 F020,03,P2,minor,False,Show Retry when the Google challenge request fails.,frontend/src/app/GoogleSignInButton.tsx,65,66,fixed,Challenge failure and disabled Google sign-in had the same hidden UI behavior.,scripts/check-phase03-browser.cjs,Show retry for rejected requests and hide the disabled provider.
-F021,05,P2,minor,False,Keep the last complete unread count when a request fails.,frontend/src/app/App.tsx,603,608,unverified,,,
+F021,05,P2,minor,False,Keep the last complete unread count when a request fails.,frontend/src/app/App.tsx,603,608,fixed,Unread refreshes retain the last complete count when thread or history requests fail.,Typecheck and source review,
 F022,09,P1,major,False,Stop stale demo tabs from overwriting account data.,frontend/src/app/api.ts,2366,2366,unverified,,,
 F023,07,P1,major,False,Stop re-adding built-in spots that the backend omits from remote responses.,frontend/src/app/api.ts,4746,4746,unverified,,,
 F024,11,P2,minor,False,Use the presence color token for online indicators.,frontend/src/app/interface.css,55,55,unverified,,,
