@@ -21,7 +21,7 @@ export function useLiveState(api: ReturnType<typeof apiClient>, session: Session
         setResult({ token, state });
         if (state.enabled) timer = window.setTimeout(() => void refresh(), 5000);
       } catch {
-        if (active) timer = window.setTimeout(() => void refresh(), 30_000);
+        if (active) { setResult({ token, state: disabled }); timer = window.setTimeout(() => void refresh(), 30_000); }
       }
     }
     void refresh();

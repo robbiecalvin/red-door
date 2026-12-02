@@ -4,7 +4,7 @@ import type { CommunityRepository } from "../repositories/communityRepository";
 export function validPushSubscription(value: unknown): value is webpush.PushSubscription {
   if(!value || typeof value!=="object")return false;
   const v=value as webpush.PushSubscription;
-  try {const url=new URL(v.endpoint);return url.protocol==="https:" && url.port==="" && !url.username && !url.password && /(^|\.)(push\.services\.mozilla\.com|fcm\.googleapis\.com|web\.push\.apple\.com|notify\.windows\.com)$/.test(url.hostname) && v.endpoint.length<2048 && /^[\w-]{87,88}$/.test(v.keys.p256dh) && /^[\w-]{22,24}$/.test(v.keys.auth);}catch{return false;}
+  try {const url=new URL(v.endpoint);const keys=v.keys;return typeof v.endpoint==="string" && typeof keys?.p256dh==="string" && typeof keys?.auth==="string" && url.protocol==="https:" && url.port==="" && !url.username && !url.password && /(^|\.)(push\.services\.mozilla\.com|fcm\.googleapis\.com|web\.push\.apple\.com|notify\.windows\.com)$/.test(url.hostname) && v.endpoint.length<2048 && /^[\w-]{87,88}$/.test(keys.p256dh) && /^[\w-]{22,24}$/.test(keys.auth);}catch{return false;}
 }
 export async function createPushService(repo:CommunityRepository,auth:AuthService,appUrl:string) {
   const keys=await repo.setting("vapid",()=>webpush.generateVAPIDKeys());
