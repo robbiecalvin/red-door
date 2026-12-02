@@ -193,14 +193,16 @@ export function createCustomerAutoReplies(
         return [...ready].sort((a, b) => a.dueAt - b.dueAt || (a.sequence ?? 0) - (b.sequence ?? 0));
       });
       for (const job of due) {
-        const progress = await repository.readSetting<Record<string, ReplyProgress>>("customerAutoReplyWindow");
-        const recipient = auth.getUser(job.recipientId);
-        const sender = auth.getUser(job.fromKey.slice(5));
-        const reply = now() <= job.expiresAt && recipient && !recipient.bannedAtMs && sender?.emailVerified && !sender.bannedAtMs &&
-          !progress?.[job.key]?.stopped && recipient.plusData?.customerImport?.autoReplies &&
-          (job.intent !== "rightNow" || visibleOnSchedule(recipient.id))
-          ? answer(job.intent, recipient, job.question) : undefined;
-        if (reply && recipient) {
+        let delivered = false;
+        try {
+          const progress = await repository.readSetting<Record<string, ReplyProgress>>("customerAutoReplyWindow");
+          const recipient = auth.getUser(job.recipientId);
+          const sender = auth.getUser(job.fromKey.slice(5));
+          const reply = now() <= job.expiresAt && recipient && !recipient.bannedAtMs && sender?.emailVerified && !sender.bannedAtMs &&
+            !progress?.[job.key]?.stopped && recipient.plusData?.customerImport?.autoReplies &&
+            (job.intent !== "rightNow" || visibleOnSchedule(recipient.id))
+            ? answer(job.intent, recipient, job.question) : undefined;
+          if (reply && recipient) {
           const session = recipientSession(recipient);
           if (job.readAtMs === undefined) {
             const readAtMs = now();
@@ -213,20 +215,27 @@ export function createCustomerAutoReplies(
                 return true;
               });
               if (queued) notifyRead(`user:${recipient.id}`, job.fromKey);
-              continue;
+                continue;
             }
           } else {
             const sent = chat.sendMessage(session, { chatKind: "cruise", toKey: job.fromKey, text: reply });
             if (sent.ok) {
               deliver(sent.value);
+              delivered = true;
               continue;
             }
           }
+          }
+          if (job.intent === "photo") await repository.update(state => {
+            const progress = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
+            if (progress?.[job.key]) progress[job.key].photoSent = false;
+          });
+        } catch {
+          if (!delivered) await repository.update(state => {
+            const pending = (state.settings[queueKey] ??= []) as PendingReply[];
+            if (!pending.some(existing => existing.key === job.key && existing.sequence === job.sequence)) pending.push(job);
+          });
         }
-        if (job.intent === "photo") await repository.update(state => {
-          const progress = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
-          if (progress?.[job.key]) progress[job.key].photoSent = false;
-        });
       }
     } finally {
       draining = false;
