@@ -318,6 +318,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
   }
 
   function loadInitialState(state: ChatPersistenceState): void {
+    const now = Date.now();
     for (const thread of state.threads) {
       if (!thread || typeof thread !== "object") continue;
       if (typeof thread.threadId !== "string" || !Array.isArray(thread.messages)) continue;
@@ -335,6 +336,8 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
             typeof m.createdAtMs === "number"
           );
         })
+        .filter((m) => m.createdAtMs >= now - historyWindowMs &&
+          (m.chatKind !== "date" || typeof m.expiresAtMs !== "number" || m.expiresAtMs > now))
         .sort((a, b) => a.createdAtMs - b.createdAtMs);
       if (normalized.length > 0) {
         messagesByThread.set(thread.threadId, normalized);
