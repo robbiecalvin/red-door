@@ -101,7 +101,7 @@ export type ChatService = Readonly<{
   sendMessage(session: Session, input: SendMessageInput): Result<ChatMessage>;
   listMessages(session: Session, chatKind: ChatKind, otherKey: string): Result<ReadonlyArray<ChatMessage>>;
   listThreads(session: Session, chatKind: ChatKind): Result<ReadonlyArray<Readonly<{ otherKey: string; lastMessage: ChatMessage }>>>;
-  markRead(session: Session, chatKind: ChatKind, otherKey: string): Result<{ readAtMs: number }>;
+  markRead(session: Session, chatKind: ChatKind, otherKey: string, throughMs?: number): Result<{ readAtMs: number }>;
   getThread(chatKind: ChatKind, aKey: string, bKey: string): ChatThread;
   snapshotState(): ChatPersistenceState;
   hasDirectHistory(aKey: string, bKey: string): boolean;
@@ -235,6 +235,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
 
   const messagesByThread = new Map<string, ChatMessage[]>();
   const readCursorByThreadUser = new Map<string, number>();
+  const readReceiptAtByThreadUser = new Map<string, number>();
   const rateByFromKey = new Map<string, number[]>(); // fromKey -> timestamps (ms) in last minute
   const historyWindowMs = maxHistoryDays * 24 * 60 * 60 * 1000;
 
@@ -348,6 +349,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       if (typeof cursor.threadUserKey !== "string") continue;
       if (typeof cursor.readAtMs !== "number" || !Number.isFinite(cursor.readAtMs)) continue;
       readCursorByThreadUser.set(cursor.threadUserKey, cursor.readAtMs);
+      readReceiptAtByThreadUser.set(cursor.threadUserKey, cursor.readAtMs);
     }
   }
 
@@ -559,11 +561,13 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
         return ok(list.filter(message => !blockChecker?.isBlocked(fromKey, message.fromKey)));
       }
 
-      const otherReadAtMs = readCursorByThreadUser.get(`${threadId}::${toKey}`) ?? 0;
+      const readKey = `${threadId}::${toKey}`;
+      const otherReadAtMs = readCursorByThreadUser.get(readKey) ?? 0;
+      const receiptAtMs = readReceiptAtByThreadUser.get(readKey) ?? otherReadAtMs;
       return ok(
         list.map((m) => {
           if (m.fromKey !== fromKey) return m;
-          const readAtMs = hasPlus(session, nowMs()) && otherReadAtMs >= m.createdAtMs ? otherReadAtMs : undefined;
+          const readAtMs = hasPlus(session, nowMs()) && otherReadAtMs >= m.createdAtMs ? receiptAtMs : undefined;
           return { ...m, deliveredAtMs: m.deliveredAtMs ?? m.createdAtMs, readAtMs };
         })
       );
@@ -627,7 +631,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       return ok(rows);
     },
 
-    markRead(session: Session, chatKind: ChatKind, otherKey: string): Result<{ readAtMs: number }> {
+    markRead(session: Session, chatKind: ChatKind, otherKey: string, throughMs?: number): Result<{ readAtMs: number }> {
       const sessionValid = validateSession(session);
       if (!sessionValid.ok) return sessionValid;
       if (session.ageVerified !== true) {
@@ -653,10 +657,12 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
       const now = nowMs();
       const threadId = threadKey(chatKind, fromKey, toKey);
       const threadUserKey = `${threadId}::${fromKey}`;
-      const readAtMs = Math.max(now, readCursorByThreadUser.get(threadUserKey) ?? 0);
+      const through = Number.isFinite(throughMs) ? Math.min(now, Math.max(0, throughMs as number)) : now;
+      const readAtMs = Math.max(through, readCursorByThreadUser.get(threadUserKey) ?? 0);
       readCursorByThreadUser.set(threadUserKey, readAtMs);
+      readReceiptAtByThreadUser.set(threadUserKey, now);
       persistChange({ cursor: { threadUserKey, readAtMs } });
-      return ok({ readAtMs });
+      return ok({ readAtMs: now });
     },
 
     getThread(chatKind: ChatKind, aKey: string, bKey: string): ChatThread {

@@ -84,7 +84,7 @@ function answer(intent: ReplyIntent, user: StoredUser, question: string): string
 
 type PendingReply = {
   key: string; fromKey: string; recipientId: string; intent: ReplyIntent; question: string; dueAt: number; expiresAt: number;
-  readGapMs?: number; readAtMs?: number; sequence?: number;
+  readGapMs?: number; readAtMs?: number; triggerAtMs?: number; sequence?: number;
 };
 const queueKey = "customerAutoReplyQueue";
 
@@ -163,7 +163,7 @@ export function createCustomerAutoReplies(
       const time = now();
       const previousDue = pending.filter(job => job.key === key).reduce((latest, job) => Math.max(latest, job.dueAt), 0);
       const dueAt = Math.max(previousDue, time + 20_000 + Math.floor(random() * 3_560_000));
-      pending.push({ key, fromKey: message.fromKey, recipientId: recipient.id, intent, question, dueAt, expiresAt: time + 3_600_000,
+      pending.push({ key, fromKey: message.fromKey, recipientId: recipient.id, intent, question, triggerAtMs: message.createdAtMs, dueAt, expiresAt: time + 3_600_000,
         readGapMs: 5_000 + Math.floor(random() * 10_001), sequence: window.received + 1 });
     });
   }
@@ -207,7 +207,7 @@ export function createCustomerAutoReplies(
           if (job.readAtMs === undefined) {
             const readAtMs = now();
             if (readAtMs + (job.readGapMs ?? 5_000) <= job.expiresAt &&
-                chat.markRead(session, "cruise", job.fromKey).ok) {
+                chat.markRead(session, "cruise", job.fromKey, job.triggerAtMs).ok) {
               const queued = await repository.update(state => {
                 const byThread = state.settings.customerAutoReplyWindow as Record<string, ReplyProgress> | undefined;
                 if (!byThread?.[job.key] || byThread[job.key].stopped) return false;
