@@ -131,7 +131,8 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
           setFolder("sent");
           setRefresh(value => value + 1);
           setNotice("Private message sent.");
-          await open(result.id);
+          try { await open(result.id); }
+          catch { setNotice("Private message sent. It may take a moment to appear."); }
         });
       }}>
         <h2>New private message</h2>
