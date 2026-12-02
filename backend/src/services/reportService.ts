@@ -26,7 +26,7 @@ export type Session = Readonly<{
 
 export type ReportTarget = Readonly<
   | { kind: "user"; targetKey: string }
-  | { kind: "profile-media" | "group-photo" | "album-photo" | "chat-photo"; mediaId: string; targetKey: string }
+  | { kind: "profile-media" | "group-photo" | "album-photo" | "chat-photo" | "chat-media"; mediaId: string; targetKey: string }
   | { kind: "message"; messageId: string; targetKey?: string; text?: string }
   | { kind: "group-message"; messageId: string; targetKey: string; postingId: string; text: string }
   | { kind: "broadcast"; broadcastId: string; targetKey: string }

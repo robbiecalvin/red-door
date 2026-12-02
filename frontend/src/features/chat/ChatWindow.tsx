@@ -177,7 +177,7 @@ export function ChatWindow({
         if (mediaUrlsByKey[key]) continue;
         try {
           let url = await client.getMediaUrl(key);
-          if (reviewToken && key.startsWith("review-photo:")) {
+          if (reviewToken && (key.startsWith("review-photo:") || key.startsWith("review-chat-"))) {
             const response = await fetch(url, { headers: { "x-session-token": reviewToken }, cache: "no-store" });
             if (!response.ok) continue;
             const blob = await response.blob();
@@ -201,6 +201,7 @@ export function ChatWindow({
   const [replyQuote,setReplyQuote]=useState(()=>peekReply(peerKey));
   useEffect(()=>{clearReply(peerKey);const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey){setReplyQuote(detail.quote);clearReply(peerKey);}};window.addEventListener("rd:compose-reply",reply);return()=>window.removeEventListener("rd:compose-reply",reply);},[peerKey]);
   const [reviewedPhotoOpen, setReviewedPhotoOpen] = useState(false);
+  const [reviewedClipOpen, setReviewedClipOpen] = useState(false);
   const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment} | null>(null);
   useEffect(() => {
     setFailedMessage(null);
@@ -594,6 +595,9 @@ export function ChatWindow({
                 {reviewedPhotos && !mine && m.media?.kind === "image" && m.media.objectKey.startsWith("review-photo:") &&
                   <ReportProfileMediaButton {...reviewedPhotos} mediaId={m.media.objectKey.slice("review-photo:".length)} video={false}
                     reportPath="/chat/media/report" context={{ chatKind, messageId: m.messageId, peerKey }} />}
+                {reviewedPhotos && !mine && (m.media?.kind === "video" || m.media?.kind === "audio") && m.media.objectKey.startsWith("review-chat-") &&
+                  <ReportProfileMediaButton {...reviewedPhotos} mediaId={m.media.objectKey.split(":")[1]} video={m.media.kind === "video"}
+                    reportPath="/chat/media/report" context={{ chatKind, messageId: m.messageId, peerKey }} labelOverride="Report this media" />}
                 {reviewedPhotos && !mine && !m.media && m.text && m.text !== "Message unavailable while under safety review." &&
                   <ReportProfileMediaButton {...reviewedPhotos} mediaId={m.messageId} video={false} labelOverride="Report message"
                     reportPath="/report/message" context={{ chatKind, messageId: m.messageId, targetKey: m.fromKey }} />}
@@ -659,6 +663,17 @@ export function ChatWindow({
           <ApprovedPhotoPicker {...reviewedPhotos} destination="chat-photo" action="Send photo" disabled={sending} onChoose={async id => {
             setReviewedPhotoOpen(false);
             await onSend({ kind: "image", objectKey: `review-photo:${id}`, mimeType: "image/jpeg" });
+          }} />
+        </Sheet>}
+        {reviewedPhotos && <button className="rd-btn" type="button" disabled={sending} onClick={() => setReviewedClipOpen(true)}>Clip</button>}
+        {reviewedPhotos && reviewedClipOpen && <Sheet title="Send an approved clip" onClose={() => setReviewedClipOpen(false)}>
+          <ApprovedPhotoPicker {...reviewedPhotos} destination="chat-video" action="Send video" disabled={sending} onChoose={async id => {
+            setReviewedClipOpen(false);
+            await onSend({ kind: "video", objectKey: `review-chat-video:${id}`, mimeType: "video/mp4" });
+          }} />
+          <ApprovedPhotoPicker {...reviewedPhotos} destination="chat-audio" action="Send audio" disabled={sending} onChoose={async id => {
+            setReviewedClipOpen(false);
+            await onSend({ kind: "audio", objectKey: `review-chat-audio:${id}`, mimeType: "audio/mp4" });
           }} />
         </Sheet>}
         {photoPreview && <Sheet title="Review photo" onClose={() => setPhotoPreview(null)}>

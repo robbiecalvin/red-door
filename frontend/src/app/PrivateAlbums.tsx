@@ -1,7 +1,7 @@
 import { googlePlayEdition } from "./edition";
 import { ApprovedPhotoPicker } from "./ApprovedPhotoPicker";
 import { ReportProfileMediaButton } from "./MemberPanels";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { uploadToLocalSignedUrl, type apiClient, type PlusStatus, type Session } from "./api";
 
 type Props = { api: ReturnType<typeof apiClient>; session: Session };
@@ -77,6 +77,7 @@ export function PrivateAlbumsSettings({ api, session }: Props) {
   const [viewed, setViewed] = useState<{ id: string; name: string; album: Album } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const { userId, sessionToken: token } = session;
   async function refresh() {
     if (!userId) return;
@@ -101,9 +102,15 @@ export function PrivateAlbumsSettings({ api, session }: Props) {
   }
   useEffect(() => { if (userId) void run(refresh); }, [api, token, userId]);
 
-  async function save(ids: string[]) {
-    await api.savePlusPreferences(token, { privateMediaIds: ids });
-    await refresh();
+  async function save(update: (ids: readonly string[]) => string[]) {
+    const operation = saveQueue.current.then(async () => {
+      const latest = await api.getPlus(token);
+      const ids = update(latest.privateMediaIds);
+      await api.savePlusPreferences(token, { privateMediaIds: ids });
+      await refresh();
+    });
+    saveQueue.current = operation.catch(() => {});
+    return operation;
   }
   async function upload(file: File) {
     if (!status) return;
@@ -113,7 +120,7 @@ export function PrivateAlbumsSettings({ api, session }: Props) {
       if (!response.ok) throw new Error("Photo upload failed.");
     }
     await api.completeMediaUpload(token, media.mediaId);
-    await save([...status.privateMediaIds, media.mediaId]);
+    await save(ids => [...ids, media.mediaId]);
   }
   async function respond(id: string, action: "approve" | "decline" | "revoke") {
     await api.memberRequest(token, `${route}/${encodeURIComponent(id)}/respond`, { action });
@@ -127,13 +134,13 @@ export function PrivateAlbumsSettings({ api, session }: Props) {
       <p>{status.privateMediaIds.length} / {status.limits.privateAlbum} photos</p>
       {googlePlayEdition ? <ApprovedPhotoPicker api={api} session={session} destination="private-album" action="Add to album"
         excluded={status.privateMediaIds} disabled={busy || status.privateMediaIds.length >= status.limits.privateAlbum}
-        onChoose={id => save([...status.privateMediaIds, id])} /> : <label className="rd-field"><span>Add a private photo</span><input type="file" accept="image/jpeg,image/png,image/webp"
+        onChoose={id => run(() => save(ids => [...ids, id]))} /> : <label className="rd-field"><span>Add a private photo</span><input type="file" accept="image/jpeg,image/png,image/webp"
         disabled={busy || status.privateMediaIds.length >= status.limits.privateAlbum} onChange={event => {
           const file = event.target.files?.[0];
           event.target.value = "";
           if (file) void run(() => upload(file));
         }} /></label>}
-      <AlbumPhotos token={token} album={owned} remove={busy ? undefined : id => void run(() => save(status.privateMediaIds.filter(photo => photo !== id)))} />
+      <AlbumPhotos token={token} album={owned} remove={busy ? undefined : id => void run(() => save(ids => ids.filter(photo => photo !== id)))} />
     </> : null}
     <button type="button" className="rd-btn" disabled={busy} onClick={() => void run(refresh)}>Refresh album</button>
     <h3>Album requests</h3>

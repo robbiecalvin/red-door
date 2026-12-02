@@ -14,6 +14,7 @@ import { hasPlus } from "../../../shared/plus";
 const destinations = ["profile-photo", "profile-gallery", "profile-video", "private-album",
   "group-photo", "chat-photo", "chat-video", "chat-audio"] as const;
 type Destination = typeof destinations[number];
+type ChatDestination = "chat-photo" | "chat-video" | "chat-audio";
 type Submission = RetainedMedia & {
   id: string;
   ownerId: string;
@@ -327,9 +328,22 @@ export function installMediaReviewRoutes(app: Express, deps: {
     return row?.destination === destination && row.status === "approved" && !row.childSafetyRestricted ? row.ownerId : undefined;
   }
 
+  async function approvedChatMediaOwner(id: string, destination: ChatDestination) {
+    const rows = await readRows();
+    const row = Object.prototype.hasOwnProperty.call(rows, id) ? rows[id] : undefined;
+    return row?.destination === destination && row.status === "approved" && !row.childSafetyRestricted ? row.ownerId : undefined;
+  }
+
   async function approvedPhotos(destination: "group-photo" | "private-album" | "chat-photo") {
     return new Map(Object.values(await readRows())
       .filter(row => row.destination === destination && row.status === "approved" && !row.childSafetyRestricted)
+      .map(row => [row.id, row.ownerId]));
+  }
+
+  async function approvedChatMedia() {
+    return new Map(Object.values(await readRows())
+      .filter(row => (row.destination === "chat-photo" || row.destination === "chat-video" || row.destination === "chat-audio") &&
+        row.status === "approved" && !row.childSafetyRestricted)
       .map(row => [row.id, row.ownerId]));
   }
 
@@ -341,6 +355,18 @@ export function installMediaReviewRoutes(app: Express, deps: {
       return bytes;
     } catch (error) {
       if (await approvedPhotoOwner(id, destination) !== ownerId) return null;
+      throw error;
+    }
+  }
+
+  async function readApprovedChatMedia(id: string, ownerId: string, destination: ChatDestination) {
+    if (await approvedChatMediaOwner(id, destination) !== ownerId) return null;
+    try {
+      const bytes = await deps.read(keyFor(id));
+      if (!bytes || await approvedChatMediaOwner(id, destination) !== ownerId) return null;
+      return bytes;
+    } catch (error) {
+      if (await approvedChatMediaOwner(id, destination) !== ownerId) return null;
       throw error;
     }
   }
@@ -371,8 +397,22 @@ export function installMediaReviewRoutes(app: Express, deps: {
     return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
   }));
 
+  app.get("/media-review/chat-media/:id/preview", wrap(async (req, res) => {
+    const owner = deps.member(req, res);
+    if (!owner?.userId) return;
+    const id = String(req.params.id);
+    const rows = await readRows();
+    const row = Object.prototype.hasOwnProperty.call(rows, id) ? rows[id] : undefined;
+    if (row?.destination !== "chat-video" && row?.destination !== "chat-audio") {
+      return res.status(404).json({ message: "Chat media is unavailable." });
+    }
+    const bytes = await readApprovedChatMedia(id, owner.userId, row.destination);
+    if (!bytes) return res.status(404).json({ message: "Chat media is unavailable." });
+    return res.set("X-Content-Type-Options", "nosniff").type(row.mimeType).send(bytes);
+  }));
+
   async function touchPhoto(id: string, ownerId: string,
-    destination: "group-photo" | "private-album" | "chat-photo"): Promise<boolean> {
+    destination: "group-photo" | "private-album" | ChatDestination): Promise<boolean> {
     return deps.repository.update(state => {
       const rows = state.settings[settingsKey] as Record<string, Submission> | undefined;
       const row = rows && Object.prototype.hasOwnProperty.call(rows, id) ? rows[id] : undefined;
@@ -519,6 +559,7 @@ export function installMediaReviewRoutes(app: Express, deps: {
     }
   }
 
-  return { profileMediaByOwner, approvedPhotos, approvedPhotoOwner, readApprovedPhoto, readGroupPhoto,
+  return { profileMediaByOwner, approvedPhotos, approvedChatMedia, approvedPhotoOwner, approvedChatMediaOwner,
+    readApprovedPhoto, readApprovedChatMedia, readGroupPhoto,
     touchPhoto, retainReportedMedia, eraseOwner, async stopRetention() { if (timer) clearInterval(timer); await running; } };
 }

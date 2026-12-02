@@ -1283,9 +1283,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await fetch(galleryUrl)).status).toBe(404);
     await request("/members/me", { hideProfile: false }, owner.token, "PUT");
 
+    let approvedChatAudioId: string | undefined;
+    let approvedChatVideoId: string | undefined;
     for (const fixture of [
       { destination: "chat-audio", file: "review-test.wav", source: "sine=frequency=440:duration=1", mimeType: "audio/mp4" },
-      { destination: "profile-video", file: "review-test.mp4", source: "color=black:s=32x32:d=1", mimeType: "video/mp4" }
+      { destination: "profile-video", file: "review-test.mp4", source: "color=black:s=32x32:d=1", mimeType: "video/mp4" },
+      { destination: "chat-video", file: "review-chat.mp4", source: "color=black:s=32x32:d=1", mimeType: "video/mp4" }
     ]) {
       const file = path.join(root, fixture.file);
       const generated = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", fixture.source, "-threads", "1", file]);
@@ -1301,10 +1304,35 @@ describe("Core API and payment lifecycle smoke checks", () => {
         const video = await fetch(videoUrl);
         expect(video.status).toBe(200);
         expect(video.headers.get("content-type")).toBe("video/mp4");
+      } else if (fixture.destination === "chat-audio") {
+        approvedChatAudioId = submission.id;
+        await request(`/media/public/${submission.id}/url`, undefined, moderator.token, "GET", 404);
       } else {
+        approvedChatVideoId = submission.id;
         await request(`/media/public/${submission.id}/url`, undefined, moderator.token, "GET", 404);
       }
     }
+    expect(approvedChatAudioId).toBeTruthy();
+    expect(approvedChatVideoId).toBeTruthy();
+    const approvedClip = { kind: "audio", objectKey: `review-chat-audio:${approvedChatAudioId}`, mimeType: "audio/mp4" };
+    const clipMessage = await request("/chat/send", {
+      chatKind: "cruise", toKey: `user:${moderator.id}`, text: "Approved clip", media: approvedClip
+    }, owner.token);
+    const clipPath = `/chat/media/url?objectKey=${encodeURIComponent(approvedClip.objectKey)}`;
+    const { downloadUrl: clipUrl } = await request(clipPath, undefined, moderator.token);
+    const clipDownload = await fetch(clipUrl, { headers: { "x-session-token": moderator.token } });
+    expect(clipDownload.status).toBe(200);
+    expect(clipDownload.headers.get("content-type")).toContain("audio/mp4");
+    expect(clipMessage.message.media).toMatchObject({ kind: "audio", objectKey: approvedClip.objectKey });
+    const approvedVideo = { kind: "video", objectKey: `review-chat-video:${approvedChatVideoId}`, mimeType: "video/mp4" };
+    await request("/chat/send", {
+      chatKind: "cruise", toKey: `user:${moderator.id}`, text: "Approved video", media: approvedVideo
+    }, owner.token);
+    const videoPath = `/chat/media/url?objectKey=${encodeURIComponent(approvedVideo.objectKey)}`;
+    const { downloadUrl: videoUrl } = await request(videoPath, undefined, moderator.token);
+    const videoDownload = await fetch(videoUrl, { headers: { "x-session-token": moderator.token } });
+    expect(videoDownload.status).toBe(200);
+    expect(videoDownload.headers.get("content-type")).toContain("video/mp4");
 
     const imageUpload = await upload(image, "group-photo");
     expect(imageUpload.status).toBe(201);

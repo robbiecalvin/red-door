@@ -44,3 +44,11 @@ The fourth review had one trivial test finding and no other findings. The CR-P02
 ## Phase 03 implementation gate
 
 The Phase 03 implementation branch starts at Phase 02 closure checkpoint `5c3653e`. The [Phase 03 report](../phase-03-hardening-report.md) records local evidence and finding dispositions. Independent review is pending. No source was transmitted for this phase.
+
+## Phase 06 local implementation
+
+Phase 06 was completed after independent source verification of all camera, media and private-album findings. Approved chat video and audio review submissions now use canonical review-chat references with owner-scoped preview, chat validation, signed downloads, retention references and reporting. Admin account creation now completes the selected profile video, media-review previews reject stale responses, and private-album mutations serialize against the latest authoritative Plus state. B033, B041 and F049 were disproved as false positives because the current server normalization, gallery validation and revision-safe capture paths already provide the required behavior.
+
+The [Phase 06 review findings register](PHASE_06_REVIEW_FINDINGS.csv) and [Phase 06 implementation report](../phase-06-hardening-report.md) record the evidence. Targeted media, profile, chat and reporting tests, the Play media delivery smoke regression, typechecking and diff checks passed. No source was transmitted and no production data was changed.
+
+The hosted LiveKit credential-revocation condition and the approved, independently verified legacy production privacy migration and backup handling remain open release blockers. Phase 07 has not started.

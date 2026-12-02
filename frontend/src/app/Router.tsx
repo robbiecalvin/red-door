@@ -6544,6 +6544,32 @@ function SettingsPanel({
           console.warn("Failed to upload gallery photo:", e);
         }
       }
+
+      // Upload the optional profile video selected in the admin form.
+      let videoMediaId: string | undefined;
+      if (adminCreateVideoFile) {
+        try {
+          const initiated = await api.initiateMediaUpload(session.sessionToken, {
+            kind: "video",
+            mimeType: adminCreateVideoFile.type || "video/mp4",
+            sizeBytes: adminCreateVideoFile.size,
+            targetUserId: userId
+          });
+          const handledLocally = await uploadToLocalSignedUrl(initiated.uploadUrl, adminCreateVideoFile, adminCreateVideoFile.type || "video/mp4");
+          if (!handledLocally) {
+            const uploadRes = await fetch(initiated.uploadUrl, {
+              method: "PUT",
+              headers: { "content-type": adminCreateVideoFile.type || "video/mp4" },
+              body: adminCreateVideoFile
+            });
+            if (!uploadRes.ok) throw new Error(`Upload failed (${uploadRes.status})`);
+          }
+          await api.completeMediaUpload(session.sessionToken, initiated.mediaId);
+          videoMediaId = initiated.mediaId;
+        } catch (e) {
+          console.warn("Failed to upload profile video:", e);
+        }
+      }
       
       // Create the profile with location
       const age = parseInt(adminCreateProfileAge.trim()) || 25;
@@ -6582,6 +6608,10 @@ function SettingsPanel({
       
       if (galleryMediaIds.length > 0) {
         profileData.galleryMediaIds = galleryMediaIds;
+      }
+
+      if (videoMediaId) {
+        profileData.videoMediaId = videoMediaId;
       }
       
       // Set travel mode to the confirmed position

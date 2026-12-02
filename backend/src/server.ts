@@ -1022,9 +1022,9 @@ async function main(): Promise<void> {
   }
 
   async function submitPhotoReport(req: Request, res: Response, session: AuthSession,
-    kind: "group-photo" | "album-photo" | "chat-photo", mediaId: string, ownerId: string) {
+    kind: "group-photo" | "album-photo" | "chat-photo" | "chat-media", mediaId: string, ownerId: string) {
     if (!session.ageVerified) return sendError(res, { code: "AGE_GATE_REQUIRED", message: "Confirm your age before reporting media." });
-    if (ownerId === session.userId) return res.status(400).json({ message: "Choose someone else's photo." });
+    if (ownerId === session.userId) return res.status(400).json({ message: "Choose someone else's media." });
     const reason = req.body?.reason;
     if (typeof reason !== "string" || !reason.trim() || reason.length > 500) return res.status(400).json({ message: "Enter a report reason of up to 500 characters." });
     if (!await playMediaReview?.retainReportedMedia(mediaId, childSafetyPriority(reason) === "exploitation")) return res.status(404).json({ message: "Media is unavailable." });
@@ -1051,8 +1051,8 @@ async function main(): Promise<void> {
         chatService.purgeExpired();
         for (const thread of chatService.snapshotState().threads) {
           for (const message of thread.messages) {
-            const id = reviewedChatPhotoId(message.media?.objectKey);
-            if (id) ids.add(id);
+            const reviewed = reviewedChatMedia(message.media?.objectKey);
+            if (reviewed) ids.add(reviewed.id);
           }
         }
         return ids;
@@ -2629,7 +2629,7 @@ async function main(): Promise<void> {
       if(type.startsWith("md_"))return false;
       if (type === "chat_message") {
         const message = data?.message;
-        if (!message || flaggedTextMessage(message.messageId) || (googlePlayEdition && message.media && !reviewedChatPhotoId(message.media.objectKey)) || isPlayRestrictedChatPeer(message.fromKey) || isPlayRestrictedChatPeer(message.toKey) || blockService.isBlocked(message.fromKey, message.toKey)) return false;
+        if (!message || flaggedTextMessage(message.messageId) || (googlePlayEdition && message.media && !reviewedChatMedia(message.media.objectKey)) || isPlayRestrictedChatPeer(message.fromKey) || isPlayRestrictedChatPeer(message.toKey) || blockService.isBlocked(message.fromKey, message.toKey)) return false;
         return message.fromKey === actor || message.toKey === actor || (typeof message.toKey === "string" && message.toKey.startsWith("spot:") && !blockService.isBlocked(actor, message.fromKey));
       }
       if (type === "call_signal") return Boolean(data && !isPlayRestrictedChatPeer(data.fromKey) && !isPlayRestrictedChatPeer(data.toKey) && (data.fromKey === actor || data.toKey === actor) && !blockService.isBlocked(data.fromKey, data.toKey));
@@ -2880,20 +2880,35 @@ async function main(): Promise<void> {
   });
 
   // Chat
-  function reviewedChatPhotoId(key: unknown) {
-    return typeof key === "string" ? /^review-photo:([a-f0-9-]{36})$/.exec(key)?.[1] : undefined;
+  type ReviewedChatDestination = "chat-photo" | "chat-video" | "chat-audio";
+  function reviewedChatMedia(key: unknown): { id: string; destination: ReviewedChatDestination } | undefined {
+    if (typeof key !== "string") return undefined;
+    const photo = /^review-photo:([a-f0-9-]{36})$/.exec(key);
+    if (photo) return { id: photo[1], destination: "chat-photo" };
+    const clip = /^review-chat-(video|audio):([a-f0-9-]{36})$/.exec(key);
+    if (clip) return { id: clip[2], destination: clip[1] === "video" ? "chat-video" : "chat-audio" };
+    return undefined;
   }
 
-  function chatMessageForEdition<T extends { media?: { objectKey: string }; text: string; fromKey: string; messageId: string }>(message: T, approved?: ReadonlyMap<string, string>) {
+  function reviewedChatPhotoId(key: unknown) {
+    const media = reviewedChatMedia(key);
+    return media?.destination === "chat-photo" ? media.id : undefined;
+  }
+
+  function chatMediaKind(destination: ReviewedChatDestination): "image" | "video" | "audio" {
+    return destination === "chat-photo" ? "image" : destination === "chat-video" ? "video" : "audio";
+  }
+
+  function chatMessageForEdition<T extends { media?: { objectKey: string; kind: "image" | "video" | "audio" }; text: string; fromKey: string; messageId: string }>(message: T, approved?: ReadonlyMap<string, string>) {
     if (!googlePlayEdition) return message;
     if (flaggedTextMessage(message.messageId)) {
       const { media, ...restricted } = message;
       return { ...restricted, text: "Message unavailable while under safety review." };
     }
     if (!message.media) return message;
-    const id = reviewedChatPhotoId(message.media.objectKey);
-    const ownerId = id && approved?.get(id);
-    if (ownerId && message.fromKey === `user:${ownerId}`) return message;
+    const reviewed = reviewedChatMedia(message.media.objectKey);
+    const ownerId = reviewed && approved?.get(reviewed.id);
+    if (ownerId && message.fromKey === `user:${ownerId}` && message.media.kind === chatMediaKind(reviewed.destination)) return message;
     const { media, ...textMessage } = message;
     return { ...textMessage, text: message.text.trim() ? message.text : "Attachment unavailable" };
   }
@@ -2918,14 +2933,18 @@ async function main(): Promise<void> {
     let media = req.body?.media;
     if (isPlayRestrictedChatPeer(toKey)) return res.status(404).json({ code: "FEATURE_DISABLED", message: "This conversation is unavailable in this edition." });
     if (playMediaReview && media !== undefined) {
-      const id = reviewedChatPhotoId(media?.objectKey);
+      const reviewed = reviewedChatMedia(media?.objectKey);
       const recipient = typeof toKey === "string" && toKey.startsWith("user:") ? authService.getUser(toKey.slice(5)) : undefined;
-      if (!id || media.kind !== "image" || !sessionResult.value.userId ||
+      if (!reviewed || media.kind !== chatMediaKind(reviewed.destination) || !sessionResult.value.userId ||
           !recipient?.emailVerified || !recipient.ageVerified || recipient.bannedAtMs ||
-          !await playMediaReview.touchPhoto(id, sessionResult.value.userId, "chat-photo")) {
-        return res.status(403).json({ code: "MEDIA_NOT_APPROVED", message: "Choose one of your approved chat photos." });
+          !await playMediaReview.touchPhoto(reviewed.id, sessionResult.value.userId, reviewed.destination)) {
+        return res.status(403).json({ code: "MEDIA_NOT_APPROVED", message: "Choose one of your approved chat media files." });
       }
-      media = { kind: "image", objectKey: `review-photo:${id}`, mimeType: "image/jpeg" };
+      media = {
+        kind: chatMediaKind(reviewed.destination),
+        objectKey: reviewed.destination === "chat-photo" ? `review-photo:${reviewed.id}` : `review-chat-${reviewed.destination === "chat-video" ? "video" : "audio"}:${reviewed.id}`,
+        mimeType: reviewed.destination === "chat-photo" ? "image/jpeg" : reviewed.destination === "chat-video" ? "video/mp4" : "audio/mp4"
+      };
     } else if (media && (typeof media.objectKey !== "string" || !media.objectKey.startsWith(`chat/${sessionResult.value.userId ? `user-${sessionResult.value.userId}` : `session-${publicGuestId(sessionResult.value.sessionToken)}`}/`))) return sendError(res, { code: "UNAUTHORIZED_ACTION", message: "Chat attachments must be uploaded by the sender." });
     const result = chatService.sendMessage(domainSession(sessionResult.value), { chatKind, toKey, text, media });
     if (!result.ok) return sendError(res, result.error);
@@ -2950,7 +2969,7 @@ async function main(): Promise<void> {
     if (isPlayRestrictedChatPeer(otherKey)) return res.status(404).json({ code: "FEATURE_DISABLED", message: "This conversation is unavailable in this edition." });
     const result = chatService.listMessages(domainSession(sessionResult.value), chatKind as any, otherKey as any);
     if (!result.ok) return sendError(res, result.error);
-    const approved = result.value.some(message => message.media) ? await playMediaReview?.approvedPhotos("chat-photo") : undefined;
+    const approved = result.value.some(message => message.media) ? await playMediaReview?.approvedChatMedia() : undefined;
     res.set("Cache-Control", "private, no-store");
     return res.status(200).json({ messages: result.value.map(message => {
       if (message.toKey.startsWith("spot:") && message.fromKey.startsWith("session:") &&
@@ -2970,7 +2989,7 @@ async function main(): Promise<void> {
     const chatKind = req.query.chatKind;
     const result = chatService.listThreads(domainSession(sessionResult.value), chatKind as any);
     if (!result.ok) return sendError(res, result.error);
-    const approved = result.value.some(thread => thread.lastMessage.media) ? await playMediaReview?.approvedPhotos("chat-photo") : undefined;
+    const approved = result.value.some(thread => thread.lastMessage.media) ? await playMediaReview?.approvedChatMedia() : undefined;
     res.setHeader("Cache-Control", "private, no-store");
     const viewerKey = sessionKeyFromSession(domainSession(sessionResult.value));
     const threads = await Promise.all(result.value.filter(thread => !isPlayRestrictedChatPeer(thread.otherKey)).map(async thread => {
@@ -3057,7 +3076,7 @@ async function main(): Promise<void> {
 
   const chatDownloadTickets = new Map<string, { key: string; sessionToken: string; expires: number }>();
   function mayReadChatMedia(session: AuthSession, key: string) {
-    if (googlePlayEdition ? !reviewedChatPhotoId(key) : !key.startsWith("chat/")) return false;
+    if (googlePlayEdition ? !reviewedChatMedia(key) : !key.startsWith("chat/")) return false;
     const actor = sessionKeyFromSession(domainSession(session));
     const messages = chatService.snapshotState().threads.flatMap(thread => thread.messages);
     for (const message of messages) {
@@ -3077,11 +3096,12 @@ async function main(): Promise<void> {
           blockService.isBlocked(`user:${actor.user.id}`, peerKey)) return res.status(404).json({ message: "Chat photo is unavailable." });
       const result = chatService.listMessages(domainSession(actor.session), chatKind, peerKey);
       const message = result.ok ? result.value.find(row => row.messageId === messageId && row.fromKey === peerKey) : undefined;
-      const id = reviewedChatPhotoId(message?.media?.objectKey);
-      if (!id || id !== mediaId || await playMediaReview.approvedPhotoOwner(id, "chat-photo") !== peerKey.slice(5)) {
-        return res.status(404).json({ message: "Chat photo is unavailable." });
+      const reviewed = reviewedChatMedia(message?.media?.objectKey);
+      if (!reviewed || reviewed.id !== mediaId ||
+          await playMediaReview.approvedChatMediaOwner(reviewed.id, reviewed.destination) !== peerKey.slice(5)) {
+        return res.status(404).json({ message: "Chat media is unavailable." });
       }
-      return submitPhotoReport(req, res, actor.session, "chat-photo", id, peerKey.slice(5));
+      return submitPhotoReport(req, res, actor.session, reviewed.destination === "chat-photo" ? "chat-photo" : "chat-media", reviewed.id, peerKey.slice(5));
     });
   }
   app.get("/chat/media/url", async (req, res) => {
@@ -3094,8 +3114,9 @@ async function main(): Promise<void> {
       if (playMediaReview) return res.status(403).json({ code: "UNAUTHORIZED_ACTION", message });
       return sendError(res, { code: "UNAUTHORIZED_ACTION", message });
     }
-    if (playMediaReview && !await playMediaReview.approvedPhotoOwner(reviewedChatPhotoId(key)!, "chat-photo")) {
-      return res.status(404).json({ message: "Chat photo is unavailable." });
+    const reviewed = reviewedChatMedia(key);
+    if (playMediaReview && (!reviewed || !await playMediaReview.approvedChatMediaOwner(reviewed.id, reviewed.destination))) {
+      return res.status(404).json({ message: "Chat media is unavailable." });
     }
     for (const [id, ticket] of chatDownloadTickets) if (ticket.expires <= Date.now()) chatDownloadTickets.delete(id);
     const ticket = randomUUID(); chatDownloadTickets.set(ticket, { key, sessionToken: session.value.sessionToken, expires: Date.now() + 60000 });
@@ -3110,19 +3131,21 @@ async function main(): Promise<void> {
     res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
     if (playMediaReview) {
       if (getSessionToken(req) !== ticket.sessionToken) return res.status(403).end();
-      const id = reviewedChatPhotoId(ticket.key)!;
+      const reviewed = reviewedChatMedia(ticket.key);
+      if (!reviewed) return res.status(404).end();
       const allowed = () => {
         const latest = authService.getSession(ticket.sessionToken);
         return ticket.expires > Date.now() && latest.ok && mayReadChatMedia(latest.value, ticket.key);
       };
       try {
-        const owner = await playMediaReview.approvedPhotoOwner(id, "chat-photo");
-        const bytes = owner && await playMediaReview.readApprovedPhoto(id, owner, "chat-photo");
+        const owner = await playMediaReview.approvedChatMediaOwner(reviewed.id, reviewed.destination);
+        const bytes = owner && await playMediaReview.readApprovedChatMedia(reviewed.id, owner, reviewed.destination);
         if (!bytes || !allowed()) return res.status(404).end();
-        return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
+        const contentType = reviewed.destination === "chat-photo" ? "image/jpeg" : reviewed.destination === "chat-video" ? "video/mp4" : "audio/mp4";
+        return res.set("X-Content-Type-Options", "nosniff").type(contentType).send(bytes);
       } catch {
         if (!allowed()) return res.status(404).end();
-        return res.status(503).json({ code: "STORAGE_ERROR", message: "Chat photo is temporarily unavailable." });
+        return res.status(503).json({ code: "STORAGE_ERROR", message: "Chat media is temporarily unavailable." });
       }
     }
     if (mediaStorageMode === "s3") return res.redirect(await mediaStorage.presignGetObject({ bucket: s3Bucket, key: ticket.key, expiresInSeconds: Math.max(1, Math.floor((ticket.expires - Date.now()) / 1000)) }));

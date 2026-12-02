@@ -48,6 +48,12 @@ B006 and B039 block production release until verification establishes compliance
 
 For suspected historical exposure, assess incident scope separately using authorized, redacted evidence; do not infer exploitation from static review. Do not expose secrets or personal data in logs.
 
+## Phase 06 verification
+
+Phase 06 media and private-album findings are dispositioned in `FINDINGS_REGISTER.csv` and `PHASE_06_REVIEW_FINDINGS.csv`. Approved chat clips now follow the same owner, block, retention and signed-download controls as approved chat photos. The direct-upload finding was disproved because review media is intentionally normalized server-side before storage; the current route bounds input and persists only sanitized output.
+
+This does not change the outstanding production conditions. Keep Live disabled until hosted LiveKit credential revocation is verified. Obtain approval and independent verification before handling legacy production coordinates, actor-linked venue history, browser state or backups. Mandatory privacy requirements remain release blockers.
+
 
 ## Phase 01 local verification
 
