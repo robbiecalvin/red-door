@@ -145,7 +145,7 @@ F055,05,P1,major,False,Reset reply quote and failed message when `peerKey` chang
 F056,05,P2,minor,False,Do not let a failed read-mark block opening the thread.,frontend/src/app/PrivateInbox.tsx,89,89,fixed,Private inbox opens the loaded thread even when marking it read fails.,Typecheck and source review,
 F057,10,P2,minor,False,Do not keep serving stale broadcasts after a failed poll.,frontend/src/app/liveState.ts,23,25,fixed,Failed live polls now clear prior broadcast state while retaining bounded retry.,Typecheck and source review,
 F058,05,P2,minor,False,Report a post-send failure separately from a send failure.,frontend/src/app/PrivateInbox.tsx,125,130,unverified,,,
-F059,11,P2,minor,False,Surface load failures instead of discarding them.,frontend/src/app/PrivateInbox.tsx,63,63,unverified,,,
+F059,11,P2,minor,False,Surface load failures instead of discarding them.,frontend/src/app/PrivateInbox.tsx,63,63,false positive,Private inbox list loading already surfaces failures through the shared error state.,Source review,
 F060,10,P3,trivial,False,Limit the 5-second `/live` poll to when the data is needed.,frontend/src/app/liveState.ts,13,29,unverified,,,
 F061,11,P2,minor,False,Keep preference-storage failures visible.,frontend/src/app/NotificationSettings.tsx,74,74,unverified,,,
 F062,08,P2,minor,False,Preserve an existing subscription when enrollment fails.,frontend/src/app/pushNotifications.ts,35,35,false positive,Only a newly created subscription is unsubscribed after registration failure; an existing subscription is retained.,Source review of enablePush,
@@ -156,7 +156,7 @@ F066,06,P2,minor,False,Handle a stale preview response and a failed second fetch
 F067,11,P2,minor,False,Replace the operator and contact placeholder before publication.,frontend/public/legal/terms-2026-11-19.html,26,26,unverified,,,
 F068,11,P2,minor,False,Apply the required public-page typography.,frontend/public/site-theme.css,12,12,unverified,,,
 F069,01,P0 candidate,minor,False,Disclose the map provider’s access to browsing information.,frontend/public/legal/privacy-2026-11-19.html,18,18,fixed,The dated privacy document omitted browser map-style and tile provider requests.,Static comparison with frontend/src/features/map/mapConfig.ts and built privacy copy.,frontend/public/legal/privacy-2026-11-19.html: describe map-provider IP address and requested area visibility separately.
-F070,11,P2,minor,False,Display editorial request failures.,frontend/src/app/Backroom.tsx,30,30,unverified,,,
+F070,11,P2,minor,False,Display editorial request failures.,frontend/src/app/Backroom.tsx,30,30,false positive,Backroom reload already reports editorial request failures through its notice state.,Source review,
 F071,08,P2,minor,False,Align the membership comparison with the documented Plus price.,frontend/public/store/index.html,22,23,fixed,The standalone store comparison now uses the documented CAD $7.99 monthly Plus price.,Static source verification,
 F072,10,P2,minor,False,Share the `beforeinstallprompt` event across all `InstallApp` instances.,frontend/src/app/Pwa.tsx,18,18,unverified,,,
 F073,10,P3,trivial,False,Memoize the context value.,frontend/src/app/Pwa.tsx,86,86,unverified,,,

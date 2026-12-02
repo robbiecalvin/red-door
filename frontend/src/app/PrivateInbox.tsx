@@ -60,7 +60,7 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
     let active = true;
     void api.memberRequest<{ incoming: "requests" | "connections" | "nobody" }>(token, "/private-inbox/preferences").then(data => {
       if (active) setIncoming(data.incoming);
-    }, () => {});
+    }, failure => { if (active) setError(messageFor(failure)); });
     return () => { active = false; };
   }, [api, eligible, token]);
 
