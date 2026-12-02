@@ -302,7 +302,7 @@ export function createPublicPostingsService(
   }
 
   function canInteractWithEvent(posting: Posting, viewerId?: string): boolean {
-    return posting.type !== "event" || !viewerId || deps?.blocked?.(posting.authorUserId, viewerId) !== true;
+    return !viewerId || deps?.blocked?.(posting.authorUserId, viewerId) !== true;
   }
 
   function authorizeGroupDiscussion(session: SessionLike, postingId: unknown): Result<{ posting: Posting; userId: string }> {
