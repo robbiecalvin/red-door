@@ -426,14 +426,22 @@ async function main(): Promise<void> {
   let initialChatState: ChatPersistenceState | undefined;
   let chatPersistQueue: Promise<void> = Promise.resolve();
   let chatPersistenceError: unknown = null;
-  const queueChatStateSave = (change: ChatPersistenceChange): void => {
-    if (!chatStateRepo) return;
-    chatPersistQueue = chatPersistQueue
-      .then(async () => { await chatStateRepo.saveChange(change); chatPersistenceError = null; })
-      .catch((e: unknown) => {
-        chatPersistenceError = e;
-        console.error("[Badehaus X] Failed to persist chat state.");
-      });
+  const chatPersistenceAcks = new Map<string, Promise<void>>();
+  const queueChatStateSave = (change: ChatPersistenceChange): Promise<void> => {
+    if (!chatStateRepo) return Promise.resolve();
+    // Every queued operation gets a rejection-aware predecessor. A failed
+    // write remains pending in the repository and the next operation retries
+    // it, while the originating request still receives a storage failure.
+    const operation = chatPersistQueue.then(
+      () => chatStateRepo!.saveChange(change),
+      () => chatStateRepo!.saveChange(change)
+    );
+    chatPersistQueue = operation.then(
+      () => { chatPersistenceError = null; },
+      (e: unknown) => { chatPersistenceError = e; console.error("[Badehaus X] Failed to persist chat state."); }
+    );
+    for (const message of change.messages ?? []) chatPersistenceAcks.set(message.messageId, operation);
+    return operation;
   };
   if (postgresPool) {
     await ensurePostgresSchema(postgresPool);
@@ -2921,6 +2929,11 @@ async function main(): Promise<void> {
     } else if (media && (typeof media.objectKey !== "string" || !media.objectKey.startsWith(`chat/${sessionResult.value.userId ? `user-${sessionResult.value.userId}` : `session-${publicGuestId(sessionResult.value.sessionToken)}`}/`))) return sendError(res, { code: "UNAUTHORIZED_ACTION", message: "Chat attachments must be uploaded by the sender." });
     const result = chatService.sendMessage(domainSession(sessionResult.value), { chatKind, toKey, text, media });
     if (!result.ok) return sendError(res, result.error);
+    try {
+      if (chatStateRepo) await chatPersistenceAcks.get(result.value.messageId);
+    } catch {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Messaging is temporarily unavailable. Please retry." });
+    }
     if (sessionResult.value.userId && typeof toKey === "string" && toKey.startsWith("user:") && authService.getUser(sessionResult.value.userId)?.plusData?.analyticsConsent === true && authService.getUser(toKey.slice(5))?.plusData?.analyticsConsent === true && !/^GROUP_INVITE_/.test(text ?? "")) recordMetric(() => metrics.message(sessionResult.value.userId!, toKey.slice(5)));
     safeBroadcast(gateway.broadcast, "chat_message", { message: result.value });
     void customerAutoReply.schedule(result.value).catch(() => console.error("[Badehaus X] Could not queue an automatic chat reply."));

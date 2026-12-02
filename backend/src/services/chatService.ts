@@ -318,7 +318,7 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
   }
 
   function loadInitialState(state: ChatPersistenceState): void {
-    const now = Date.now();
+    const now = nowMs();
     for (const thread of state.threads) {
       if (!thread || typeof thread !== "object") continue;
       if (typeof thread.threadId !== "string" || !Array.isArray(thread.messages)) continue;
