@@ -417,7 +417,8 @@ export function createChatService(deps: ChatServiceDeps = {}): ChatService {
 
   return {
     sendMessage(session: Session, input: SendMessageInput): Result<ChatMessage> {
-      if (typeof input?.text === "string" && /^GROUP_INVITE_(REQUEST|ACCEPT|DECLINE|STATUS)\|/.test(input.text)) return err("UNAUTHORIZED_ACTION", "Use Group conversations to send an invitation.");
+      const normalizedInputText = typeof input?.text === "string" ? input.text.trim() : "";
+      if (/^GROUP_INVITE_(REQUEST|ACCEPT|DECLINE|STATUS)\|/.test(normalizedInputText)) return err("UNAUTHORIZED_ACTION", "Use Group conversations to send an invitation.");
       const sessionValid = validateSession(session);
       if (!sessionValid.ok) return sessionValid;
 
