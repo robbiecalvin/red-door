@@ -2380,6 +2380,7 @@ function CruiseChat({
   }
 
   function clearGridFilters(): void {
+    setDistanceLimitKm(0);
     setPhotoReviewedOnly(false);
     setFavoritesOnly(false);
     setInterestFilter("");

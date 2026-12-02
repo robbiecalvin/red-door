@@ -49,7 +49,7 @@ B047,07,P1,major,True,`POST /cruise-spots` creates public spots without an age c
 B048,08,P1,major,False,Preserve revocations across delayed redemption responses.,backend/src/services/mdBridge.ts,48,48,unverified,,,
 B049,01,P0 candidate,major,True,Apply server-side location randomization before persistence.,backend/src/services/mdBridge.ts,31,31,false positive,mdBridge.profile already coarsens coordinates to two decimal places before storage. Standalone also installs a 404 for MD routes.,Source review and existing mdBridge/standalone smoke coverage.,"No Phase 01 patch. If MD returns, verify the selected approximation policy and the dormant frontend findings."
 B050,10,P2,minor,False,Keep notification failures observable.,backend/src/services/mdBridge.ts,33,33,unverified,,,
-B051,04,P1,major,False,Do not cap live visibility with an inactive entitlement.,backend/src/services/mdBridge.ts,42,42,unverified,,,
+B051,04,P1,major,False,Do not cap live visibility with an inactive entitlement.,backend/src/services/mdBridge.ts,42,42,false positive,MD discovery and live-state endpoints require active Plus and paid provider eligibility; live visibility is bounded by authoritative expiry timestamps.,Source review of eligible(), /md/discover and /integrations/md/live,
 B052,05,P1,major,False,Return a stable `code` for inbox rejections.,backend/src/routes/privateInboxRoutes.ts,62,62,unverified,,,
 B053,05,P1,major,False,Recover failed PostgreSQL writes for accepted messages.,backend/src/services/chatService.ts,503,503,unverified,,,
 B054,10,P2,minor,False,Make push delivery failures observable.,backend/src/services/pushService.ts,18,18,unverified,,,
@@ -114,7 +114,7 @@ F024,11,P2,minor,False,Use the presence color token for online indicators.,front
 F025,11,P2,minor,False,Preserve the required UI and display font families.,frontend/src/app/refresh.css,9,10,unverified,,,
 F026,05,P1,major,False,Do not record a message as read before its history loads.,frontend/src/app/Router.tsx,3377,3377,unverified,,,
 F027,05,P1,major,False,Keep discovery filters out of the app-level unread count.,frontend/src/app/Router.tsx,1765,1765,unverified,,,
-F028,04,P2,minor,False,Reset the distance filter with the other discovery filters.,frontend/src/app/Router.tsx,2351,2355,unverified,,,
+F028,04,P2,minor,False,Reset the distance filter with the other discovery filters.,frontend/src/app/Router.tsx,2351,2355,fixed,clearGridFilters now resets distanceLimitKm with the other discovery filters.,Typecheck and source review,
 F029,04,P1,major,False,Rebuild the style when retrying failed map resources.,frontend/src/features/map/MapView.tsx,132,132,fixed,Recovery retries now rebuild the MapLibre style and clear the failed-resource latch.,tests/mapRecovery.test.ts plus typecheck,
 F030,01,P0 candidate,major,False,Submit the ad report before confirming it to the user.,frontend/src/app/Router.tsx,4889,4889,fixed,Ad report submission uses the selected posting ID and awaits a successful response before confirmation.,"scripts/check-phase01-browser.cjs verifies request data, no premature success, HTTP 503 handling, and success after retry.",frontend/src/app/Router.tsx. Uses the existing safety reporting API.
 F031,11,P2,minor,False,Preserve “Looking For More” when the bio is empty.,frontend/src/app/Router.tsx,5629,5629,unverified,,,
