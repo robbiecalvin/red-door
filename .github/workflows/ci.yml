@@ -40,13 +40,30 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Ensure Chromium is available for browser checks
+        id: chromium
+        run: |
+          set -euo pipefail
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              echo "path=$(command -v "$candidate")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends chromium
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              echo "path=$(command -v "$candidate")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No supported Chromium executable was found after installation." >&2
+          exit 1
+
       - name: Check PWA installation, offline privacy and updates
         run: |
-          export CHROMIUM_PATH="$(command -v google-chrome || command -v chromium || true)"
-          if [ -z "$CHROMIUM_PATH" ]; then
-            echo "A system Chromium browser is required for the PWA checks."
-            exit 1
-          fi
+          export CHROMIUM_PATH="${{ steps.chromium.outputs.path }}"
           npm run test:pwa
 
       - name: Production-only backend startup
