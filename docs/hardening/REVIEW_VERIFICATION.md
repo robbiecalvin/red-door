@@ -10,6 +10,8 @@ The complete checkpoint review of `85a7898` contained 14 findings. Source inspec
 
 The corrected disposable LiveKit check confirmed the protocol join response and provider-side admission, observed an open viewer immediately before room deletion, then verified disconnection and rejection of both earlier credentials. Hosted provider configuration remains a release condition. Location migration rehearsals remain synthetic. The consent journal keeps an accepted opt-out intent effective across restart while the account file is unavailable. If intent storage itself is unavailable, the request fails with HTTP 503 and must be retried.
 
+Phase 04 implementation checkpoint `hardening/phase-04` verified F029, F036, F040 and F041. Map recovery now rebuilds failed styles, keeps the readiness watchdog active, and reapplies the latest camera center after initialization. Explicit persisted travel selections take precedence over device GPS. Targeted map recovery tests and typechecking passed; the branch stops at the independent review gate.
+
 ## Final corrective pass
 
 The second CodeRabbit review compared `88364c4` with `85a7898`. Source inspection confirmed all four findings, including the startup privacy finding. The correction register now has 18 entries and links the overlapping original findings. The original 179-entry register remains unchanged.

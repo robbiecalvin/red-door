@@ -23,7 +23,6 @@ export class MapRecovery {
     if(fatal){this.fatal=true;this.clear();this.publish("fatal");return;}
     this.publish(this.online?"degraded":"offline");
     if(!this.online || this.retryTimer || this.attempts>=MAP_RETRY_DELAYS_MS.length)return;
-    clearTimeout(this.watchdog);
     this.retryTimer=setTimeout(()=>{this.retryTimer=undefined;this.loading();try{this.reload();}catch{this.error(true);}},MAP_RETRY_DELAYS_MS[this.attempts++]);
   }
   connectivity(online:boolean){if(this.disposed)return;this.online=online;if(!online){this.clear();this.publish("offline");}else if(!this.fatal)this.retry();}

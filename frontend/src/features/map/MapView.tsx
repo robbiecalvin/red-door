@@ -129,7 +129,11 @@ export function MapView({
     const controller=new MapRecovery(setStatus,()=>{
       resourceFailed=false;
       const map=mapRef.current;
-      if(map)map.setStyle(mapStyleUrl(typeof __DUALMODE_MAP_STYLE_URL__==="string"?__DUALMODE_MAP_STYLE_URL__:undefined));
+      if (map) {
+        // Rebuild the style after a resource failure so MapLibre does not
+        // retain a partially loaded style on subsequent retries.
+        map.setStyle(mapStyleUrl(typeof __DUALMODE_MAP_STYLE_URL__ === "string" ? __DUALMODE_MAP_STYLE_URL__ : undefined));
+      }
     });
     recoveryRef.current=controller;
     const online=()=>controller.connectivity(navigator.onLine);
@@ -255,7 +259,7 @@ export function MapView({
       map.setZoom(initialView.zoom);
     }, 80);
     return () => window.clearTimeout(t);
-  }, [initialView.center.lat, initialView.center.lng, initialView.zoom, isVisible]);
+  }, [initialView.center.lat, initialView.center.lng, initialView.zoom, isVisible, mapVersion]);
 
   useEffect(() => {
     const map = mapRef.current;

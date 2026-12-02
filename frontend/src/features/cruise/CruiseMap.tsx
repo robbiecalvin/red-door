@@ -52,6 +52,7 @@ export function CruiseMap({
   sessionToken,
   jwt,
   defaultCenter,
+  selectedTravelCenter,
   defaultZoom,
   presenceUpdates,
   realtimeErrorMessage,
@@ -71,6 +72,7 @@ export function CruiseMap({
   // Binding requirement: when geolocation is denied, map must still render centered on a default city.
   // This center is provided by the app (do not infer a city here).
   defaultCenter: LngLat;
+  selectedTravelCenter?: LngLat | null;
   defaultZoom?: number;
   presenceUpdates?: ReadonlyArray<CruisePresenceUpdate>;
   realtimeErrorMessage?: string | null;
@@ -126,9 +128,10 @@ export function CruiseMap({
 
   const view: MapViewOptions = useMemo(() => {
     const zoom = typeof defaultZoom === "number" && Number.isFinite(defaultZoom) ? defaultZoom : 13;
+    if (selectedTravelCenter) return { center: selectedTravelCenter, zoom };
     if (geo.kind === "granted") return { center: geo.center, zoom };
     return { center: defaultCenter, zoom };
-  }, [defaultCenter, defaultZoom, geo]);
+  }, [defaultCenter, defaultZoom, geo, selectedTravelCenter]);
 
   const banner: React.ReactNode = useMemo(() => {
     if (geo.kind === "denied") {

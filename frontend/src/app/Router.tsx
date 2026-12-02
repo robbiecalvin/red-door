@@ -1271,6 +1271,7 @@ function CruiseSurface({
       ]))}
       additionalMarkers={mapOverlayMarkers}
       defaultCenter={travelCenter ?? { lat: settings.defaultCenterLat, lng: settings.defaultCenterLng }}
+      selectedTravelCenter={travelCenter}
       height="100%"
       visible={mobileTab === "map"}
       travelPickerArmed={travelPickerArmed}
