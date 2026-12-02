@@ -56,10 +56,6 @@ function fallbackAuthorLabel(actorKey: string): string {
     const id = trimmed.slice("user:".length).trim();
     return id ? `User ${id.slice(0, 8)}` : "User";
   }
-  if (trimmed.startsWith("session:")) {
-    const id = trimmed.slice("session:".length).trim();
-    return "Anon";
-  }
   if (trimmed.startsWith("spot:")) {
     return "Spot";
   }
@@ -206,6 +202,11 @@ export function ChatWindow({
   useEffect(()=>{clearReply(peerKey);const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey)setReplyQuote(detail.quote);};window.addEventListener("rd:compose-reply",reply);return()=>window.removeEventListener("rd:compose-reply",reply);},[peerKey]);
   const [reviewedPhotoOpen, setReviewedPhotoOpen] = useState(false);
   const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment} | null>(null);
+  useEffect(() => {
+    setFailedMessage(null);
+    setLastError(null);
+    setReplyQuote(peekReply(peerKey));
+  }, [peerKey]);
   async function onSend(media?: ChatMediaAttachment, retryText?: string): Promise<void> {
     const draftText=draft.trim();
     const text = retryText ?? (replyQuote && (draftText || media) ? `Reply to “${replyQuote}”\n\n${draftText}` : draftText);

@@ -1539,7 +1539,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
             onClick={() => setTabAndRoute("discover", discoverScreen)}>
             <Icon name="explore" active={activeTab === "discover"} />
           </button>
-          <button type="button" className="rd-btn rd-app-tool" aria-label="Inbox overlay" title="Inbox"
+          <button type="button" className="rd-btn rd-app-tool" aria-label="Instant Chat" title="Instant Chat"
             aria-current={activeTab === "threads" ? "page" : undefined}
             onClick={() => activeTab === "threads" && isMobile ? setTabAndRoute("discover", "map") : setTabAndRoute("threads")}>
             <Icon name="message" active={activeTab === "threads"} />
