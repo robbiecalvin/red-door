@@ -1,3 +1,5 @@
+@import url("https://fonts.googleapis.com/css2?family=Monoton&family=Rajdhani:wght@400;600;700&display=swap");
+
 :root {
   --bg0: #020102;
   --bg1: #050106;
@@ -633,7 +635,7 @@ textarea {
 }
 
 .rd-mobile-copy div:last-child {
-  color: #ff7a88;
+  color: var(--online);
 }
 
 .rd-mobile-copy-link {
@@ -644,7 +646,7 @@ textarea {
 }
 
 .rd-mobile-copy-link.online {
-  color: #ff7a88;
+  color: var(--online);
 }
 
 .rd-mobile-links {

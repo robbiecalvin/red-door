@@ -1,4 +1,5 @@
-import { parseProfileDetails } from "../../../shared/profileDetails";
+import { approximateCoordinate } from "../../../shared/locationPrivacy";
+import { PROFILE_DETAIL_FIELDS, type ProfileDetailKey } from "../../../shared/profileDetails";
 import type { Pool } from "pg";
 
 import type { Profile, ProfileRepository, ProfileStats } from "../services/profileService";
@@ -6,8 +7,13 @@ import type { Profile, ProfileRepository, ProfileStats } from "../services/profi
 function parseStats(value: unknown): ProfileStats {
   if (typeof value !== "object" || value === null) return {};
   const raw = value as Record<string, unknown>;
+  const details: Partial<Record<ProfileDetailKey, string>> = {};
+  for (const { key } of PROFILE_DETAIL_FIELDS) {
+    const value = raw[key];
+    if (typeof value === "string" && value.trim()) details[key] = value;
+  }
   return {
-    ...parseProfileDetails(raw),
+    ...details,
     heightInches: typeof raw.heightInches === "number" ? raw.heightInches : undefined,
     race: typeof raw.race === "string" ? raw.race : undefined,
     cockSizeInches: typeof raw.cockSizeInches === "number" ? raw.cockSizeInches : undefined,
@@ -21,8 +27,8 @@ function parseTravelMode(value: unknown): Profile["travelMode"] {
   if (typeof value !== "object" || value === null) return undefined;
   const raw = value as Record<string, unknown>;
   const enabled = raw.enabled === true;
-  const lat = typeof raw.lat === "number" ? raw.lat : undefined;
-  const lng = typeof raw.lng === "number" ? raw.lng : undefined;
+  const lat = enabled && typeof raw.lat === "number" ? approximateCoordinate(raw.lat) : undefined;
+  const lng = enabled && typeof raw.lng === "number" ? approximateCoordinate(raw.lng) : undefined;
   return { enabled, lat, lng };
 }
 
@@ -96,7 +102,7 @@ export function createPostgresProfileRepository(pool: Pool): ProfileRepository {
           profile.bio,
           JSON.stringify(profile.stats ?? {}),
           profile.discreetMode === true,
-          profile.travelMode ? JSON.stringify(profile.travelMode) : null,
+          profile.travelMode ? JSON.stringify(parseTravelMode(profile.travelMode)) : null,
           profile.mainPhotoMediaId ?? null,
           JSON.stringify(profile.galleryMediaIds ?? []),
           profile.videoMediaId ?? null,

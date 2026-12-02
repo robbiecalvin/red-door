@@ -1,3 +1,4 @@
+import { approximateCoordinate } from "../../../shared/locationPrivacy";
 import { randomBytes } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import type { AuthService, Session, StoredUser } from "../services/authService";
@@ -56,6 +57,15 @@ const namedAreas = new Map<string, { lat: number; lng: number }>([
   ["west end", { lat: 49.286, lng: -123.134 }],
 ]);
 
+function randomizedImportCoordinate(value: number, min: number, max: number): number {
+  const rounded = approximateCoordinate(value);
+  // Move the imported point to a neighbouring 0.01-degree cell. The
+  // direction is selected server-side with cryptographic randomness so a
+  // stable source coordinate cannot be recovered from repeated exports.
+  const direction = randomBytes(1)[0] % 2 === 0 ? -1 : 1;
+  return Number(Math.min(max, Math.max(min, rounded + direction * 0.01)).toFixed(2));
+}
+
 function timeInMinutes(value: unknown, allowEndOfDay = false): number {
   if (allowEndOfDay && value === "24:00") return 1440;
   if (typeof value !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) {
@@ -82,7 +92,9 @@ function parseScheduledLocations(json: string): ScheduledCustomerLocation[] {
         !Number.isFinite(point.lat) || !Number.isFinite(point.lng) || Math.abs(point.lat) > 90 || Math.abs(point.lng) > 180) {
       throw invalid("Supply valid approximate coordinates for each area without a built-in point.");
     }
-    return { area, startMinute, endMinute, lat: point.lat, lng: point.lng };
+    return { area, startMinute, endMinute,
+      lat: randomizedImportCoordinate(point.lat, -90, 90),
+      lng: randomizedImportCoordinate(point.lng, -180, 180) };
   }).sort((left, right) => left.startMinute - right.startMinute);
   if (windows.some((window, index) => index > 0 && window.startMinute < windows[index - 1].endMinute)) {
     throw invalid("Scheduled location windows cannot overlap.");
@@ -134,7 +146,7 @@ function mapCustomer(row: Record<string, string>, email: string, existing?: { pr
   const hideProfile = flag(row.hide_profile, preferences?.hideProfile ?? true);
   const hideLocation = flag(row.hide_location, preferences?.hideLocation ?? true);
   const incognito = flag(row.incognito, preferences?.incognito ?? false);
-  let profile: ProfileUpdate = {
+  const profile: ProfileUpdate = {
     displayName: row.display_name || existing?.profile.displayName,
     age: row.age ? Number(row.age) : existing?.profile.age,
     bio: row.bio || existing?.profile.bio || "", stats,
@@ -144,9 +156,6 @@ function mapCustomer(row: Record<string, string>, email: string, existing?: { pr
   if (row.approx_latitude || row.approx_longitude) {
     if (!row.approx_latitude || !row.approx_longitude || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
       throw invalid("Location requires valid latitude and longitude.");
-    }
-    if (!hideLocation && Number.isFinite(Date.parse(row.location_consent_at))) {
-      profile = { ...profile, travelMode: { enabled: true, lat, lng } };
     }
   }
   const issue = validateAdminProfile(profile);
@@ -198,9 +207,9 @@ export function installCustomerImportRoutes(app: Express, deps: {
       if (rows.length > 1000) throw invalid("Import at most 1000 rows at once.");
       const existing = new Map(deps.auth.listUsers().map(user => [user.email.toLowerCase(), user.id]));
       const bySource = new Map<string, Set<string>>();
-      if (update) for (const id of existing.values()) {
+      for (const id of existing.values()) {
         const imported = deps.auth.getUser(id)?.plusData?.customerImport;
-        if (!imported?.completed) continue;
+        if (!imported || (update && !imported.completed)) continue;
         const ids = bySource.get(imported.sourceId) ?? new Set();
         ids.add(id);
         bySource.set(imported.sourceId, ids);
@@ -278,6 +287,10 @@ export function installCustomerImportRoutes(app: Express, deps: {
           seenEmails.add(email);
           seenIds.add(input.sourceId);
           const id = existing.get(email);
+          const matches = bySource.get(input.sourceId);
+          if (matches && (matches.size > 1 || !id || !matches.has(id))) {
+            throw invalid("Source customer ID belongs to another account. Use the update workflow.");
+          }
           let user = id ? deps.auth.getUser(id) : undefined;
           const previous = user?.plusData?.customerImport;
           if (user && (!previous || previous.completed || previous.sourceId !== input.sourceId)) {
@@ -297,6 +310,7 @@ export function installCustomerImportRoutes(app: Express, deps: {
             if (!created.ok) throw invalid(created.error.message);
             user = created.value;
             existing.set(email, user.id);
+            bySource.set(input.sourceId, new Set([user.id]));
             await deps.persist();
           }
           const written = await deps.profiles.adminUpsertProfile(user.id, input.profile);

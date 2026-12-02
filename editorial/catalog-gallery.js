@@ -15,6 +15,7 @@ function httpsUrl(value) {
 const saveButtons = new Map();
 let favorites = [];
 let saving = false;
+let previewsVisible = false;
 
 function updateSaveButtons() {
   for (const [id, control] of saveButtons) {
@@ -33,11 +34,12 @@ async function saveVideo(id, token) {
   try {
     const url = new URL(`${gallery.dataset.api.replace(/\/$/, "")}/adult-library/favorite`, document.baseURI);
     const response = await fetch(url, {
-      method: "PUT", headers: { "content-type": "application/json", "x-session-token": token },
+      method: "PUT", headers: { "content-type": "application/json", "x-session-token": token, "x-explicit-content-consent": "show" },
       credentials: "omit", cache: "no-store", redirect: "error", body: JSON.stringify({ id, saved })
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.message || "Could not update saved videos.");
+    if (!previewsVisible) return;
     favorites = data.favorites ?? [];
     status.textContent = `Video ${saved ? "saved to" : "removed from"} your profile. ${favorites.length} of 3 saved.`;
   } catch (error) {
@@ -85,6 +87,15 @@ function videoCard(video, number, token) {
 
 button.hidden = false;
 button.addEventListener("click", async () => {
+  if (previewsVisible) {
+    grid.replaceChildren();
+    saveButtons.clear();
+    favorites = [];
+    previewsVisible = false;
+    button.textContent = "Show 18+ previews";
+    status.textContent = "";
+    return;
+  }
   button.disabled = true;
   status.textContent = "Loading previews…";
   try {
@@ -101,7 +112,7 @@ button.addEventListener("click", async () => {
     const url = new URL(`${api.replace(/\/$/, "")}/adult-library/catalog`, document.baseURI);
     url.search = new URLSearchParams({ category, page });
     const response = await fetch(url, {
-      headers: { "x-session-token": token },
+      headers: { "x-session-token": token, "x-explicit-content-consent": "show" },
       credentials: "omit",
       cache: "no-store",
       redirect: "error"
@@ -120,8 +131,9 @@ button.addEventListener("click", async () => {
       httpsUrl(video.watchUrl) ? [videoCard(video, start + index + 1, token)] : []
     ));
     updateSaveButtons();
-    status.textContent = grid.children.length ? `Save up to three videos to show to age-verified members on your profile. ${favorites.length} of 3 saved.` : "No previews are available for this page.";
-    if (grid.children.length) button.hidden = true;
+    status.textContent = grid.children.length ? `Save up to three videos to show to age-verified members who choose to view explicit content. ${favorites.length} of 3 saved.` : "No previews are available for this page.";
+    previewsVisible = grid.children.length > 0;
+    if (previewsVisible) button.textContent = "Hide 18+ previews";
   } catch {
     status.textContent = "Previews are temporarily unavailable. Try again.";
   } finally {

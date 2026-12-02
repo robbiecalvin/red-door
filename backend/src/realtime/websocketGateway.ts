@@ -39,6 +39,7 @@ export type WebsocketGatewayDeps = Readonly<{
   authService: Readonly<{
     getSession(sessionToken: string): Result<AuthSession>;
     resolveJWT(token: string): Result<AuthSession>;
+    getUser?(userId: string): Readonly<{ bannedAtMs?: number | null; bannedReason?: string | null }> | undefined;
   }>;
 
   publicBroadcastPayload?(type:string,payload:unknown):unknown;
@@ -117,6 +118,7 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
   const connections = new Set<WebSocket>();
   const authBySocket = new Map<WebSocket, AuthContext>();
   const lastHeartbeatBySocket = new Map<WebSocket, number>();
+  type AuthCheck = AuthContext | null | "rejected";
 
   function cleanup(ws: WebSocket): void {
     connections.delete(ws);
@@ -124,12 +126,31 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
     lastHeartbeatBySocket.delete(ws);
   }
 
-  function requireAuthenticated(ws: WebSocket): AuthContext | null {
+  function requireAuthenticated(ws: WebSocket): AuthCheck {
     const auth = authBySocket.get(ws);
     if (!auth) return null;
     if (!auth.sessionToken) return null;
     const current = deps.authService.getSession(auth.sessionToken);
-    if (!current.ok) { authBySocket.delete(ws); closePolicy(ws); return null; }
+    if (!current.ok) {
+      authBySocket.delete(ws);
+      // A ban revokes the session immediately, so the ordinary session lookup
+      // correctly returns INVALID_SESSION.  For an already-authenticated
+      // websocket, retain the more actionable ban contract without keeping a
+      // revoked session usable or changing AuthService's revocation semantics.
+      if (current.error.code === "INVALID_SESSION" && auth.userId && deps.authService.getUser) {
+        const user = deps.authService.getUser(auth.userId);
+        if (user && typeof user.bannedAtMs === "number") {
+          sendError(ws, makeError("USER_BANNED", "User account is banned.", {
+            reason: typeof user.bannedReason === "string" ? user.bannedReason : undefined
+          }));
+          closePolicy(ws);
+          return "rejected";
+        }
+      }
+      sendError(ws, current.error);
+      closePolicy(ws);
+      return "rejected";
+    }
     const refreshed = { ...auth, ...current.value };
     authBySocket.set(ws, refreshed); return refreshed;
   }
@@ -186,7 +207,9 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
 
   function handleEnvelope(ws: WebSocket, envelope: MessageEnvelope): void {
     if (envelope.type === "auth") {
-      if (requireAuthenticated(ws)) {
+      const existing = requireAuthenticated(ws);
+      if (existing === "rejected") return;
+      if (existing) {
         sendError(ws, makeError("UNAUTHORIZED_ACTION", "Already authenticated."));
         closePolicy(ws);
         return;
@@ -196,6 +219,7 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
     }
 
     const auth = requireAuthenticated(ws);
+    if (auth === "rejected") return;
     if (!auth) {
       sendError(ws, makeError("INVALID_SESSION", "Authentication required."));
       closePolicy(ws);
@@ -256,7 +280,29 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
   return {
     async close(): Promise<void> {
       clearInterval(heartbeatTimer);
-      await new Promise<void>((resolve) => deps.wss.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(forceCloseTimer);
+          resolve();
+        };
+        const forceCloseTimer = setTimeout(() => {
+          for (const ws of connections) {
+            if (ws.readyState !== ws.CLOSED) {
+              try { ws.terminate(); } catch { cleanup(ws); }
+            }
+          }
+          finish();
+        }, 1_000);
+        forceCloseTimer.unref();
+        deps.wss.close(() => finish());
+        for (const ws of connections) {
+          try { ws.close(1001, "Server shutting down"); } catch { cleanup(ws); }
+        }
+        if (!connections.size) finish();
+      });
     },
 
     broadcast(type: string, payload: unknown): void {
@@ -270,7 +316,7 @@ export function createWebsocketGateway(deps: WebsocketGatewayDeps): WebsocketGat
       for (const ws of connections) {
         if (ws.readyState !== ws.OPEN) continue;
         const auth = requireAuthenticated(ws);
-        if (!auth || (deps.authorizeBroadcast && !deps.authorizeBroadcast(auth, type, payload))) continue;
+        if (!auth || auth === "rejected" || (deps.authorizeBroadcast && !deps.authorizeBroadcast(auth, type, payload))) continue;
         ws.send(message);
       }
     }

@@ -1,3 +1,5 @@
+import { readPhotoResponse, readWhileAuthorized } from "./services/authorizedRead";
+import { approximateCoordinate } from "../../shared/locationPrivacy";
 import { erasePrivateInboxUser, installPrivateInboxRoutes } from "./routes/privateInboxRoutes";
 import { configureAdultCatalog } from "./repositories/adultCatalog";
 import { adultProfileFavorites, installAdultLibraryRoutes } from "./routes/adultLibraryRoutes";
@@ -8,7 +10,7 @@ import { isAnonymousIdentity } from "../../shared/identity";
 import { selectScheduledDiscovery, type ScheduledDiscoveryState } from "./services/scheduledDiscovery";
 import { customerScheduledLocation, isCustomerScheduledOnline } from "./services/customerSchedule";
 import { installCustomerImportRoutes } from "./routes/customerImportRoutes";
-import { createCustomerAutoReplies } from "./services/customerAutoReplies";
+import { createCustomerAutoReplies, eraseCustomerAutoReplyData } from "./services/customerAutoReplies";
 import { installBackroomRoutes } from "./routes/backroomRoutes";
 import { brandedEmail } from "./services/brandedEmail";
 import { createResendEmail, ResendDeliveryError } from "./services/resendEmail";
@@ -16,7 +18,7 @@ import { registrationPolicy } from "./services/registrationPolicy";
 import { createGoogleSignIn } from "./services/googleSignIn";
 import { installGrowthRoutes } from "./routes/growthRoutes";
 import { createReferralLedger } from "./services/referralLedger";
-import { DEFAULT_PRIORITY_RADIUS_KM, FOUNDER_PRICE_CENTS, PRIORITY_ACTIVITY_MS, isPriorityInvitation, REFERRAL_INTRO_CENTS, REFERRAL_RENEWAL_CENTS, threeMonthsAfter, withinPriorityRadius } from "../../shared/membership";
+import { DEFAULT_PRIORITY_RADIUS_KM, FOUNDER_PRICE_CENTS, PRIORITY_ACTIVITY_MS, REFERRAL_INTRO_CENTS, REFERRAL_RENEWAL_CENTS, threeMonthsAfter, withinPriorityRadius } from "../../shared/membership";
 import { installLiveRoutes } from "./routes/liveRoutes";
 import { installGroupDmRoutes } from "./routes/groupDmRoutes";
 import { installLaunchReadiness } from "./services/launchReadiness";
@@ -30,7 +32,7 @@ import { analyticsRepository } from "./repositories/analyticsRepository";
 import { type AnalyticsCohort } from "../../shared/analytics";
 import { LAUNCH_END_MS, launchGrant, promoCode } from "../../shared/plus";
 import { hasPlus, limits, type PlusData, type SavedSearch } from "../../shared/plus";
-import { stripeRequest, verifyStripeEvent, assertPlusPrice, signAlbumAccess, validAlbumAccess, billingConfiguration, inspectBilling } from "./services/subscriptionService";
+import { stripeRequest, verifyStripeEvent, assertPlusPrice, signAlbumAccess, validAlbumAccess, billingConfiguration, inspectBilling, parsePublicAppUrl } from "./services/subscriptionService";
 import http from "node:http";
 import { execFile } from "node:child_process";
 import { createHmac, randomUUID } from "node:crypto";
@@ -41,13 +43,14 @@ import { WebSocketServer } from "ws";
 import nodemailer from "nodemailer";
 
 import { createAuthService, type AuthService, type AuthStateSnapshot, type Mode, type ServiceError as AuthError, type Session as AuthSession } from "./services/authService";
+import { createAuthPersistence } from "./services/authPersistence";
 import { createBlockService } from "./services/blockService";
-import { createChatService, type ChatPersistenceState, type ServiceError as ChatError } from "./services/chatService";
+import { createChatService, type ChatPersistenceChange, type ChatPersistenceState, type ServiceError as ChatError } from "./services/chatService";
 import { createMatchingService, type ServiceError as MatchingError } from "./services/matchingService";
 import { createPresenceService, type ServiceError as PresenceError } from "./services/presenceService";
 import { createDatingFeedService } from "./services/datingFeedService";
 import { createFavoritesService, type ServiceError as FavoritesError } from "./services/favoritesService";
-import { createMediaService, type ServiceError as MediaError } from "./services/mediaService";
+import { maxSizeBytesFor, createMediaService, type ServiceError as MediaError } from "./services/mediaService";
 import { createProfileService, googlePlayProfileRepository, type ServiceError as ProfileError } from "./services/profileService";
 import { createPublicPostingsService, type ServiceError as PublicPostingsError } from "./services/publicPostingsService";
 import { createReportService } from "./services/reportService";
@@ -155,8 +158,7 @@ function getSessionToken(req: Request): string | null {
 
 function parseAdminEmails(raw: string | undefined): ReadonlyArray<string> {
   const fromEnv = typeof raw === "string" ? raw.split(",").map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0) : [];
-  const merged = new Set<string>([...fromEnv, "admin@robbiecalvin.com"]);
-  return Array.from(merged.values());
+  return Array.from(new Set(fromEnv).values());
 }
 
 function getModeFromBody(req: Request): Mode | null {
@@ -182,12 +184,12 @@ function absolutizeStorageUrl(req: Request, url: string): string {
 type AllowedOrigins = Readonly<{
   exact: ReadonlySet<string>;
   allowAny: boolean;
-  wildcardSuffixes: ReadonlyArray<string>;
+  wildcardSuffixes: ReadonlyArray<{ protocol: string; suffix: string }>;
 }>;
 
 function parseAllowedOrigins(raw: string): AllowedOrigins {
   const exact = new Set<string>();
-  const wildcardSuffixes: string[] = [];
+  const wildcardSuffixes: Array<{ protocol: string; suffix: string }> = [];
   let allowAny = false;
   const values = raw
     .split(",")
@@ -201,9 +203,10 @@ function parseAllowedOrigins(raw: string): AllowedOrigins {
     const protoSplit = value.indexOf("://");
     const wildcardIndex = value.indexOf("*.");
     if (protoSplit > 0 && wildcardIndex === protoSplit + 3) {
+      const protocol = value.slice(0, protoSplit).trim().toLowerCase();
       const suffix = value.slice(wildcardIndex + 1).trim().toLowerCase();
-      if (suffix.length > 2 && suffix.startsWith(".")) {
-        wildcardSuffixes.push(suffix);
+      if ((protocol === "http" || protocol === "https") && suffix.length > 2 && suffix.startsWith(".")) {
+        wildcardSuffixes.push({ protocol, suffix });
         continue;
       }
     }
@@ -222,8 +225,9 @@ function isOriginAllowed(origin: string, allowed: AllowedOrigins): boolean {
     return false;
   }
   if (!host) return false;
-  for (const suffix of allowed.wildcardSuffixes) {
-    if (host.endsWith(suffix) && host !== suffix.slice(1)) {
+  const protocol = new URL(origin).protocol.replace(/:$/, "").toLowerCase();
+  for (const wildcard of allowed.wildcardSuffixes) {
+    if (protocol === wildcard.protocol && host.endsWith(wildcard.suffix) && host !== wildcard.suffix.slice(1)) {
       return true;
     }
   }
@@ -411,6 +415,28 @@ async function main(): Promise<void> {
   const promotedProfilesService = createPromotedProfilesService();
   const earlyAccessService = createEarlyAccessService();
   const earlyAccessWebhook = createEarlyAccessWebhook(process.env.GOOGLE_SHEETS_WEBHOOK_URL);
+  let earlyAccessRetryRunning: Promise<void> | null = null;
+  const drainEarlyAccessWebhooks = async (): Promise<void> => {
+    if (!earlyAccessWebhook.isEnabled() || earlyAccessRetryRunning) return earlyAccessRetryRunning ?? Promise.resolve();
+    const run = (async () => {
+      const pending = await earlyAccessService.claimPendingNotifications(Date.now(), 20);
+      for (const signup of pending) {
+        try {
+          await earlyAccessWebhook.notifySignup(signup);
+          await earlyAccessService.completeNotification(signup.email, true, Date.now());
+        } catch {
+          await earlyAccessService.completeNotification(signup.email, false, Date.now()).catch(() => {});
+          console.error("[Badehaus X] Failed to sync an early-access signup to Google Sheets; it will be retried.");
+        }
+      }
+    })();
+    earlyAccessRetryRunning = run.finally(() => { earlyAccessRetryRunning = null; });
+    await earlyAccessRetryRunning;
+  };
+  const earlyAccessRetryTimer = earlyAccessWebhook.isEnabled()
+    ? setInterval(() => { void drainEarlyAccessWebhooks().catch(() => console.error("[Badehaus X] Early-access webhook retry was unavailable.")); }, 60_000).unref()
+    : null;
+  void drainEarlyAccessWebhooks().catch(() => console.error("[Badehaus X] Early-access webhook delivery was unavailable."));
 
   const postgresSettings = resolvePostgresSettingsFromEnv();
   if (requireDatabase && !postgresSettings) {
@@ -421,27 +447,24 @@ async function main(): Promise<void> {
   const chatStateRepo = postgresPool ? createPostgresChatStateRepository(postgresPool) : null;
   let initialAuthState: AuthStateSnapshot | undefined;
   let initialChatState: ChatPersistenceState | undefined;
-  let authPersistQueue: Promise<void> = Promise.resolve();
-  let authPersistenceError: unknown = null;
   let chatPersistQueue: Promise<void> = Promise.resolve();
   let chatPersistenceError: unknown = null;
-  const queueAuthStateSave = (state: AuthStateSnapshot): void => {
-    if (!authStateRepo) return;
-    authPersistQueue = authPersistQueue
-      .then(async () => { await authStateRepo.saveState(state); authPersistenceError = null; })
-      .catch((e: unknown) => {
-        authPersistenceError = e;
-        console.error("[Badehaus X] Failed to persist auth state.");
-      });
-  };
-  const queueChatStateSave = (state: ChatPersistenceState): void => {
-    if (!chatStateRepo) return;
-    chatPersistQueue = chatPersistQueue
-      .then(async () => { await chatStateRepo.saveState(state); chatPersistenceError = null; })
-      .catch((e: unknown) => {
-        chatPersistenceError = e;
-        console.error("[Badehaus X] Failed to persist chat state.");
-      });
+  const chatPersistenceAcks = new Map<string, Promise<void>>();
+  const queueChatStateSave = (change: ChatPersistenceChange): Promise<void> => {
+    if (!chatStateRepo) return Promise.resolve();
+    // Every queued operation gets a rejection-aware predecessor. A failed
+    // write remains pending in the repository and the next operation retries
+    // it, while the originating request still receives a storage failure.
+    const operation = chatPersistQueue.then(
+      () => chatStateRepo!.saveChange(change),
+      () => chatStateRepo!.saveChange(change)
+    );
+    chatPersistQueue = operation.then(
+      () => { chatPersistenceError = null; },
+      (e: unknown) => { chatPersistenceError = e; console.error("[Badehaus X] Failed to persist chat state."); }
+    );
+    for (const message of change.messages ?? []) chatPersistenceAcks.set(message.messageId, operation);
+    return operation;
   };
   if (postgresPool) {
     await ensurePostgresSchema(postgresPool);
@@ -453,6 +476,7 @@ async function main(): Promise<void> {
   }
 
   const freePlus = process.env.FREE_PLUS_ENABLED !== "false";
+  let authPersistence: ReturnType<typeof createAuthPersistence> | undefined;
   const rawAuthService = createAuthService({
     jwtSecret,
     freePlus,
@@ -460,15 +484,26 @@ async function main(): Promise<void> {
     adminEmails: parseAdminEmails(process.env.ADMIN_EMAILS),
     onVerificationCodeIssued: verificationCodeSender,
     initialState: initialAuthState,
-    onStateChanged: authStateRepo ? queueAuthStateSave : undefined
+    onStateChanged: authStateRepo ? (state, erasedUserId) => authPersistence?.enqueue(state, erasedUserId) : undefined
   });
+  if (authStateRepo && initialAuthState) {
+    authPersistence = createAuthPersistence(authStateRepo, rawAuthService.snapshotState(), state => {
+      rawAuthService.replaceState(state);
+      return rawAuthService.snapshotState();
+    });
+  }
+  const waitForAuthSave = () => authPersistence?.flush() ?? Promise.resolve("saved" as const);
 
   const publicGuestId=(token:string)=>createHmac("sha256",jwtSecret!).update(`guest-public-v2:${token}`).digest("hex");
   let securedGuests=new Map<string,number>();
   let guestPersistQueue:Promise<unknown>=Promise.resolve(),guestPersistError:unknown=null;
   let persistGuests=()=>{};
   const authService:AuthService={...rawAuthService,
-    getSession(token){const result=rawAuthService.getSession(token);if(result.ok && result.value.userId && rawAuthService.getUser(result.value.userId)?.emailVerified!==true)return {ok:false,error:{code:"EMAIL_VERIFICATION_REQUIRED",message:"Verify your email before continuing."}};if(result.ok && result.value.userType==="guest" && !securedGuests.has(publicGuestId(token)))return {ok:false,error:{code:"INVALID_SESSION",message:"Start a fresh guest session to continue."}};return result;},
+    resolveJWT(token) {
+      if (authPersistence?.healthy() === false) return { ok: false, error: { code: "INVALID_SESSION", message: "Session validation is temporarily unavailable." } };
+      return rawAuthService.resolveJWT(token);
+    },
+    getSession(token){if(authPersistence?.healthy() === false)return {ok:false,error:{code:"INVALID_SESSION",message:"Session validation is temporarily unavailable."}};const result=rawAuthService.getSession(token);if(result.ok && result.value.userId && rawAuthService.getUser(result.value.userId)?.emailVerified!==true)return {ok:false,error:{code:"EMAIL_VERIFICATION_REQUIRED",message:"Verify your email before continuing."}};if(result.ok && result.value.userType==="guest" && !securedGuests.has(publicGuestId(token)))return {ok:false,error:{code:"INVALID_SESSION",message:"Start a fresh guest session to continue."}};return result;},
     createGuestSession(){const result=rawAuthService.createGuestSession();if(result.ok){securedGuests.set(publicGuestId(result.value.session.sessionToken),result.value.session.expiresAtMs);persistGuests();}return result;}
   };
   const domainSession=(session:AuthSession):AuthSession=>session.userType==="guest"?{...session,sessionToken:publicGuestId(session.sessionToken)}:session;
@@ -478,7 +513,9 @@ async function main(): Promise<void> {
     return googlePlayEdition && typeof key === "string" &&
       (isAnonymousIdentity(key) || key.trim().startsWith("spot:"));
   }
-  const profileStorage = postgresPool ? createPostgresProfileRepository(postgresPool) : createInMemoryProfileRepository();
+  const profileStorage = postgresPool ? createPostgresProfileRepository(postgresPool) : createInMemoryProfileRepository({
+    authorizeStartupPrivacyCleanup: process.env.AUTHORIZE_PROFILE_STARTUP_PRIVACY_CLEANUP === "true"
+  });
   const profileRepo = googlePlayEdition ? googlePlayProfileRepository(profileStorage) : profileStorage;
   const profileService = createProfileService({ repo: profileRepo, googlePlayEdition });
   const bannedUserIds = (): ReadonlySet<string> =>
@@ -511,7 +548,14 @@ async function main(): Promise<void> {
     repo: mediaRepo,
     profileRepo,
     storage: mediaStorage,
-    bucket: s3Bucket || "local-dev-bucket"
+    bucket: s3Bucket || "local-dev-bucket",
+    targetEntitlements(userId) {
+      const user = authService.getUser(userId);
+      return user ? {
+        userType: user.userType, userId: user.id, ageVerified: user.ageVerified,
+        tier: user.tier, plusExpiresAtMs: user.plusExpiresAtMs, role: user.role
+      } : undefined;
+    }
   });
 
   const communityRepository = await createCommunityRepository(postgresPool);
@@ -523,14 +567,37 @@ async function main(): Promise<void> {
       console.error("[Badehaus X] A referral notification could not be queued.");
     });
   }
-  let favoritesPersistence:Promise<unknown>=Promise.resolve(),favoritesPersistenceError:unknown=null;
-  const favoritesService=createFavoritesService({initialFavorites:await communityRepository.readSetting<Record<string,string[]>>("favorites"),onStateChanged:favorites=>{favoritesPersistence=communityRepository.update(s=>{s.settings.favorites=favorites;}).then(()=>{favoritesPersistenceError=null;}).catch(e=>{favoritesPersistenceError=e;});}});
+  let favoritesPersistenceError: unknown = null;
+  const changeFavorites = <T>(change: (favorites: ReturnType<typeof createFavoritesService>) => T) =>
+    communityRepository.update(state => {
+      const favorites = createFavoritesService({ initialFavorites: state.settings.favorites as Record<string, string[]> | undefined });
+      const result = change(favorites);
+      state.settings.favorites = favorites.snapshot();
+      return result;
+    }).then(result => {
+      favoritesPersistenceError = null;
+      return result;
+    }, error => {
+      favoritesPersistenceError = error;
+      throw error;
+    });
   securedGuests=new Map(Object.entries(await communityRepository.setting<Record<string,number>>("securedGuests",()=>({}))).filter(([,expires])=>expires>Date.now()));
   persistGuests=()=>{for(const [id,expires] of securedGuests)if(expires<=Date.now())securedGuests.delete(id);const snapshot=Object.fromEntries(securedGuests);guestPersistQueue=communityRepository.update(s=>{s.settings.securedGuests=snapshot;}).then(()=>{guestPersistError=null;}).catch(e=>{guestPersistError=e;});};
   const initialSafety=await communityRepository.safety();
-  let safetyPersistence:Promise<unknown>=Promise.resolve(),safetyPersistenceError:unknown=null;
-  const blockService=createBlockService({initialBlocks:initialSafety.blocks,onStateChanged:blocks=>{safetyPersistence=communityRepository.update(s=>{s.blocks=blocks;}).then(()=>{safetyPersistenceError=null;}).catch(e=>{safetyPersistenceError=e;});}});
-  const reportService=createReportService({initialReports:initialSafety.reports,onStateChanged:reports=>{safetyPersistence=communityRepository.update(s=>{s.reports=reports;}).then(()=>{safetyPersistenceError=null;}).catch(e=>{safetyPersistenceError=e;});}});
+  let blockPersistence:Promise<unknown>=Promise.resolve();
+  let reportPersistence:Promise<unknown>=Promise.resolve();
+  let safetyPersistence:Promise<unknown>=Promise.resolve();
+  let blockPersistenceError:unknown=null;
+  let reportPersistenceError:unknown=null;
+  const refreshSafetyBarrier=()=>{safetyPersistence=Promise.all([blockPersistence,reportPersistence]);};
+  const blockService=createBlockService({initialBlocks:initialSafety.blocks,onStateChanged:blocks=>{
+    blockPersistence=communityRepository.update(s=>{s.blocks=blocks;}).then(()=>{blockPersistenceError=null;},e=>{blockPersistenceError=e;});
+    refreshSafetyBarrier();
+  }});
+  const reportService=createReportService({initialReports:initialSafety.reports,onStateChanged:reports=>{
+    reportPersistence=communityRepository.update(s=>{s.reports=reports;}).then(()=>{reportPersistenceError=null;},e=>{reportPersistenceError=e;});
+    refreshSafetyBarrier();
+  }});
   const pushService = await createPushService(communityRepository, authService, process.env.PUBLIC_APP_URL ?? "");
   const discoveryStateKey = "scheduledCustomerDiscovery";
   let scheduledDiscovery = await communityRepository.readSetting<ScheduledDiscoveryState>(discoveryStateKey) ?? { online: [], recent: [] };
@@ -618,7 +685,7 @@ async function main(): Promise<void> {
     maxHistoryDays: 365,
     persistenceFilePath: postgresPool ? undefined : path.resolve(process.cwd(), "backend/.data/chat.json"),
     initialState: initialChatState,
-    onStateChanged: chatStateRepo ? queueChatStateSave : undefined,
+    onPersistenceChange: chatStateRepo ? queueChatStateSave : undefined,
     blockChecker: {
       isBlocked(fromKey: string, toKey: string): boolean {
         return blockService.isBlocked(fromKey, toKey);
@@ -648,6 +715,12 @@ async function main(): Promise<void> {
   chatService.purgeExpired();
   const chatCleanupTimer = setInterval(() => { try { chatService.purgeExpired(); } catch { console.error("[Badehaus X] Chat retention cleanup failed."); } }, 3600000);
   chatCleanupTimer.unref();
+  function pruneExpiredAuthSessions() {
+    if (authPersistence?.healthy() === false) return;
+    authService.pruneExpiredSessions();
+  }
+  pruneExpiredAuthSessions();
+  const authSessionCleanupTimer = setInterval(pruneExpiredAuthSessions, 60_000).unref();
   const metricsCleanupTimer = setInterval(() => recordMetric(() => metrics.cleanup()), 86400000);
   metricsCleanupTimer.unref();
   function cohortFor(user: NonNullable<ReturnType<typeof authService.getUser>>): AnalyticsCohort {
@@ -656,7 +729,12 @@ async function main(): Promise<void> {
     return hasPlus(user) ? "other_plus" : "free";
   }
   const app = express();
-  let publicAppOrigin="";try{const configured=new URL(process.env.PUBLIC_APP_URL ?? "");if(configured.protocol==="https:")publicAppOrigin=configured.origin;}catch{}
+  let acceptingRequests = true;
+  app.use((_req, res, next) => {
+    if (!acceptingRequests) return res.status(503).json({ code: "SERVER_SHUTTING_DOWN", message: "Server is shutting down. Please retry shortly." });
+    next();
+  });
+  let publicAppOrigin="";const configuredPublicAppUrl=parsePublicAppUrl(process.env.PUBLIC_APP_URL);if(configuredPublicAppUrl)publicAppOrigin=configuredPublicAppUrl.origin;
   const allowedOrigins=parseAllowedOrigins([process.env.CORS_ALLOWED_ORIGINS ?? "capacitor://localhost,http://localhost,http://127.0.0.1,ionic://localhost",publicAppOrigin,"https://badehausx.com","https://www.badehausx.com"].filter(Boolean).join(","));
 
   app.disable("x-powered-by");
@@ -667,13 +745,19 @@ async function main(): Promise<void> {
     if (origin !== "" && isOriginAllowed(origin, allowedOrigins)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Session-Token");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Session-Token,X-Explicit-Content-Consent");
     }
     if (req.method === "OPTIONS") {
       return res.status(204).end();
     }
     next();
   });
+  app.use(async (req, res, next) => {
+    if (req.path === "/health") return next();
+    if (!authPersistence || await authPersistence.recoverForRequest()) return next();
+    return res.status(503).json({ code: "STORAGE_ERROR", message: "Account storage is temporarily unavailable. Please retry." });
+  });
+
   async function finishRenewalSetup(checkoutId:string){
     if (freePlus) return;
     const checkout=await stripeRequest(`checkout/sessions/${encodeURIComponent(checkoutId)}`);
@@ -681,19 +765,23 @@ async function main(): Promise<void> {
     const user=authService.getUser(checkout.metadata?.userId);if(user && user.plusData?.stripeCheckoutSessionId!==checkout.id)return;
     if(!user || user.bannedAtMs || user.plusData?.stripeCustomerId!==checkout.customer || !(user.plusData?.redeemedPromoCodes?.length || user.plusExpiresAtMs===LAUNCH_END_MS))throw new Error("Invalid renewal account.");
     const setup=await stripeRequest(`setup_intents/${encodeURIComponent(typeof checkout.setup_intent==="string"?checkout.setup_intent:checkout.setup_intent?.id)}`);
-    if(user.plusData?.stripeProcessedSetupIds?.includes(setup.id))return;
+    if(user.plusData?.stripeProcessedSetupIds?.includes(setup.id)){if((await waitForAuthSave())!=="saved")throw new Error("Renewal persistence failed.");return;}
     const method=typeof setup.payment_method==="string"?setup.payment_method:setup.payment_method?.id;
     if(setup.status!=="succeeded" || setup.customer!==checkout.customer || setup.metadata?.userId!==user.id || !method)throw new Error("Payment setup is not complete.");
+    const priceId=process.env.STRIPE_PLUS_PRICE_ID?.trim();
+    if(!priceId)throw new Error("The Plus renewal price is not configured.");
+    const price=await stripeRequest(`prices/${encodeURIComponent(priceId)}`);
+    assertPlusPrice(price,true);
     await stripeRequest(`customers/${encodeURIComponent(checkout.customer)}`,new URLSearchParams({"invoice_settings[default_payment_method]":method}));
     const current=authService.getUser(user.id)!;
     if(Date.now()<LAUNCH_END_MS){
-      const scheduled=await stripeRequest("subscription_schedules",scheduleParameters(user.id,checkout.customer,method,process.env.STRIPE_PLUS_PRICE_ID!),`reddoor-renewal:${setup.id}`);
+      const scheduled=await stripeRequest("subscription_schedules",scheduleParameters(user.id,checkout.customer,method,priceId),`reddoor-renewal:${setup.id}`);
       authService.updatePlus(user.id,{plusData:{...authService.getUser(user.id)!.plusData,stripePaymentMethodSaved:true,stripeAutoRenew:true,stripeNextBillingAtMs:LAUNCH_END_MS,stripeScheduleId:scheduled.id,stripeScheduleStatus:scheduled.status,stripeProcessedSetupIds:[...(current.plusData?.stripeProcessedSetupIds ?? []),setup.id]}});
     }else{
-      const subscription=await stripeRequest("subscriptions",new URLSearchParams({customer:checkout.customer,default_payment_method:method,"items[0][price]":process.env.STRIPE_PLUS_PRICE_ID!,"metadata[userId]":user.id,"metadata[renewalConsent]":"stripe-hosted-setup",payment_behavior:"default_incomplete"}),`reddoor-renewal:${setup.id}`);
+      const subscription=await stripeRequest("subscriptions",new URLSearchParams({customer:checkout.customer,default_payment_method:method,"items[0][price]":priceId,"metadata[userId]":user.id,"metadata[renewalConsent]":"stripe-hosted-setup",payment_behavior:"default_incomplete"}),`reddoor-renewal:${setup.id}`);
       authService.updatePlus(user.id,{plusData:{...authService.getUser(user.id)!.plusData,stripePaymentMethodSaved:true,stripeAutoRenew:["active","trialing"].includes(subscription.status),stripeSubscriptionId:subscription.id,stripeSubscriptionStatus:subscription.status,stripeProcessedSetupIds:[...(current.plusData?.stripeProcessedSetupIds ?? []),setup.id]}});
     }
-    await authPersistQueue;if(authPersistenceError)throw new Error("Renewal persistence failed.");
+    if ((await waitForAuthSave()) !== "saved")throw new Error("Renewal persistence failed.");
   }
   app.post("/billing/webhook", express.raw({ type: "application/json", limit: "256kb" }), async (req, res) => {
     if (!process.env.STRIPE_WEBHOOK_SECRET?.trim()) return res.status(503).json({ message: "Billing is not configured." });
@@ -725,12 +813,12 @@ async function main(): Promise<void> {
         if(!user || user.plusData?.stripeScheduleId!==schedule.id)return res.status(400).json({message:"Unknown renewal schedule."});
         const subscriptionId=typeof schedule.subscription==="string"?schedule.subscription:schedule.subscription?.id;
         authService.updatePlus(user.id,{plusData:{...user.plusData,stripeScheduleStatus:schedule.status,stripeAutoRenew:schedule.status==="released"?user.plusData?.stripeAutoRenew===true:!["canceled","aborted"].includes(schedule.status)&&user.plusData?.stripePaymentMethodSaved===true,...(subscriptionId?{stripeSubscriptionId:subscriptionId}:{} )}});
-        await authPersistQueue;if(authPersistenceError)throw new Error("Renewal persistence failed.");return res.json({received:true});
+        if ((await waitForAuthSave()) !== "saved")throw new Error("Renewal persistence failed.");return res.json({received:true});
       }
 
       if(object.object==="customer"){
         const owner=authService.snapshotState().users.find(u=>u.plusData?.stripeCustomerId===object.id);
-        if(owner && !owner.plusData?.stripeSubscriptionId){const customer=await stripeRequest(`customers/${encodeURIComponent(object.id)}`),saved=Boolean(!customer.deleted&&customer.invoice_settings?.default_payment_method),current=authService.getUser(owner.id)!;authService.updatePlus(owner.id,{plusData:{...current.plusData,stripePaymentMethodSaved:saved,stripeAutoRenew:saved&&Boolean(current.plusData?.stripeScheduleId)&&!["canceled","aborted","completed"].includes(current.plusData?.stripeScheduleStatus ?? "")}});await authPersistQueue;if(authPersistenceError)throw new Error("Persistence failed.");return res.json({received:true});}
+        if(owner && !owner.plusData?.stripeSubscriptionId){const customer=await stripeRequest(`customers/${encodeURIComponent(object.id)}`),saved=Boolean(!customer.deleted&&customer.invoice_settings?.default_payment_method),current=authService.getUser(owner.id)!;authService.updatePlus(owner.id,{plusData:{...current.plusData,stripePaymentMethodSaved:saved,stripeAutoRenew:saved&&Boolean(current.plusData?.stripeScheduleId)&&!["canceled","aborted","completed"].includes(current.plusData?.stripeScheduleStatus ?? "")}});if ((await waitForAuthSave()) !== "saved")throw new Error("Persistence failed.");return res.json({received:true});}
       }
       const subscriptionId = object.object === "subscription" ? object.id : object.object === "customer" ? authService.snapshotState().users.find(u=>u.plusData?.stripeCustomerId===object.id)?.plusData?.stripeSubscriptionId : object.subscription ?? object.parent?.subscription_details?.subscription;
       if (typeof subscriptionId !== "string") return res.json({ received: true });
@@ -784,8 +872,7 @@ async function main(): Promise<void> {
         // Cancellation stops renewal; already paid or complimentary time remains available.
         authService.updatePlus(userId, { plusData });
       }
-      await authPersistQueue;
-      if (authPersistenceError) throw new Error("Subscription persistence failed.");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Subscription persistence failed.");
       if (grantPaidPeriod && periodEnd > Date.now()) recordMetric(() => metrics.billing(price.livemode === true ? "subscription_activated" : "test_paid_period_confirmed", `${subscription.id}:${periodEnd}`, user.id));
       if (event.type === "invoice.payment_failed") recordMetric(() => { if (price.livemode === true) metrics.billing("payment_failed", event.id); });
       if (subscription.status === "canceled" || subscription.cancel_at_period_end === true) recordMetric(() => { if (price.livemode === true) metrics.billing("subscription_canceled", subscription.id); });
@@ -801,7 +888,8 @@ async function main(): Promise<void> {
     const token = getSessionToken(req);
     if (token) {
       const session = authService.getSession(token);
-      if (session.ok && session.value.userId && authService.getUser(session.value.userId)?.plusData?.analyticsConsent === true) recordMetric(() => metrics.activity(session.value.userId!));
+      const user = session.ok && session.value.userId ? authService.getUser(session.value.userId) : undefined;
+      if (session.ok && user?.plusData?.analyticsConsent === true) recordMetric(() => metrics.activity(user.id, cohortFor(user), user.createdAtMs));
     }
     next();
   });
@@ -824,12 +912,12 @@ async function main(): Promise<void> {
     res.status(200).json({
       mediaStorageConfigured: !googlePlayEdition,
       mediaStorageMode,
-      emailDeliveryConfigured: smtpConfigured,
+      emailDeliveryConfigured: Boolean(emailSender),
       smsDeliveryConfigured: smsConfigured
     });
   });
 
-  const uploadTickets = new Map<string, { key: string; mimeType: string; sizeBytes: number; expires: number }>();
+  const uploadTickets = new Map<string, { key: string; mimeType: string; sizeBytes: number; expires: number; inFlight?: boolean }>();
   function secureUploadUrl(url: string, key: string, mimeType: string, sizeBytes: number) {
     if (mediaStorageMode === "s3") return url;
     for (const [id, ticket] of uploadTickets) if (ticket.expires <= Date.now()) uploadTickets.delete(id);
@@ -837,12 +925,34 @@ async function main(): Promise<void> {
     uploadTickets.set(token, { key, mimeType, sizeBytes, expires: Date.now() + 300000 });
     return `${url}${url.includes("?") ? "&" : "?"}uploadToken=${token}`;
   }
-  function takeUploadTicket(req: Request, key: string) {
+  function peekUploadTicket(req: Request, key: string) {
     const token = typeof req.query.uploadToken === "string" ? req.query.uploadToken : "";
     const ticket = uploadTickets.get(token);
-    if (!ticket || ticket.key !== key || ticket.expires <= Date.now()) return null;
-    uploadTickets.delete(token);
-    return ticket;
+    if (!ticket || ticket.key !== key || ticket.expires <= Date.now() || ticket.inFlight) return null;
+    return { token, ticket };
+  }
+  function claimUploadTicket(req: Request, key: string) {
+    const entry = peekUploadTicket(req, key);
+    if (!entry) return null;
+    entry.ticket.inFlight = true;
+    return entry;
+  }
+  function finishUploadTicket(token: string, success: boolean) {
+    const ticket = uploadTickets.get(token);
+    if (!ticket) return;
+    if (success) uploadTickets.delete(token);
+    else ticket.inFlight = false;
+  }
+  function uploadTicketGuard(mode: "local" | "postgres") {
+    return (req: Request, res: Response, next: () => void) => {
+      if (mediaStorageMode !== mode) return res.status(404).json({ code: "NOT_FOUND", message: `${mode === "local" ? "Local" : "PostgreSQL"} storage endpoint is disabled.` });
+      const encodedKey = (req.params as any)?.encodedKey;
+      if (typeof encodedKey !== "string" || encodedKey.trim() === "") return res.status(400).json({ code: "INVALID_INPUT", message: "Missing object key." });
+      let key: string;
+      try { key = decodeURIComponent(encodedKey); } catch { return res.status(400).json({ code: "INVALID_INPUT", message: "Invalid object key." }); }
+      if (!peekUploadTicket(req, key)) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+      next();
+    };
   }
   const handleLocalStorageUpload = (req: Request, res: Response): Response => {
     if (mediaStorageMode !== "local") {
@@ -854,18 +964,25 @@ async function main(): Promise<void> {
       return res.status(400).json({ code: "INVALID_INPUT", message: "Missing object key." });
     }
     const key = decodeURIComponent(encodedKey);
-    const ticket = takeUploadTicket(req, key);
-    if (!ticket) return res.status(403).json({ message: "Upload authorization has expired or is invalid." });
-    const mimeTypeRaw = ticket.mimeType;
-    const mimeType = typeof mimeTypeRaw === "string" && mimeTypeRaw.trim() ? mimeTypeRaw.trim() : "application/octet-stream";
-    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ message: "Send the file with its declared Content-Type." });
+    const preview = peekUploadTicket(req, key);
+    if (!preview) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+    const mimeType = typeof preview.ticket.mimeType === "string" && preview.ticket.mimeType.trim() ? preview.ticket.mimeType.trim() : "application/octet-stream";
+    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ code: "INVALID_UPLOAD_BODY", message: "Send the file with its declared Content-Type." });
     const body = req.body;
-    if (body.length > ticket.sizeBytes) return res.status(413).json({ message: "Upload exceeds the declared size." });
-    localStorage.putObject(key, body, mimeType);
-    return res.status(200).end();
+    if (body.length > preview.ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
+    const entry = claimUploadTicket(req, key);
+    if (!entry) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+    try {
+      localStorage.putObject(key, body, mimeType);
+      finishUploadTicket(entry.token, true);
+      return res.status(200).end();
+    } catch {
+      finishUploadTicket(entry.token, false);
+      return res.status(502).json({ code: "STORAGE_ERROR", message: "Failed to store object." });
+    }
   };
-  app.put("/storage/local/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
-  app.put("/api/storage/local/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
+  app.put("/storage/local/upload/:encodedKey", uploadTicketGuard("local"), express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
+  app.put("/api/storage/local/upload/:encodedKey", uploadTicketGuard("local"), express.raw({ type: "*/*", limit: "120mb" }), handleLocalStorageUpload);
 
   const handleLocalStorageDownload = (req: Request, res: Response): Response => {
     if (mediaStorageMode !== "local") {
@@ -899,23 +1016,27 @@ async function main(): Promise<void> {
         return res.status(400).json({ code: "INVALID_INPUT", message: "Missing object key." });
       }
       const key = decodeURIComponent(encodedKey);
-    const ticket = takeUploadTicket(req, key);
-    if (!ticket) return res.status(403).json({ message: "Upload authorization has expired or is invalid." });
-      const mimeTypeRaw = ticket.mimeType;
-      const mimeType = typeof mimeTypeRaw === "string" && mimeTypeRaw.trim() ? mimeTypeRaw.trim() : "application/octet-stream";
-      if (!Buffer.isBuffer(req.body)) return res.status(400).json({ message: "Send the file with its declared Content-Type." });
+      const preview = peekUploadTicket(req, key);
+      if (!preview) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
+      const mimeType = typeof preview.ticket.mimeType === "string" && preview.ticket.mimeType.trim() ? preview.ticket.mimeType.trim() : "application/octet-stream";
+    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ code: "INVALID_UPLOAD_BODY", message: "Send the file with its declared Content-Type." });
     const body = req.body;
-    if (body.length > ticket.sizeBytes) return res.status(413).json({ message: "Upload exceeds the declared size." });
+    if (body.length > preview.ticket.sizeBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", message: "Upload exceeds the declared size." });
+      const entry = claimUploadTicket(req, key);
+      if (!entry) return res.status(403).json({ code: "UPLOAD_UNAUTHORIZED", message: "Upload authorization has expired or is invalid." });
       await pgStorage.putObject(key, body, mimeType);
+      finishUploadTicket(entry.token, true);
       return res.status(200).end();
     } catch {
+      const token = typeof req.query.uploadToken === "string" ? req.query.uploadToken : "";
+      finishUploadTicket(token, false);
       return res.status(502).json({ code: "STORAGE_ERROR", message: "Failed to store object." });
     }
   };
-  app.put("/storage/postgres/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
+  app.put("/storage/postgres/upload/:encodedKey", uploadTicketGuard("postgres"), express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
     void handlePostgresStorageUpload(req, res);
   });
-  app.put("/api/storage/postgres/upload/:encodedKey", express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
+  app.put("/api/storage/postgres/upload/:encodedKey", uploadTicketGuard("postgres"), express.raw({ type: "*/*", limit: "120mb" }), (req, res) => {
     void handlePostgresStorageUpload(req, res);
   });
 
@@ -986,16 +1107,16 @@ async function main(): Promise<void> {
   }
 
   async function submitPhotoReport(req: Request, res: Response, session: AuthSession,
-    kind: "group-photo" | "album-photo" | "chat-photo", mediaId: string, ownerId: string) {
+    kind: "group-photo" | "album-photo" | "chat-photo" | "chat-media", mediaId: string, ownerId: string) {
     if (!session.ageVerified) return sendError(res, { code: "AGE_GATE_REQUIRED", message: "Confirm your age before reporting media." });
-    if (ownerId === session.userId) return res.status(400).json({ message: "Choose someone else's photo." });
+    if (ownerId === session.userId) return res.status(400).json({ message: "Choose someone else's media." });
     const reason = req.body?.reason;
     if (typeof reason !== "string" || !reason.trim() || reason.length > 500) return res.status(400).json({ message: "Enter a report reason of up to 500 characters." });
     if (!await playMediaReview?.retainReportedMedia(mediaId, childSafetyPriority(reason) === "exploitation")) return res.status(404).json({ message: "Media is unavailable." });
     const result = reportService.reportMedia(domainSession(session), { kind, mediaId, targetKey: `user:${ownerId}` }, reason);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;
-    if (safetyPersistenceError) return res.status(503).json({ message: "Unable to persist the media report." });
+    await reportPersistence;
+    if (reportPersistenceError) return res.status(503).json({ message: "Unable to persist the media report." });
     return res.json({ reportId: result.value.reportId });
   }
 
@@ -1015,8 +1136,8 @@ async function main(): Promise<void> {
         chatService.purgeExpired();
         for (const thread of chatService.snapshotState().threads) {
           for (const message of thread.messages) {
-            const id = reviewedChatPhotoId(message.media?.objectKey);
-            if (id) ids.add(id);
+            const reviewed = reviewedChatMedia(message.media?.objectKey);
+            if (reviewed) ids.add(reviewed.id);
           }
         }
         return ids;
@@ -1049,8 +1170,8 @@ async function main(): Promise<void> {
       async report(session, mediaId, ownerId, reason) {
         const result = reportService.reportMedia(session, { kind: "profile-media", mediaId, targetKey: `user:${ownerId}` }, reason);
         if (!result.ok) throw new Error(result.error.message);
-        await safetyPersistence;
-        if (safetyPersistenceError) throw new Error("Unable to persist the media report.");
+        await reportPersistence;
+        if (reportPersistenceError) throw new Error("Unable to persist the media report.");
         return result.value.reportId;
       },
       reportedMedia(reportId) {
@@ -1075,8 +1196,10 @@ async function main(): Promise<void> {
         if (mediaStorageMode === "local") return (mediaStorage as LocalObjectStorage).getObject(key)?.data ?? null;
         if (mediaStorageMode === "postgres") return (await (mediaStorage as PostgresObjectStorage).getObject(key))?.data ?? null;
         const url = await mediaStorage.presignGetObject({ bucket, key, expiresInSeconds: 60 });
-        const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
-        return response.ok ? Buffer.from(await response.arrayBuffer()) : null;
+        const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(20_000) });
+        // Review uploads are normalized under the shared 20 MiB review cap;
+        // keep private-profile delivery's smaller cap separate.
+        return readPhotoResponse(response, () => true, 20 * 1024 * 1024);
       },
       async remove(key) {
         if (!mediaStorage.deleteObject) throw new Error("Media storage does not support deletion.");
@@ -1093,7 +1216,9 @@ async function main(): Promise<void> {
       const profile = await profileService.adminGetProfile(userId);
       return profile.ok ? profile.value.displayName : undefined;
     },
-    async persist() { await authPersistQueue; if (authPersistenceError) throw new Error("Consent persistence failed."); },
+    async persist() {
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Consent persistence failed.");
+    },
     send: emailSender ? async message => {
       const result = await emailSender.sendMail({ ...message, ...brandedEmail(message.subject, message.text), from: process.env.MARKETING_FROM?.trim() });
       if (!result.accepted.length) throw new Error("SMTP did not accept the message.");
@@ -1139,8 +1264,7 @@ async function main(): Promise<void> {
     if (typeof req.body.analyticsConsent !== "boolean") return res.status(400).json({ message: "Choose whether to share usage statistics." });
     const consent = req.body.analyticsConsent;
     authService.updatePlus(actor.user.id, { plusData: { ...actor.user.plusData, analyticsConsent: consent } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save privacy preference." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save privacy preference." });
     recordMetric(() => metrics.consent(actor.user.id, consent, cohortFor(actor.user), actor.user.createdAtMs));
     await metricsQueue;
     if (metricsWriteError) return res.status(503).json({ message: "Privacy preference saved, but measurement cleanup could not finish. Please retry." });
@@ -1160,15 +1284,14 @@ async function main(): Promise<void> {
     try {const code=promoCode(req.body?.code),expires=launchGrant(code)!;const user=authService.getUser(actor.user.id)!;if(user.plusData?.redeemedPromoCodes?.includes(code))return res.status(409).json({message:"You already used this promo code."});
       const permanent=user.tier==="premium"&&user.plusExpiresAtMs===undefined;
       authService.updatePlus(user.id,{tier:"premium",...(permanent?{}:{plusExpiresAtMs:Math.max(user.plusExpiresAtMs ?? 0,expires)}),plusData:{...user.plusData,redeemedPromoCodes:[...(user.plusData?.redeemedPromoCodes ?? []),code]}});
-      await authPersistQueue;if(authPersistenceError)return res.status(503).json({message:"Unable to save this promotion. Please retry."});return res.json({ok:true,providerTutorial:false,expiresAtMs:expires});
+      if ((await waitForAuthSave()) !== "saved")return res.status(503).json({message:"Unable to save this promotion. Please retry."});return res.json({ok:true,providerTutorial:false,expiresAtMs:expires});
     }catch(e){return res.status(400).json({message:(e as Error).message});}
   });
   let priorityRadiusKm = await communityRepository.readSetting<number>("priorityRadiusKm") ?? DEFAULT_PRIORITY_RADIUS_KM;
   const recentPriority = new Map<string, { lat: number; lng: number; updatedAtMs: number }>();
   const membershipChange = async (id: string, data: PlusData) => {
     authService.updatePlus(id, { plusData: data });
-    await authPersistQueue;
-    if (authPersistenceError) throw new Error("Membership update could not be saved.");
+    if ((await waitForAuthSave()) !== "saved") throw new Error("Membership update could not be saved.");
   };
   if (!googlePlayEdition) {
     installAdultLibraryRoutes(app, {
@@ -1212,13 +1335,19 @@ async function main(): Promise<void> {
       }
     }
   }
-  const priorityCleanup = setInterval(() => void purgeExpiredPriorityData().catch(() => {}), 60 * 60 * 1000).unref();
+  let priorityCleanupRunning: Promise<void> | undefined;
+  const runPriorityCleanup = () => {
+    if (priorityCleanupRunning) return priorityCleanupRunning;
+    priorityCleanupRunning = purgeExpiredPriorityData().catch(() => {}).finally(() => { priorityCleanupRunning = undefined; });
+    return priorityCleanupRunning;
+  };
+  const priorityCleanup = setInterval(() => void runPriorityCleanup(), 60 * 60 * 1000).unref();
   app.post("/membership/priority/apply", async (req, res) => {
     const actor = plusUser(req, res); if (!actor) return;
-    if (!isPriorityInvitation(req.body?.code)) return res.status(400).json({ message: "Invalid invitation code." });
     try {
       const { id, plusData: data = {} } = actor.user;
       if (data.priorityApprovedAtMs !== undefined) return res.json({ ok: true });
+      if (data.priorityInvited !== true) return res.status(403).json({ message: "Priority membership is invitation-only." });
       if (data.membershipAudit?.some(row => row.action === "revoke-priority")) {
         return res.status(403).json({ message: "Contact support to restore your Priority membership." });
       }
@@ -1305,6 +1434,9 @@ async function main(): Promise<void> {
       updates.founderAtMs = now;
       updates.founderTrialEndsAtMs = threeMonthsAfter(now);
       updates.founderRateEligible = true;
+    } else if (action === "invite-priority") {
+      if (data.priorityApprovedAtMs !== undefined || data.priorityInvited === true) return res.json({ ok: true });
+      updates.priorityInvited = true;
     } else if (action === "approve-priority") {
       if (data.priorityApprovedAtMs !== undefined) return res.json({ ok: true });
       updates.priorityRequestedAtMs = undefined;
@@ -1353,8 +1485,7 @@ async function main(): Promise<void> {
       return res.status(403).json({ message: "Approve a private album request to grant access." });
     }
     authService.updatePlus(actor.user.id, { plusData: { ...latest, ...data } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save preferences. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save preferences. Please retry." });
     return res.json({ ok: true });
   });
   function albumPeer(viewerId: string, peerId: string) {
@@ -1404,8 +1535,7 @@ async function main(): Promise<void> {
     if (!pending.has(actor.user.id) && pending.size >= 100) return res.status(409).json({ message: "This member has too many pending requests." });
     pending.add(actor.user.id);
     authService.updatePlus(owner.id, { plusData: { ...data, albumRequests: [...pending] } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save the request. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save the request. Please retry." });
     return res.json({ status: "pending" });
   });
   app.post("/plus/album-requests/:memberId/respond", async (req, res) => {
@@ -1426,8 +1556,7 @@ async function main(): Promise<void> {
     if (action === "revoke") access.delete(id);
     pending.delete(id);
     authService.updatePlus(actor.user.id, { plusData: { ...data, albumRequests: [...pending], albumSharedWith: [...access] } });
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save the response. Please retry." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save the response. Please retry." });
     return res.json({ ok: true });
   });
   app.get("/plus/albums/:userId", async (req, res) => {
@@ -1472,29 +1601,49 @@ async function main(): Promise<void> {
     const expires = Number(req.query.expires);
     const signature = String(req.query.signature ?? "");
     if (!owner || !user || !user.ageVerified || user.bannedAtMs || owner.bannedAtMs || !validAlbumAccess(jwtSecret!, owner.id, viewer, req.params.mediaId, expires, signature) || blockService.isBlocked(`user:${owner.id}`, `user:${viewer}`) || (owner.id !== viewer && !owner.plusData?.albumSharedWith?.includes(viewer)) || !owner.plusData?.privateMediaIds?.includes(req.params.mediaId)) return res.status(403).end();
-    if (playMediaReview) {
-      const session = authService.getSession(getSessionToken(req) ?? "");
-      if (!session.ok || session.value.userId !== viewer || !session.value.ageVerified) return res.status(403).end();
-      const bytes = await playMediaReview.readApprovedPhoto(req.params.mediaId, owner.id, "private-album");
-      const latestOwner = authService.getUser(owner.id);
+    function accessStillAllowed() {
+      const latestOwner = authService.getUser(req.params.userId);
       const latestViewer = authService.getUser(viewer);
-      if (!bytes || !latestOwner || latestOwner.bannedAtMs || !latestViewer?.ageVerified || latestViewer.bannedAtMs ||
-          expires <= Date.now() || blockService.isBlocked(`user:${owner.id}`, `user:${viewer}`) ||
+      if (!latestOwner || latestOwner.bannedAtMs || !latestViewer?.ageVerified || latestViewer.bannedAtMs ||
+          expires <= Date.now() || blockService.isBlocked(`user:${req.params.userId}`, `user:${viewer}`) ||
           !latestOwner.plusData?.privateMediaIds?.includes(req.params.mediaId) ||
-          (owner.id !== viewer && !latestOwner.plusData?.albumSharedWith?.includes(viewer))) return res.status(404).end();
-      return res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" })
-        .type("image/jpeg").send(bytes);
+          (req.params.userId !== viewer && !latestOwner.plusData?.albumSharedWith?.includes(viewer))) return false;
+      if (!playMediaReview) return true;
+      const session = authService.getSession(getSessionToken(req) ?? "");
+      return session.ok && session.value.userId === viewer && session.value.ageVerified;
     }
-    const media = await mediaRepo.getById(req.params.mediaId);
-    if (!media || media.kind !== "photo_private" || media.userId !== owner.id) return res.status(404).end();
-    res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
-    if (mediaStorageMode === "s3") {
-      const url = await mediaStorage.presignGetObject({ bucket: s3Bucket, key: media.objectKey, expiresInSeconds: Math.max(1, Math.floor((expires - Date.now()) / 1000)) });
-      return res.redirect(url);
+    try {
+      if (playMediaReview) {
+        if (!accessStillAllowed()) return res.status(403).end();
+        const bytes = await readWhileAuthorized(
+          () => playMediaReview.readApprovedPhoto(req.params.mediaId, owner.id, "private-album"), accessStillAllowed
+        );
+        if (!bytes || !accessStillAllowed()) return res.status(404).end();
+        return res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" })
+          .type("image/jpeg").send(bytes);
+      }
+      const media = await mediaRepo.getById(req.params.mediaId);
+      if (!media || media.kind !== "photo_private" || media.userId !== owner.id || !accessStillAllowed()) return res.status(404).end();
+      res.set({ "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" });
+      const object = await readWhileAuthorized(async () => {
+        if (mediaStorageMode === "s3") {
+          const url = await mediaStorage.presignGetObject({ bucket: s3Bucket, key: media.objectKey, expiresInSeconds: 30 });
+          if (!accessStillAllowed()) return null;
+          const remote = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+          const bytes = await readPhotoResponse(remote, accessStillAllowed, maxSizeBytesFor("photo_private"));
+          return bytes ? { data: bytes, mimeType: media.mimeType } : null;
+        }
+        return mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(media.objectKey)
+          : await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);
+      }, accessStillAllowed);
+      if (!object || !accessStillAllowed()) return res.status(404).end();
+      return res.type(object.mimeType).send(object.data);
+    } catch {
+      if (!accessStillAllowed()) return res.status(404).end();
+      console.error("[Badehaus X] Private album storage read failed.");
+      return res.set("Cache-Control", "private, no-store").status(503)
+        .json({ code: "STORAGE_ERROR", message: "Album photo is temporarily unavailable." });
     }
-    const object = mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(media.objectKey) : await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);
-    if (!object) return res.status(404).end();
-    res.setHeader("Content-Type", object.mimeType); return res.send(object.data);
   });
   const checkoutInProgress = new Set<string>();
   const checkoutHandler:express.RequestHandler = async (req,res) => {
@@ -1530,10 +1679,9 @@ async function main(): Promise<void> {
       const complimentary=actor.user.plusExpiresAtMs===LAUNCH_END_MS && hasPlus(actor.session);
       if(deferred && (req.body?.acceptRenewal!==true || !complimentary))return res.status(400).json({message:"Monthly renewal enrollment requires your explicit consent and active launch access."});
       if(hasPlus(actor.session) && !deferred && !(founder && actor.session.plusExpiresAtMs !== undefined && actor.session.plusExpiresAtMs <= founderEndsAt))return res.status(409).json({message:"You already have Plus. Use billing enrollment to keep it after complimentary access ends."});
-      const appUrl = process.env.PUBLIC_APP_URL?.trim();
+      const appUrl = parsePublicAppUrl(process.env.PUBLIC_APP_URL)?.href;
       const priceId = (founder ? process.env.STRIPE_FOUNDER_PRICE_ID : referral ? process.env.STRIPE_PRIORITY_RENEWAL_PRICE_ID : process.env.STRIPE_PLUS_PRICE_ID)?.trim();
       if (!billingConfiguration().configured || !appUrl || !priceId) return res.status(503).json({ message: "Subscriptions are not available for purchase yet." });
-      if (!/^https:\/\//.test(appUrl)) throw new Error("Configure a secure public app URL.");
       if(deferred && actor.user.plusData?.stripeScheduleId){const schedule=await stripeRequest(`subscription_schedules/${encodeURIComponent(actor.user.plusData.stripeScheduleId)}`);if(!["canceled","aborted","completed","released"].includes(schedule.status))return res.status(409).json({message:"Your renewal is already scheduled. Manage billing or cancel that schedule first."});}
       if (actor.user.plusData?.stripeSubscriptionId) {
         const existing = await stripeRequest(`subscriptions/${encodeURIComponent(actor.user.plusData.stripeSubscriptionId)}`);
@@ -1543,8 +1691,12 @@ async function main(): Promise<void> {
       if (priorCheckoutId) {
         const prior = await stripeRequest(`checkout/sessions/${encodeURIComponent(priorCheckoutId)}`);
         if (prior.status === "open") {
-          if ((prior.metadata?.membershipProgram ?? "standard") === (founder ? "founder" : referral ? "priority-referral" : "standard") &&
-            (!referral || actor.user.plusData?.priorityReferralOwnerId === referralOwnerId)) return res.json({ url: prior.url });
+          const sameFlow = deferred
+            ? prior.mode === "setup" && prior.metadata?.flow === "launch-renewal"
+            : prior.mode === "subscription" &&
+              (prior.metadata?.membershipProgram ?? "standard") === (founder ? "founder" : referral ? "priority-referral" : "standard") &&
+              (!referral || actor.user.plusData?.priorityReferralOwnerId === referralOwnerId);
+          if (sameFlow && prior.client_reference_id === actor.user.id && prior.url) return res.json({ url: prior.url });
           await stripeRequest(`checkout/sessions/${encodeURIComponent(prior.id)}/expire`, new URLSearchParams());
         }
         if (prior.status === "complete" && !actor.user.plusData?.stripeSubscriptionId && !actor.user.plusData?.stripeScheduleId) return res.status(409).json({ message: "Payment is being confirmed. Refresh your subscription status shortly." });
@@ -1560,10 +1712,15 @@ async function main(): Promise<void> {
       }
       if(deferred){
         let customer=actor.user.plusData?.stripeCustomerId;
-        if(!customer){const created=await stripeRequest("customers",new URLSearchParams({email:actor.user.email,"metadata[userId]":actor.user.id}),`reddoor-customer:${actor.user.id}`);customer=created.id;authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCustomerId:customer}});await authPersistQueue;if(authPersistenceError)throw new Error("Unable to save customer.");}
+        if(!customer){const created=await stripeRequest("customers",new URLSearchParams({email:actor.user.email,"metadata[userId]":actor.user.id}),`reddoor-customer:${actor.user.id}`);customer=created.id;authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCustomerId:customer}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save customer.");}
         const setupParams=new URLSearchParams({mode:"setup",customer:customer!,currency:"cad",client_reference_id:actor.user.id,"metadata[userId]":actor.user.id,"metadata[flow]":"launch-renewal","setup_intent_data[metadata][userId]":actor.user.id,success_url:appUrl+"?billing=success",cancel_url:appUrl+"?billing=cancelled","custom_text[submit][message]":"Save your payment method and enroll in Badehaus X Plus: CAD $7.99 monthly starting January 1, 2027 (Pacific time), until you cancel. No charge today."});
         const checkout=await stripeRequest("checkout/sessions",setupParams,`reddoor-enroll:${actor.user.id}:${priorCheckoutId ?? "initial"}`);
-        authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeCheckoutSessionId:checkout.id}});await authPersistQueue;if(authPersistenceError)throw new Error("Unable to save checkout.");return res.json({url:checkout.url});
+        const latestUser = authService.getUser(actor.user.id);
+        if (!latestUser || latestUser.bannedAtMs) {
+          if (checkout.status === "open") await stripeRequest(`checkout/sessions/${encodeURIComponent(checkout.id)}/expire`, new URLSearchParams()).catch(() => {});
+          return res.status(409).json({ message: "Account deletion is in progress. Checkout was not opened." });
+        }
+        authService.updatePlus(actor.user.id,{plusData:{...latestUser.plusData,stripeCheckoutSessionId:checkout.id}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save checkout.");return res.json({url:checkout.url});
       }
       const params = new URLSearchParams({ mode: "subscription", "line_items[0][price]": priceId, "line_items[0][quantity]": "1", "subscription_data[metadata][userId]": actor.user.id, client_reference_id: actor.user.id, success_url: appUrl + "?billing=success", cancel_url: appUrl + "?billing=cancelled" });
       if (founder) {
@@ -1590,10 +1747,13 @@ async function main(): Promise<void> {
       if (actor.user.plusData?.stripeCustomerId) params.set("customer", actor.user.plusData.stripeCustomerId);
       else params.set("customer_email", actor.user.email);
       const checkout = await stripeRequest("checkout/sessions", params, `reddoor-plus:${actor.user.id}:${deferred?"renewal":founder?"founder":referral?"referral":"paid"}:${priorCheckoutId ?? "initial"}`);
-      const latestUser = authService.getUser(actor.user.id)!;
+      const latestUser = authService.getUser(actor.user.id);
+      if (!latestUser || latestUser.bannedAtMs) {
+        if (checkout.status === "open") await stripeRequest(`checkout/sessions/${encodeURIComponent(checkout.id)}/expire`, new URLSearchParams()).catch(() => {});
+        return res.status(409).json({ message: "Account deletion is in progress. Checkout was not opened." });
+      }
       authService.updatePlus(actor.user.id, { plusData: { ...latestUser.plusData, stripeCheckoutSessionId: checkout.id, ...(referral ? { priorityReferralOwnerId: referralOwnerId } : {}) } });
-      await authPersistQueue;
-      if (authPersistenceError) return res.status(503).json({ message: "Unable to save checkout. Please retry." });
+      if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save checkout. Please retry." });
       recordMetric(() => metrics.billing(price.livemode === true ? "checkout_started" : "test_checkout_started", checkout.id));
       return res.json({ url: checkout.url });
     } catch (e) { return res.status(502).json({ message: (e as Error).message }); }
@@ -1601,7 +1761,7 @@ async function main(): Promise<void> {
   };
   app.post("/billing/checkout",checkoutHandler);
   app.post("/billing/enroll",checkoutHandler);
-  app.post("/billing/enrollment/cancel",async(req,res)=>{const actor=plusUser(req,res);if(!actor)return;const id=actor.user.plusData?.stripeScheduleId;if(!id)return res.status(400).json({message:"No scheduled renewal."});try{await stripeRequest(`subscription_schedules/${encodeURIComponent(id)}/cancel`,new URLSearchParams());authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeAutoRenew:false,stripeScheduleStatus:"canceled"}});await authPersistQueue;if(authPersistenceError)throw new Error("Unable to save cancellation.");return res.json({ok:true});}catch{return res.status(502).json({message:"Unable to cancel the scheduled renewal. Please retry."});}});
+  app.post("/billing/enrollment/cancel",async(req,res)=>{const actor=plusUser(req,res);if(!actor)return;const id=actor.user.plusData?.stripeScheduleId;if(!id)return res.status(400).json({message:"No scheduled renewal."});try{await stripeRequest(`subscription_schedules/${encodeURIComponent(id)}/cancel`,new URLSearchParams());authService.updatePlus(actor.user.id,{plusData:{...authService.getUser(actor.user.id)!.plusData,stripeAutoRenew:false,stripeScheduleStatus:"canceled"}});if ((await waitForAuthSave()) !== "saved")throw new Error("Unable to save cancellation.");return res.json({ok:true});}catch{return res.status(502).json({message:"Unable to cancel the scheduled renewal. Please retry."});}});
   app.post("/billing/portal", async (req, res) => {
     const actor = plusUser(req, res); if (!actor) return;
     const customer = actor.user.plusData?.stripeCustomerId;
@@ -1611,22 +1771,43 @@ async function main(): Promise<void> {
   });
 
   // Auth
-  app.post("/auth/guest", async (_req, res) => {
-    const result = authService.createGuestSession();
-    if (!result.ok) return sendError(res, result.error);
-    await guestPersistQueue;if(guestPersistError)return res.status(503).json({message:"Unable to create a guest session. Please retry."});
-    return res.status(200).json({...result.value,session:clientSession(result.value.session)});
-  });
-
   const authRequestWindows = new Map<string, { start: number; count: number }>();
+  const authOperation = (path: string): string => {
+    const normalized = path.toLowerCase().replace(/\/$/, "");
+    if (normalized === "/guest") return "guest";
+    if (normalized.startsWith("/google")) return "google";
+    if (normalized.startsWith("/register")) return "register";
+    if (normalized.startsWith("/login")) return "login";
+    if (normalized.startsWith("/verify-email")) return "verify-email";
+    if (normalized.startsWith("/resend-verification")) return "resend-verification";
+    if (normalized.startsWith("/password-reset")) return "password-reset";
+    return "other";
+  };
   app.use("/auth", (req, res, next) => {
     if (req.method !== "POST") return next();
     const now = Date.now();
     for (const [key, value] of authRequestWindows) if (now - value.start >= 900000) authRequestWindows.delete(key);
-    const key = `${req.socket.remoteAddress}:${req.path}`;
+    const key = `${req.socket.remoteAddress ?? "unknown"}:${authOperation(req.path)}`;
     const window = authRequestWindows.get(key) ?? { start: now, count: 0 };
     if (window.count >= 60) return res.status(429).json({ code: "RATE_LIMITED", message: "Too many attempts. Please wait 15 minutes." });
-    window.count++; authRequestWindows.set(key, window); next();
+    window.count++;
+    authRequestWindows.set(key, window);
+    // Keep the in-memory guard bounded if an attacker rotates source IPs.
+    if (authRequestWindows.size > 10000) {
+      const oldest = authRequestWindows.keys().next().value;
+      if (typeof oldest === "string") authRequestWindows.delete(oldest);
+    }
+    return next();
+  });
+
+  app.post("/auth/guest", async (_req, res) => {
+    const result = authService.createGuestSession();
+    if (!result.ok) return sendError(res, result.error);
+    const [outcome] = await Promise.all([waitForAuthSave(), guestPersistQueue]);
+    if (outcome !== "saved" || guestPersistError) {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to create a guest session. Please retry." });
+    }
+    return res.status(200).json({...result.value,session:clientSession(result.value.session)});
   });
 
   app.get("/auth/registration-policy", (_req, res) => {
@@ -1638,18 +1819,44 @@ async function main(): Promise<void> {
   app.post("/auth/google/challenge", (_req, res) => {
     res.set("Cache-Control", "no-store");
     if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
-    return res.json(googleSignIn.challenge());
+    const challenge = googleSignIn.challenge();
+    if (!challenge) return res.status(429).json({ code: "RATE_LIMITED", message: "Sign-in is busy. Try again shortly." });
+    return res.json(challenge);
   });
+
+  async function verifyGoogleCredential(req: Request, res: Response, provider: ReturnType<typeof createGoogleSignIn>) {
+    try {
+      const identity = await provider.verify(req.body?.credential, req.body?.nonce);
+      if (identity) return identity;
+      res.status(401).json({ code: "INVALID_GOOGLE_CREDENTIAL", message: "Google sign-in could not be verified. Please try again." });
+    } catch {
+      console.error("[Badehaus X] Google credential verification is temporarily unavailable.");
+      res.status(503).json({ code: "SERVICE_UNAVAILABLE", message: "Google sign-in is temporarily unavailable. Please try again." });
+    }
+    return null;
+  }
 
   app.post("/auth/google", async (req, res) => {
     res.set("Cache-Control", "no-store");
     if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
-    const identity = await googleSignIn.verify(req.body?.credential, req.body?.nonce).catch(() => null);
-    if (!identity) return res.status(401).json({ message: "Google sign-in could not be verified. Please try again." });
+    const identity = await verifyGoogleCredential(req, res, googleSignIn);
+    if (!identity) return;
     const result = authService.loginWithGoogle(identity);
     if (!result.ok) return sendError(res, result.error);
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save your session. Please try again." });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your session. Please try again." });
+    return res.json(result.value);
+  });
+
+  app.post("/auth/google/link", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (!googleSignIn) return res.status(404).json({ message: "Google sign-in is unavailable." });
+    const session = authService.getSession(getSessionToken(req) ?? "");
+    if (!session.ok || !session.value.userId) return res.status(401).json({ code: "INVALID_SESSION", message: "Sign in before linking Google." });
+    const identity = await verifyGoogleCredential(req, res, googleSignIn);
+    if (!identity) return;
+    const result = authService.linkGoogle(session.value.userId, identity);
+    if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your Google link. Please try again." });
     return res.json(result.value);
   });
 
@@ -1682,13 +1889,12 @@ async function main(): Promise<void> {
       accepted: true as const, termsVersion: policy.terms.version, privacyVersion: policy.privacy.version
     } : undefined;
     if (usingGoogle && googleSignIn) {
-      const identity = await googleSignIn.verify(req.body?.credential, req.body?.nonce).catch(() => null);
-      if (!identity) return res.status(401).json({ message: "Google sign-in could not be verified. Please try again." });
+      const identity = await verifyGoogleCredential(req, res, googleSignIn);
+      if (!identity) return;
       const result = authService.registerWithGoogle(identity, age, phoneE164, req.body?.promoCode,
         req.body?.analyticsConsent === true, req.body?.marketingConsent === true, accepted);
       if (!result.ok) return sendError(res, result.error);
-      await authPersistQueue;
-      if (authPersistenceError) return res.status(503).json({ message: "Unable to save your registration. Please try again." });
+      if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your registration. Please try again." });
       const user = authService.getUser(result.value.user.id);
       if (user) {
         recordMetric(() => metrics.registration(user.id, cohortFor(user), user.plusData?.analyticsConsent === true));
@@ -1700,6 +1906,7 @@ async function main(): Promise<void> {
     const result = authService.register(email, password, phoneE164, req.body?.promoCode,
       req.body?.analyticsConsent === true, req.body?.marketingConsent === true, accepted);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const created = authService.listUsers().find(user => user.email === result.value.email);
     const user = created ? authService.getUser(created.id) : undefined;
     if (user) recordMetric(() => metrics.registration(user.id, cohortFor(user), user.plusData?.analyticsConsent === true));
@@ -1707,10 +1914,15 @@ async function main(): Promise<void> {
     return res.json({ ...registration, emailDeliveryAccepted: await delivery });
   });
 
-  app.post("/auth/verify-email", (req, res) => {
+  app.post("/auth/verify-email", async (req, res) => {
     const email = (req.body as any)?.email;
     const code = (req.body as any)?.code;
+    const previous = authPersistence?.flush();
     const result = authService.verifyEmail(email, code);
+    const verificationSave = authPersistence?.flush();
+    if (verificationSave && verificationSave !== previous && await verificationSave !== "saved") {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
+    }
     if (!result.ok) return sendError(res, result.error);
     const ownerId = result.value.session?.userId ? authService.getUser(result.value.session.userId)?.plusData?.priorityReferralOwnerId : undefined;
     if (ownerId) notifyReferral(ownerId, "Badehaus X verified referral", "Someone verified their account after registering with your referral code.");
@@ -1722,6 +1934,7 @@ async function main(): Promise<void> {
     const email = (req.body as any)?.email;
     const result = authService.resendVerificationCode(email);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     const { delivery, ...registration } = result.value;
     if (await delivery === false) return res.status(503).json({
       code: "VERIFICATION_DELIVERY_FAILED", message: "The email provider could not send the code. Wait one minute and try again."
@@ -1737,8 +1950,8 @@ async function main(): Promise<void> {
     const reset = authService.requestPasswordReset(req.body?.email);
     if (reset) {
       resetBase.hash = `reset=${reset.token}`;
-      void authPersistQueue.then(() => {
-        if (authPersistenceError) throw new Error("Persistence unavailable");
+      void waitForAuthSave().then(outcome => {
+        if (outcome !== "saved") throw new Error("Persistence unavailable");
         return emailSender.sendMail({ from: transactionalFrom, to: reset.email, ...brandedEmail(
           "Reset your Badehaus X password",
           "This link expires in 15 minutes and can be used once. If you did not request this, ignore this email.",
@@ -1750,20 +1963,25 @@ async function main(): Promise<void> {
   });
   app.post("/auth/password-reset/confirm", async (req, res) => {
     const result = authService.resetPassword(req.body?.token, req.body?.password);
-    if (!result.ok) return sendError(res, result.error);
-    await authPersistQueue;
-    if (authPersistenceError) return res.status(503).json({ message: "Unable to save your password. Please retry." });
+    if (!result.ok) {
+      if (result.error.code === "STORAGE_ERROR") {
+        return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save your password. Request a new reset link and try again." });
+      }
+      return sendError(res, result.error);
+    }
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ message: "Unable to save your password. Please retry." });
     return res.json({ ok: true });
   });
-  app.post("/auth/login", (req, res) => {
+  app.post("/auth/login", async (req, res) => {
     const email = (req.body as any)?.email;
     const password = (req.body as any)?.password;
     const result = authService.login(email, password);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json(result.value);
   });
 
-  app.post("/auth/verify-age", (req, res) => {
+  app.post("/auth/verify-age", async (req, res) => {
     const sessionToken = (req.body as any)?.sessionToken ?? getSessionToken(req);
     const ageYears = (req.body as any)?.ageYears;
     if (req.body?.ageDeclaration !== true) return res.status(400).json({
@@ -1771,21 +1989,16 @@ async function main(): Promise<void> {
     });
     const result = authService.verifyAge(sessionToken, ageYears);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ session: clientSession(result.value) });
   });
 
   app.post("/early-access/signup", async (req, res) => {
     const result = await earlyAccessService.registerInterest((req.body as any)?.name, (req.body as any)?.email);
     if (!result.ok) return sendError(res, result.error);
-    if (earlyAccessWebhook.isEnabled() && result.value.existing !== true) {
-      try {
-        await earlyAccessWebhook.notifySignup(result.value);
-      } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : String(e);
-        console.error(`[Badehaus X] Failed to sync early access signup to Google Sheets: ${message}`);
-      }
-    }
-    return res.status(200).json({ signup: result.value });
+    if (earlyAccessWebhook.isEnabled()) void drainEarlyAccessWebhooks().catch(() => console.error("[Badehaus X] Early-access webhook delivery was unavailable."));
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({ accepted: true });
   });
 
   app.post("/early-access/validate", async (req, res) => {
@@ -1804,7 +2017,7 @@ async function main(): Promise<void> {
     if (!result.ok) return sendError(res, result.error);
     const media = (await playMediaReview?.profileMediaByOwner())?.get(result.value.userId);
     const profile = enrichProfile({ ...result.value, ...media });
-    const favorites = googlePlayEdition ? [] : await adultProfileFavorites(communityRepository, authService.getUser(profile.userId)?.plusData?.adultVideoFavorites, bulkCatalogPage).catch(() => []);
+    const favorites = googlePlayEdition || req.get("x-explicit-content-consent") !== "show" ? [] : await adultProfileFavorites(communityRepository, authService.getUser(profile.userId)?.plusData?.adultVideoFavorites, bulkCatalogPage).catch(() => []);
     return res.status(200).json({ profile: favorites.length ? { ...profile, adultVideoFavorites: favorites } : profile });
   });
 
@@ -1822,7 +2035,7 @@ async function main(): Promise<void> {
     const media = (await playMediaReview?.profileMediaByOwner())?.get(userId);
     const signedInAdult = viewer.ok && Boolean(viewer.value.userId) && viewer.value.ageVerified;
     const profile = enrichProfile({ ...result.value, ...media }, signedInAdult);
-    const favorites = !googlePlayEdition && signedInAdult
+    const favorites = !googlePlayEdition && signedInAdult && req.get("x-explicit-content-consent") === "show"
       ? await adultProfileFavorites(communityRepository, target?.plusData?.adultVideoFavorites, bulkCatalogPage).catch(() => []) : [];
     return res.status(200).json({ profile: favorites.length ? { ...profile, adultVideoFavorites: favorites } : profile });
   });
@@ -1969,24 +2182,31 @@ async function main(): Promise<void> {
   });
 
   // Favorites
-  app.get("/favorites", (req, res) => {
+  app.get("/favorites", async (req, res) => {
     const token = getSessionToken(req);
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
-    const result = favoritesService.list(domainSession(sessionResult.value));
-    if (!result.ok) return sendError(res, result.error);
-    return res.status(200).json({ favorites: result.value });
+    try {
+      const initialFavorites = await communityRepository.readSetting<Record<string, string[]>>("favorites");
+      const result = createFavoritesService({ initialFavorites }).list(domainSession(sessionResult.value));
+      if (!result.ok) return sendError(res, result.error);
+      return res.status(200).json({ favorites: result.value });
+    } catch {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to load favorites. Please retry." });
+    }
   });
 
   app.post("/favorites/toggle", async (req, res) => {
     const token = getSessionToken(req);
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
-    const result = favoritesService.toggle(domainSession(sessionResult.value), (req.body as any)?.targetUserId);
-    if (!result.ok) return sendError(res, result.error);
-    await favoritesPersistence;
-    if(favoritesPersistenceError)return res.status(503).json({message:"Unable to save favorites. Please refresh before retrying."});
-    return res.status(200).json(result.value);
+    try {
+      const result = await changeFavorites(favorites => favorites.toggle(domainSession(sessionResult.value), req.body?.targetUserId));
+      if (!result.ok) return sendError(res, result.error);
+      return res.status(200).json(result.value);
+    } catch {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save favorites. Please refresh before retrying." });
+    }
   });
 
   if (googlePlayEdition) {
@@ -2034,16 +2254,23 @@ async function main(): Promise<void> {
       if (!session.ok) return sendError(res, session.error);
       if (!session.value.ageVerified) return sendError(res, { code: "AGE_GATE_REQUIRED", message: "Confirm your age to view group photos." });
       const visibleGroup = () => {
-        const result = publicPostingsService.list("event", domainSession(session.value));
+        const latest = authService.getSession(getSessionToken(req) ?? "");
+        if (!latest.ok || !latest.value.ageVerified) return undefined;
+        const result = publicPostingsService.list("event", domainSession(latest.value));
         return result.ok ? result.value.find(posting => posting.postingId === req.params.postingId) : undefined;
       };
       const group = visibleGroup();
       if (!group?.photoMediaId) return res.status(404).json({ message: "Group photo is unavailable." });
-      const bytes = await playMediaReview.readGroupPhoto(group.photoMediaId, group.authorUserId);
-      if (!bytes || visibleGroup()?.photoMediaId !== group.photoMediaId) {
-        return res.status(404).json({ message: "Group photo is unavailable." });
+      const allowed = () => visibleGroup()?.photoMediaId === group.photoMediaId;
+      try {
+        const bytes = await playMediaReview.readGroupPhoto(group.photoMediaId, group.authorUserId);
+        if (!bytes || !allowed()) return res.status(404).json({ message: "Group photo is unavailable." });
+        return res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" }).type("image/jpeg").send(bytes);
+      } catch {
+        if (!allowed()) return res.status(404).json({ message: "Group photo is unavailable." });
+        return res.set("Cache-Control", "private, no-store").status(503)
+          .json({ code: "STORAGE_ERROR", message: "Group photo is temporarily unavailable." });
       }
-      return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
     });
   }
 
@@ -2186,8 +2413,8 @@ async function main(): Promise<void> {
       targetKey: `user:${message.authorUserId}`, text: message.text
     }, req.body?.reason);
     if (!report.ok) return sendError(res, report.error);
-    await safetyPersistence;
-    if (safetyPersistenceError) return res.status(503).json({ message: "Unable to save the report. Please retry." });
+    await reportPersistence;
+    if (reportPersistenceError) return res.status(503).json({ message: "Unable to save the report. Please retry." });
     return res.status(201).json({ reportId: report.value.reportId });
   });
 
@@ -2207,14 +2434,10 @@ async function main(): Promise<void> {
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
     const address = typeof (req.body as any)?.address === "string" ? (req.body as any).address : "";
     const geocoded = await geocodeAddress(address);
-    const bodyLat = Number((req.body as any)?.lat);
-    const bodyLng = Number((req.body as any)?.lng);
-    const fallbackLatRaw = Number(process.env.DUALMODE_DEFAULT_CENTER_LAT ?? "40.7484");
-    const fallbackLngRaw = Number(process.env.DUALMODE_DEFAULT_CENTER_LNG ?? "-73.9857");
-    const fallbackLat = Number.isFinite(fallbackLatRaw) ? fallbackLatRaw : 40.7484;
-    const fallbackLng = Number.isFinite(fallbackLngRaw) ? fallbackLngRaw : -73.9857;
-    const lat = geocoded?.lat ?? (Number.isFinite(bodyLat) ? bodyLat : fallbackLat);
-    const lng = geocoded?.lng ?? (Number.isFinite(bodyLng) ? bodyLng : fallbackLng);
+    const bodyLat = typeof (req.body as any)?.lat === "number" ? (req.body as any).lat : Number.NaN;
+    const bodyLng = typeof (req.body as any)?.lng === "number" ? (req.body as any).lng : Number.NaN;
+    const lat = geocoded?.lat ?? (Number.isFinite(bodyLat) ? bodyLat : Number.NaN);
+    const lng = geocoded?.lng ?? (Number.isFinite(bodyLng) ? bodyLng : Number.NaN);
     const result = cruisingSpotsService.create(domainSession(sessionResult.value), {
       name: (req.body as any)?.name,
       description: (req.body as any)?.description,
@@ -2237,9 +2460,14 @@ async function main(): Promise<void> {
   });
 
   app.get("/cruise-spots/:spotId/check-ins", (req, res) => {
-    const result = cruisingSpotsService.listCheckIns((req.params as any)?.spotId);
+    const actor = authService.getSession(getSessionToken(req) ?? "");
+    if (!actor.ok) return sendError(res, actor.error);
+    if (!actor.value.ageVerified) return sendError(res, { code: "AGE_GATE_REQUIRED", message: "You must be 18 or older." });
+    const result = cruisingSpotsService.listCheckIns(req.params.spotId);
     if (!result.ok) return sendError(res, result.error);
-    return res.status(200).json({ checkIns: result.value });
+    const key = sessionKeyFromSession(domainSession(actor.value));
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({ checkIns: result.value.filter(row => !blockService.isBlocked(key, row.actorKey)) });
   });
 
   app.post("/cruise-spots/:spotId/action", (req, res) => {
@@ -2288,12 +2516,13 @@ async function main(): Promise<void> {
     return res.status(200).json({ users: authService.listUsers() });
   });
 
-  app.post("/admin/users/:userId/ban", (req, res) => {
+  app.post("/admin/users/:userId/ban", async (req, res) => {
     const adminSessionResult = requireAdminSession(req, res);
     if (!adminSessionResult) return;
     const targetUserId = (req.params as any)?.userId;
     const result = authService.banUser(targetUserId, (req.body as any)?.reason);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ user: result.value });
   });
 
@@ -2304,18 +2533,18 @@ async function main(): Promise<void> {
     if (await accountDeletion?.inProgress(targetUserId)) return res.status(409).json({ message: "Account deletion is in progress." });
     const result = authService.unbanUser(targetUserId);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ user: result.value });
   });
 
   installCustomerImportRoutes(app, {
     auth: authService, profiles: profileService, admin: requireAdminSession,
     async persist() {
-      await authPersistQueue;
-      if (authPersistenceError) throw new Error("Account persistence unavailable.");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Account persistence unavailable.");
     },
   });
 
-  app.post("/admin/users/create", (req, res) => {
+  app.post("/admin/users/create", async (req, res) => {
     if (!requireAdminSession(req, res)) return;
     const email = (req.body as any)?.email;
     const password = (req.body as any)?.password;
@@ -2323,9 +2552,13 @@ async function main(): Promise<void> {
     const userType = (req.body as any)?.userType;
     const tier = (req.body as any)?.tier;
     const role = (req.body as any)?.role;
-    const result = authService.adminCreateUser(email, password, phoneE164, userType, tier, role);
+    const result = authService.adminCreateUser(email, password, phoneE164, userType, tier, role, { requireEmailVerification: true });
     if (!result.ok) return sendError(res, result.error);
-    return res.status(201).json({ user: result.value });
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
+    const { id, email: createdEmail, userType: createdType, tier: createdTier, role: createdRole,
+      ageVerified, emailVerified, createdAtMs } = result.value;
+    return res.status(201).json({ user: { id, email: createdEmail, userType: createdType, tier: createdTier,
+      role: createdRole, ageVerified, emailVerified, createdAtMs } });
   });
 
   app.get("/admin/cruise-spots", (req, res) => {
@@ -2495,20 +2728,22 @@ async function main(): Promise<void> {
     return res.status(200).json({ mode: sessionResult.value.mode });
   });
 
-  app.post("/mode/hybrid-opt-in", (req, res) => {
+  app.post("/mode/hybrid-opt-in", async (req, res) => {
     const token = getSessionToken(req);
     const optIn = (req.body as any)?.optIn;
     const result = authService.setHybridOptIn(token ?? "", optIn === true);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ session: clientSession(result.value) });
   });
 
-  app.post("/mode", (req, res) => {
+  app.post("/mode", async (req, res) => {
     const token = getSessionToken(req);
     const mode = getModeFromBody(req);
     if (!mode) return sendError(res, { code: "UNAUTHORIZED_ACTION", message: "Invalid mode." });
     const result = authService.setMode(token ?? "", mode);
     if (!result.ok) return sendError(res, result.error);
+    if ((await waitForAuthSave()) !== "saved") return res.status(503).json({ code: "STORAGE_ERROR", message: "Unable to save account changes. Please retry." });
     return res.status(200).json({ session: clientSession(result.value) });
   });
 
@@ -2526,18 +2761,22 @@ async function main(): Promise<void> {
       if(type.startsWith("md_"))return false;
       if (type === "chat_message") {
         const message = data?.message;
-        if (!message || flaggedTextMessage(message.messageId) || (googlePlayEdition && message.media && !reviewedChatPhotoId(message.media.objectKey)) || isPlayRestrictedChatPeer(message.fromKey) || isPlayRestrictedChatPeer(message.toKey) || blockService.isBlocked(message.fromKey, message.toKey)) return false;
+        if (!message || flaggedTextMessage(message.messageId) || (googlePlayEdition && message.media && !reviewedChatMedia(message.media.objectKey)) || isPlayRestrictedChatPeer(message.fromKey) || isPlayRestrictedChatPeer(message.toKey) || blockService.isBlocked(message.fromKey, message.toKey)) return false;
         return message.fromKey === actor || message.toKey === actor || (typeof message.toKey === "string" && message.toKey.startsWith("spot:") && !blockService.isBlocked(actor, message.fromKey));
       }
       if (type === "call_signal") return Boolean(data && !isPlayRestrictedChatPeer(data.fromKey) && !isPlayRestrictedChatPeer(data.toKey) && (data.fromKey === actor || data.toKey === actor) && !blockService.isBlocked(data.fromKey, data.toKey));
       if (type === "presence_update") return typeof data?.key === "string" && auth.mode !== "date" && !(googlePlayEdition && isAnonymousIdentity(data.key)) && !hiddenPresence(data.key) && !blockService.isBlocked(actor, data.key);
-      if(type === "presence_removed")return typeof data?.key==="string" && auth.mode!=="date";
+      if (type === "presence_removed") return typeof data?.key === "string" && auth.mode !== "date" &&
+        (data.viewerKey === undefined || data.viewerKey === actor);
       if(type === "chat_read")return Boolean(data && !isPlayRestrictedChatPeer(data.actorKey) && !isPlayRestrictedChatPeer(data.otherKey) && (data.actorKey===actor || data.otherKey===actor) && !blockService.isBlocked(data.actorKey,data.otherKey));
       return false;
     }
   });
 
-  const scheduledDiscoveryTimer = setInterval(() => refreshScheduledDiscovery(), 5_000);
+  const scheduledDiscoveryTimer = setInterval(() => {
+    refreshScheduledDiscovery();
+    cruisingSpotsService.pruneExpiredCheckIns();
+  }, 5_000);
   scheduledDiscoveryTimer.unref();
 
   const autoReplyTimer = setInterval(() => {
@@ -2558,8 +2797,8 @@ async function main(): Promise<void> {
 
   // Standalone release: the preserved bridge module is deliberately not registered.
   app.use(["/md", "/integrations/md", "/api/md", "/api/integrations/md"], (_req, res) => res.status(404).json({ code: "FEATURE_DISABLED", message: "This feature is unavailable in the standalone release." }));
-  installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>!authPersistenceError&&!chatPersistenceError&&!safetyPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
-  const shutdownLive = installLiveRoutes(app, {
+  installLaunchReadiness(app,{admin:requireAdminSession,databasePing:postgresPool?()=>postgresPool.query("SELECT 1"):undefined,verifyMail:!apiSender&&smtpSender?()=>smtpSender.verify():undefined,httpsMailConfigured:Boolean(apiSender),mediaMode:mediaStorageMode,persistenceHealthy:()=>(authPersistence?.healthy() ?? true)&&!chatPersistenceError&&!blockPersistenceError&&!reportPersistenceError&&!favoritesPersistenceError&&!guestPersistError&&!metricsWriteError});
+  const live = installLiveRoutes(app, {
     disabled: googlePlayEdition,
     session: (req, res) => plusUser(req, res)?.session ?? null,
     admin: requireAdminSession,
@@ -2574,8 +2813,8 @@ async function main(): Promise<void> {
     report: async (session, broadcastId, hostId, reason) => {
       const result = reportService.reportLive(session, broadcastId, `user:${hostId}`, reason);
       if (!result.ok) throw new MemberError(result.error.code, result.error.message);
-      await safetyPersistence;
-      if (safetyPersistenceError) throw new Error("Report persistence failed.");
+      await reportPersistence;
+      if (reportPersistenceError) throw new Error("Report persistence failed.");
       return result.value.reportId;
     }
   });
@@ -2597,8 +2836,8 @@ async function main(): Promise<void> {
         kind: "private-inbox-message", conversationId, messageId: message.id, targetKey: `user:${message.sender}`, text: message.body
       }, reason);
       if (!result.ok) throw new MemberError(result.error.code, result.error.message);
-      await safetyPersistence;
-      if (safetyPersistenceError) throw new Error("Report persistence failed.");
+      await reportPersistence;
+      if (reportPersistenceError) throw new Error("Report persistence failed.");
       return result.value.reportId;
     }
   });
@@ -2606,7 +2845,7 @@ async function main(): Promise<void> {
     void cleanPrivateInbox().catch(() => console.error("[Badehaus X] Private inbox retention cleanup failed."));
   }, 3600000);
 
-  installGroupDmRoutes(app, {
+  const cleanGroupConversations = installGroupDmRoutes(app, {
     repository: communityRepository,
     session: (req, res) => plusUser(req, res)?.session ?? null,
     eligible: id => { const user = authService.getUser(id); return Boolean(user?.ageVerified && !user.bannedAtMs); },
@@ -2618,11 +2857,15 @@ async function main(): Promise<void> {
         kind: "group-dm-message", conversationId, messageId: message.id, targetKey: `user:${message.authorId}`, text: message.text
       }, reason);
       if (!result.ok) throw new MemberError(result.error.code, result.error.message);
-      await safetyPersistence;
-      if (safetyPersistenceError) throw new Error("Report persistence failed.");
+      await reportPersistence;
+      if (reportPersistenceError) throw new Error("Report persistence failed.");
       return result.value.reportId;
     }
   });
+  const groupConversationCleanup = setInterval(() => {
+    void cleanGroupConversations().catch(() => console.error("[Badehaus X] Group conversation retention cleanup failed."));
+  }, 3600000);
+  groupConversationCleanup.unref();
 
   installMemberRoutes(app,{
     googlePlayEdition,
@@ -2632,7 +2875,7 @@ async function main(): Promise<void> {
       safeBroadcast(gateway.broadcast, "presence_removed", { key, hideProfile });
     },
     member:plusUser,admin:requireAdminSession,
-    persist:async()=>{await authPersistQueue;if(authPersistenceError)throw new Error("Persistence unavailable");},push:pushService,
+    persist:async()=>{if ((await waitForAuthSave()) !== "saved")throw new Error("Persistence unavailable");},push:pushService,
     privatePhoto:async(media)=>{if(mediaStorageMode==="s3"){const url=await mediaStorage.presignGetObject({bucket:s3Bucket,key:media.objectKey,expiresInSeconds:30});const response=await fetch(url);if(!response.ok)return null;return {data:Buffer.from(await response.arrayBuffer()),mimeType:media.mimeType};}return mediaStorageMode==="local"?(mediaStorage as LocalObjectStorage).getObject(media.objectKey):await (mediaStorage as PostgresObjectStorage).getObject(media.objectKey);}
   });
   // Presence
@@ -2641,7 +2884,11 @@ async function main(): Promise<void> {
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
     const { lat, lng, status } = req.body as any;
-    const result = presenceService.updatePresence(domainSession(sessionResult.value), { lat, lng, status });
+    const result = presenceService.updatePresence(domainSession(sessionResult.value), {
+      lat: typeof lat === "number" && Math.abs(lat) <= 90 ? approximateCoordinate(lat) : lat,
+      lng: typeof lng === "number" && Math.abs(lng) <= 180 ? approximateCoordinate(lng) : lng,
+      status
+    });
     if (!result.ok) return sendError(res, result.error);
     const user = sessionResult.value.userId ? authService.getUser(sessionResult.value.userId) : undefined;
     const key = result.value.key;
@@ -2659,8 +2906,11 @@ async function main(): Promise<void> {
     const token = getSessionToken(req);
     const sessionResult = authService.getSession(token ?? "");
     if (!sessionResult.ok) return sendError(res, sessionResult.error);
+    const allProfiles = await profileRepo.listAll();
+    const currentSession = authService.getSession(token ?? "");
+    if (!currentSession.ok) return sendError(res, currentSession.error);
     const banned = bannedUserIds();
-    const viewerKey=sessionKeyFromSession(domainSession(sessionResult.value));
+    const viewerKey=sessionKeyFromSession(domainSession(currentSession.value));
     const now = Date.now();
     // The authenticated presence poll also signals guest activity without GPS.
     if (!googlePlayEdition && sessionResult.value.userType === "guest" && sessionResult.value.ageVerified) {
@@ -2682,7 +2932,6 @@ async function main(): Promise<void> {
     });
     
     // Get users with travel mode enabled
-    const allProfiles = await profileRepo.listAll();
     const travelModeUsers = allProfiles.flatMap(profile => {
       const key = `user:${profile.userId}`;
       if (banned.has(profile.userId) || hiddenPresence(key) || blockService.isBlocked(viewerKey, key)) return [];
@@ -2691,7 +2940,7 @@ async function main(): Promise<void> {
       const point = schedule?.length ? scheduled : profile.travelMode?.enabled ? profile.travelMode : undefined;
       if (!point || point.lat === undefined || point.lng === undefined) return [];
       return [{
-        key, userType: "registered" as const, userId: profile.userId, lat: point.lat, lng: point.lng,
+        key, userType: "registered" as const, userId: profile.userId, lat: approximateCoordinate(point.lat), lng: approximateCoordinate(point.lng),
         status: scheduled ? `Around ${scheduled.area}` : "Travel mode",
         updatedAtMs: scheduled ? Date.now() : profile.updatedAtMs,
       }];
@@ -2767,20 +3016,35 @@ async function main(): Promise<void> {
   });
 
   // Chat
-  function reviewedChatPhotoId(key: unknown) {
-    return typeof key === "string" ? /^review-photo:([a-f0-9-]{36})$/.exec(key)?.[1] : undefined;
+  type ReviewedChatDestination = "chat-photo" | "chat-video" | "chat-audio";
+  function reviewedChatMedia(key: unknown): { id: string; destination: ReviewedChatDestination } | undefined {
+    if (typeof key !== "string") return undefined;
+    const photo = /^review-photo:([a-f0-9-]{36})$/.exec(key);
+    if (photo) return { id: photo[1], destination: "chat-photo" };
+    const clip = /^review-chat-(video|audio):([a-f0-9-]{36})$/.exec(key);
+    if (clip) return { id: clip[2], destination: clip[1] === "video" ? "chat-video" : "chat-audio" };
+    return undefined;
   }
 
-  function chatMessageForEdition<T extends { media?: { objectKey: string }; text: string; fromKey: string; messageId: string }>(message: T, approved?: ReadonlyMap<string, string>) {
+  function reviewedChatPhotoId(key: unknown) {
+    const media = reviewedChatMedia(key);
+    return media?.destination === "chat-photo" ? media.id : undefined;
+  }
+
+  function chatMediaKind(destination: ReviewedChatDestination): "image" | "video" | "audio" {
+    return destination === "chat-photo" ? "image" : destination === "chat-video" ? "video" : "audio";
+  }
+
+  function chatMessageForEdition<T extends { media?: { objectKey: string; kind: "image" | "video" | "audio" }; text: string; fromKey: string; messageId: string }>(message: T, approved?: ReadonlyMap<string, string>) {
     if (!googlePlayEdition) return message;
     if (flaggedTextMessage(message.messageId)) {
       const { media, ...restricted } = message;
       return { ...restricted, text: "Message unavailable while under safety review." };
     }
     if (!message.media) return message;
-    const id = reviewedChatPhotoId(message.media.objectKey);
-    const ownerId = id && approved?.get(id);
-    if (ownerId && message.fromKey === `user:${ownerId}`) return message;
+    const reviewed = reviewedChatMedia(message.media.objectKey);
+    const ownerId = reviewed && approved?.get(reviewed.id);
+    if (ownerId && message.fromKey === `user:${ownerId}` && message.media.kind === chatMediaKind(reviewed.destination)) return message;
     const { media, ...textMessage } = message;
     return { ...textMessage, text: message.text.trim() ? message.text : "Attachment unavailable" };
   }
@@ -2805,17 +3069,39 @@ async function main(): Promise<void> {
     let media = req.body?.media;
     if (isPlayRestrictedChatPeer(toKey)) return res.status(404).json({ code: "FEATURE_DISABLED", message: "This conversation is unavailable in this edition." });
     if (playMediaReview && media !== undefined) {
-      const id = reviewedChatPhotoId(media?.objectKey);
+      const reviewed = reviewedChatMedia(media?.objectKey);
       const recipient = typeof toKey === "string" && toKey.startsWith("user:") ? authService.getUser(toKey.slice(5)) : undefined;
-      if (!id || media.kind !== "image" || !sessionResult.value.userId ||
+      if (!reviewed || media.kind !== chatMediaKind(reviewed.destination) || !sessionResult.value.userId ||
           !recipient?.emailVerified || !recipient.ageVerified || recipient.bannedAtMs ||
-          !await playMediaReview.touchPhoto(id, sessionResult.value.userId, "chat-photo")) {
-        return res.status(403).json({ code: "MEDIA_NOT_APPROVED", message: "Choose one of your approved chat photos." });
+          !await playMediaReview.touchPhoto(reviewed.id, sessionResult.value.userId, reviewed.destination)) {
+        return res.status(403).json({ code: "MEDIA_NOT_APPROVED", message: "Choose one of your approved chat media files." });
       }
-      media = { kind: "image", objectKey: `review-photo:${id}`, mimeType: "image/jpeg" };
+      media = {
+        kind: chatMediaKind(reviewed.destination),
+        objectKey: reviewed.destination === "chat-photo" ? `review-photo:${reviewed.id}` : `review-chat-${reviewed.destination === "chat-video" ? "video" : "audio"}:${reviewed.id}`,
+        mimeType: reviewed.destination === "chat-photo" ? "image/jpeg" : reviewed.destination === "chat-video" ? "video/mp4" : "audio/mp4"
+      };
     } else if (media && (typeof media.objectKey !== "string" || !media.objectKey.startsWith(`chat/${sessionResult.value.userId ? `user-${sessionResult.value.userId}` : `session-${publicGuestId(sessionResult.value.sessionToken)}`}/`))) return sendError(res, { code: "UNAUTHORIZED_ACTION", message: "Chat attachments must be uploaded by the sender." });
     const result = chatService.sendMessage(domainSession(sessionResult.value), { chatKind, toKey, text, media });
     if (!result.ok) return sendError(res, result.error);
+    try {
+      if (chatStateRepo) {
+        const acknowledgement = chatPersistenceAcks.get(result.value.messageId);
+        if (acknowledgement) await acknowledgement;
+      }
+    } catch {
+        // The message was deliberately not acknowledged to the caller. Remove
+        // it from memory and queue a durable tombstone so a client retry cannot
+        // create a second copy, including when the original transaction
+        // actually committed before its acknowledgement failed.
+        if (chatService.removeMessage(result.value.messageId)) {
+          try { await queueChatStateSave({ deletedMessageIds: [result.value.messageId] }); }
+          catch { /* the tombstone remains buffered for the next recovery pass */ }
+        }
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Messaging is temporarily unavailable. Please retry." });
+    } finally {
+      chatPersistenceAcks.delete(result.value.messageId);
+    }
     if (sessionResult.value.userId && typeof toKey === "string" && toKey.startsWith("user:") && authService.getUser(sessionResult.value.userId)?.plusData?.analyticsConsent === true && authService.getUser(toKey.slice(5))?.plusData?.analyticsConsent === true && !/^GROUP_INVITE_/.test(text ?? "")) recordMetric(() => metrics.message(sessionResult.value.userId!, toKey.slice(5)));
     safeBroadcast(gateway.broadcast, "chat_message", { message: result.value });
     void customerAutoReply.schedule(result.value).catch(() => console.error("[Badehaus X] Could not queue an automatic chat reply."));
@@ -2832,8 +3118,17 @@ async function main(): Promise<void> {
     if (isPlayRestrictedChatPeer(otherKey)) return res.status(404).json({ code: "FEATURE_DISABLED", message: "This conversation is unavailable in this edition." });
     const result = chatService.listMessages(domainSession(sessionResult.value), chatKind as any, otherKey as any);
     if (!result.ok) return sendError(res, result.error);
-    const approved = result.value.some(message => message.media) ? await playMediaReview?.approvedPhotos("chat-photo") : undefined;
-    return res.status(200).json({ messages: result.value.map(message => chatMessageForEdition(message, approved)) });
+    const approved = result.value.some(message => message.media) ? await playMediaReview?.approvedChatMedia() : undefined;
+    res.set("Cache-Control", "private, no-store");
+    return res.status(200).json({ messages: result.value.map(message => {
+      if (message.toKey.startsWith("spot:") && message.fromKey.startsWith("session:") &&
+          !/^session:[a-f0-9]{64}$/.test(message.fromKey)) {
+        const { media: legacyMedia, ...safe } = message;
+        return chatMessageForEdition({ ...safe, fromKey: `session:${publicGuestId(message.fromKey.slice(8))}`,
+          text: safe.text || "Attachment unavailable" }, approved);
+      }
+      return chatMessageForEdition(message, approved);
+    }) });
   });
 
   app.get("/chat/threads", async (req, res) => {
@@ -2843,7 +3138,7 @@ async function main(): Promise<void> {
     const chatKind = req.query.chatKind;
     const result = chatService.listThreads(domainSession(sessionResult.value), chatKind as any);
     if (!result.ok) return sendError(res, result.error);
-    const approved = result.value.some(thread => thread.lastMessage.media) ? await playMediaReview?.approvedPhotos("chat-photo") : undefined;
+    const approved = result.value.some(thread => thread.lastMessage.media) ? await playMediaReview?.approvedChatMedia() : undefined;
     res.setHeader("Cache-Control", "private, no-store");
     const viewerKey = sessionKeyFromSession(domainSession(sessionResult.value));
     const threads = await Promise.all(result.value.filter(thread => !isPlayRestrictedChatPeer(thread.otherKey)).map(async thread => {
@@ -2930,7 +3225,7 @@ async function main(): Promise<void> {
 
   const chatDownloadTickets = new Map<string, { key: string; sessionToken: string; expires: number }>();
   function mayReadChatMedia(session: AuthSession, key: string) {
-    if (googlePlayEdition ? !reviewedChatPhotoId(key) : !key.startsWith("chat/")) return false;
+    if (googlePlayEdition ? !reviewedChatMedia(key) : !key.startsWith("chat/")) return false;
     const actor = sessionKeyFromSession(domainSession(session));
     const messages = chatService.snapshotState().threads.flatMap(thread => thread.messages);
     for (const message of messages) {
@@ -2950,11 +3245,12 @@ async function main(): Promise<void> {
           blockService.isBlocked(`user:${actor.user.id}`, peerKey)) return res.status(404).json({ message: "Chat photo is unavailable." });
       const result = chatService.listMessages(domainSession(actor.session), chatKind, peerKey);
       const message = result.ok ? result.value.find(row => row.messageId === messageId && row.fromKey === peerKey) : undefined;
-      const id = reviewedChatPhotoId(message?.media?.objectKey);
-      if (!id || id !== mediaId || await playMediaReview.approvedPhotoOwner(id, "chat-photo") !== peerKey.slice(5)) {
-        return res.status(404).json({ message: "Chat photo is unavailable." });
+      const reviewed = reviewedChatMedia(message?.media?.objectKey);
+      if (!reviewed || reviewed.id !== mediaId ||
+          await playMediaReview.approvedChatMediaOwner(reviewed.id, reviewed.destination) !== peerKey.slice(5)) {
+        return res.status(404).json({ message: "Chat media is unavailable." });
       }
-      return submitPhotoReport(req, res, actor.session, "chat-photo", id, peerKey.slice(5));
+      return submitPhotoReport(req, res, actor.session, reviewed.destination === "chat-photo" ? "chat-photo" : "chat-media", reviewed.id, peerKey.slice(5));
     });
   }
   app.get("/chat/media/url", async (req, res) => {
@@ -2967,8 +3263,9 @@ async function main(): Promise<void> {
       if (playMediaReview) return res.status(403).json({ code: "UNAUTHORIZED_ACTION", message });
       return sendError(res, { code: "UNAUTHORIZED_ACTION", message });
     }
-    if (playMediaReview && !await playMediaReview.approvedPhotoOwner(reviewedChatPhotoId(key)!, "chat-photo")) {
-      return res.status(404).json({ message: "Chat photo is unavailable." });
+    const reviewed = reviewedChatMedia(key);
+    if (playMediaReview && (!reviewed || !await playMediaReview.approvedChatMediaOwner(reviewed.id, reviewed.destination))) {
+      return res.status(404).json({ message: "Chat media is unavailable." });
     }
     for (const [id, ticket] of chatDownloadTickets) if (ticket.expires <= Date.now()) chatDownloadTickets.delete(id);
     const ticket = randomUUID(); chatDownloadTickets.set(ticket, { key, sessionToken: session.value.sessionToken, expires: Date.now() + 60000 });
@@ -2983,16 +3280,28 @@ async function main(): Promise<void> {
     res.setHeader("Cache-Control", "no-store"); res.setHeader("Referrer-Policy", "no-referrer");
     if (playMediaReview) {
       if (getSessionToken(req) !== ticket.sessionToken) return res.status(403).end();
-      const id = reviewedChatPhotoId(ticket.key)!;
-      const owner = await playMediaReview.approvedPhotoOwner(id, "chat-photo");
-      const bytes = owner && await playMediaReview.readApprovedPhoto(id, owner, "chat-photo");
-      if (!bytes || ticket.expires <= Date.now() || !authService.getSession(ticket.sessionToken).ok ||
-          !mayReadChatMedia(session.value, ticket.key)) return res.status(404).end();
-      return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
+      const reviewed = reviewedChatMedia(ticket.key);
+      if (!reviewed) return res.status(404).end();
+      const allowed = () => {
+        const latest = authService.getSession(ticket.sessionToken);
+        return ticket.expires > Date.now() && latest.ok && mayReadChatMedia(latest.value, ticket.key);
+      };
+      try {
+        const owner = await playMediaReview.approvedChatMediaOwner(reviewed.id, reviewed.destination);
+        const bytes = owner && await playMediaReview.readApprovedChatMedia(reviewed.id, owner, reviewed.destination);
+        if (!bytes || !allowed()) return res.status(404).end();
+        const contentType = reviewed.destination === "chat-photo" ? "image/jpeg" : reviewed.destination === "chat-video" ? "video/mp4" : "audio/mp4";
+        return res.set("X-Content-Type-Options", "nosniff").type(contentType).send(bytes);
+      } catch {
+        if (!allowed()) return res.status(404).end();
+        return res.status(503).json({ code: "STORAGE_ERROR", message: "Chat media is temporarily unavailable." });
+      }
     }
     if (mediaStorageMode === "s3") return res.redirect(await mediaStorage.presignGetObject({ bucket: s3Bucket, key: ticket.key, expiresInSeconds: Math.max(1, Math.floor((ticket.expires - Date.now()) / 1000)) }));
     const object = mediaStorageMode === "local" ? (mediaStorage as LocalObjectStorage).getObject(ticket.key) : await (mediaStorage as PostgresObjectStorage).getObject(ticket.key);
     if (!object) return res.status(404).end();
+    const latest = authService.getSession(ticket.sessionToken);
+    if (!latest.ok || !mayReadChatMedia(latest.value, ticket.key)) return res.status(403).end();
     res.setHeader("Content-Type", object.mimeType); return res.send(object.data);
   });
 
@@ -3055,7 +3364,19 @@ async function main(): Promise<void> {
     const { targetKey } = req.body as any;
     const result = blockService.block(domainSession(sessionResult.value), targetKey);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    const { blockerKey, blockedKey } = result.value;
+    safeBroadcast(gateway.broadcast, "presence_removed", { key: blockedKey, viewerKey: blockerKey, hideProfile: true });
+    safeBroadcast(gateway.broadcast, "presence_removed", { key: blockerKey, viewerKey: blockedKey, hideProfile: true });
+    const blockerId = sessionResult.value.userId;
+    if (blockerId && result.value.blockedKey.startsWith("user:")) {
+      try {
+        await live.revokeBlockedViewers(blockerId, result.value.blockedKey.slice(5));
+      } catch {
+        await blockPersistence;
+        return res.status(503).json({ message: "Unable to confirm live broadcast closure. Please retry." });
+      }
+    }
+    await blockPersistence;if(blockPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ block: result.value });
   });
 
@@ -3066,7 +3387,7 @@ async function main(): Promise<void> {
     const { targetKey } = req.body as any;
     const result = blockService.unblock(domainSession(sessionResult.value), targetKey);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await blockPersistence;if(blockPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ ok: true });
   });
 
@@ -3093,7 +3414,7 @@ async function main(): Promise<void> {
     }
     const result = reportService.reportUser(domainSession(sessionResult.value), targetKey, reason);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await reportPersistence;if(reportPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ report: result.value });
   });
 
@@ -3118,7 +3439,7 @@ async function main(): Promise<void> {
     }
     const result = reportService.reportMessage(session, messageId, reason, targetKey, evidence);
     if (!result.ok) return sendError(res, result.error);
-    await safetyPersistence;if(safetyPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
+    await reportPersistence;if(reportPersistenceError)return res.status(503).json({message:"Unable to persist safety settings. Please retry."});
     return res.status(200).json({ report: result.value });
   });
 
@@ -3137,12 +3458,21 @@ async function main(): Promise<void> {
       ) });
     },
     async erase(userId) {
+      // Background job retries do not pass through the HTTP recovery gate.
+      if (authPersistence?.healthy() === false && !await authPersistence.recoverForRequest()) {
+        throw new Error("Account storage is temporarily unavailable");
+      }
       const user = authService.getUser(userId);
+      // Eligibility is checked again immediately before destructive work. A
+      // deletion challenge issued while an account was ordinary must not erase
+      // an account that an administrator promoted in the meantime.
+      if (user && (user.role === "admin" || user.emailVerified !== true)) {
+        throw new Error("Account deletion eligibility changed; administrator review is required");
+      }
       const billing = user?.plusData;
       if (user) {
         authService.banUser(userId, "Account deletion in progress");
-        await authPersistQueue;
-        if (authPersistenceError) throw new Error("Unable to revoke account sessions");
+        if ((await waitForAuthSave()) !== "saved") throw new Error("Unable to revoke account sessions");
         safeBroadcast(gateway.broadcast, "presence_removed", { key: `user:${userId}`, hideProfile: true });
       }
       if (billing?.stripeCheckoutSessionId) {
@@ -3166,10 +3496,11 @@ async function main(): Promise<void> {
       await profileStorage.erase!(userId);
       chatService.eraseActor(`user:${userId}`);
       publicPostingsService.eraseUser(userId);
-      favoritesService.eraseUser(userId);
+      await changeFavorites(favorites => favorites.eraseUser(userId));
       blockService.eraseActor(`user:${userId}`);
       await communityRepository.update(state => {
         erasePrivateInboxUser(state.settings, userId);
+        eraseCustomerAutoReplyData(state.settings, userId);
         type Group = { creatorId: string; members: string[]; accepted: string[]; read: Record<string, number>; messages: { authorId: string }[] };
         const groups = state.settings.groupConversations as Group[] | undefined;
         if (groups) state.settings.groupConversations = groups.flatMap(group => {
@@ -3181,8 +3512,8 @@ async function main(): Promise<void> {
             accepted: group.accepted.filter(id => id !== userId), messages: group.messages.filter(message => message.authorId !== userId) }];
         });
       });
-      await Promise.all([chatPersistQueue, favoritesPersistence, safetyPersistence, metricsQueue]);
-      if (chatPersistenceError || favoritesPersistenceError || safetyPersistenceError || metricsWriteError) throw new Error("Account data cleanup could not be persisted");
+      await Promise.all([chatPersistQueue, blockPersistence, reportPersistence, metricsQueue]);
+      if (chatPersistenceError || favoritesPersistenceError || blockPersistenceError || reportPersistenceError || metricsWriteError) throw new Error("Account data cleanup could not be persisted");
       await playMediaReview?.eraseOwner(userId);
       await communityRepository.update(state => {
         const likes = state.settings.profileLikes as Record<string, string[]> | undefined;
@@ -3191,8 +3522,7 @@ async function main(): Promise<void> {
         for (const id of Object.keys(likes)) likes[id] = likes[id].filter(liker => liker !== userId);
       });
       authService.eraseUser(userId);
-      await authPersistQueue;
-      if (authPersistenceError) throw new Error("Account removal could not be persisted");
+      if ((await waitForAuthSave()) !== "saved") throw new Error("Account removal could not be persisted");
     }
   }) : null;
 
@@ -3223,18 +3553,34 @@ async function main(): Promise<void> {
     }
   });
 
-  const shutdown = async (): Promise<void> => {
-    clearInterval(metricsCleanupTimer);
-    clearInterval(chatCleanupTimer);
-    if (privateInboxCleanup) clearInterval(privateInboxCleanup);
-    clearInterval(priorityCleanup);
-    stopGrowth();
-    clearInterval(autoReplyTimer);
-    clearInterval(scheduledDiscoveryTimer);
-    await Promise.allSettled([authPersistQueue, chatPersistQueue, metricsQueue, guestPersistQueue, safetyPersistence, favoritesPersistence, communityRepository.flush(), shutdownLive(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
-    if (postgresPool) {
-      await postgresPool.end();
-    }
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      // Refuse new work first, then close upgrade handling and drain active
+      // HTTP/WebSocket work before any persistence pool is allowed to close.
+      acceptingRequests = false;
+      await gateway.close();
+      await new Promise<void>(resolve => {
+        if (!server.listening) return resolve();
+        server.close(() => resolve());
+      });
+      clearInterval(metricsCleanupTimer);
+      clearInterval(chatCleanupTimer);
+      clearInterval(authSessionCleanupTimer);
+      if (privateInboxCleanup) clearInterval(privateInboxCleanup);
+      clearInterval(groupConversationCleanup);
+      clearInterval(priorityCleanup);
+      if (priorityCleanupRunning) await priorityCleanupRunning;
+      stopGrowth();
+      clearInterval(autoReplyTimer);
+      clearInterval(scheduledDiscoveryTimer);
+      if (earlyAccessRetryTimer) clearInterval(earlyAccessRetryTimer);
+      if (earlyAccessRetryRunning) await earlyAccessRetryRunning;
+      await Promise.allSettled([waitForAuthSave(), chatPersistQueue, metricsQueue, guestPersistQueue, blockPersistence, reportPersistence, communityRepository.flush(), live.shutdown(), playMediaReview?.stopRetention(), accountDeletion?.stop()]);
+      if (postgresPool) await postgresPool.end();
+    })();
+    return shutdownPromise;
   };
 
   process.on("SIGINT", () => {

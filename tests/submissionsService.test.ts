@@ -5,6 +5,7 @@ describe("submissionsService", () => {
     const svc = createSubmissionsService({ nowMs: () => 100, idFactory: () => "s1" });
     const created = svc.create({ userType: "registered", userId: "u_1", ageVerified: true }, "Story", "Body");
     if (!created.ok) throw new Error("setup failed");
+    svc.approve({ userType: "registered", userId: "admin_1", ageVerified: true, role: "admin" }, "s1");
 
     const viewed = svc.recordView("s1");
     expect(viewed.ok).toBe(true);
@@ -16,6 +17,7 @@ describe("submissionsService", () => {
     const svc = createSubmissionsService({ nowMs: () => 100, idFactory: () => "s1" });
     const created = svc.create({ userType: "registered", userId: "u_1", ageVerified: true }, "Story", "Body");
     if (!created.ok) throw new Error("setup failed");
+    svc.approve({ userType: "registered", userId: "admin_1", ageVerified: true, role: "admin" }, "s1");
 
     const rated = svc.rate("s1", 4);
     expect(rated.ok).toBe(true);
@@ -28,11 +30,23 @@ describe("submissionsService", () => {
     const svc = createSubmissionsService({ nowMs: () => 100, idFactory: () => "s1" });
     const created = svc.create({ userType: "registered", userId: "u_1", ageVerified: true }, "Story", "Body");
     if (!created.ok) throw new Error("setup failed");
+    svc.approve({ userType: "registered", userId: "admin_1", ageVerified: true, role: "admin" }, "s1");
 
     const rated = svc.rate("s1", 8);
     expect(rated.ok).toBe(false);
     if (rated.ok) throw new Error("unreachable");
     expect(rated.error.code).toBe("RATING_OUT_OF_RANGE");
+  });
+
+  it("rejects non-finite ratings and rejected submissions outside public reads", () => {
+    const svc = createSubmissionsService({ nowMs: () => 100, idFactory: () => "s1" });
+    const created = svc.create({ userType: "registered", userId: "u_1", ageVerified: true }, "Story", "Body");
+    if (!created.ok) throw new Error("setup failed");
+    expect(svc.recordView("s1")).toMatchObject({ ok: false, error: { code: "SUBMISSION_NOT_FOUND" } });
+    svc.approve({ userType: "registered", userId: "admin_1", ageVerified: true, role: "admin" }, "s1");
+    expect(svc.rate("s1", Number.NaN)).toMatchObject({ ok: false, error: { code: "RATING_OUT_OF_RANGE" } });
+    svc.reject({ userType: "registered", userId: "admin_1", ageVerified: true, role: "admin" }, "s1");
+    expect(svc.rate("s1", 3)).toMatchObject({ ok: false, error: { code: "SUBMISSION_NOT_FOUND" } });
   });
 
   it("Given disallowed kid-variation text in title/body When create is called Then INVALID_INPUT is returned", () => {

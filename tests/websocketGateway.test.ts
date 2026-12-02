@@ -93,6 +93,23 @@ describe("websocketGateway", () => {
     }
   });
 
+  it("Given an active websocket When the gateway closes Then the client is drained", async () => {
+    const authService = createAuthService({ jwtSecret: "test_secret" });
+    const server = await createServer();
+    const gateway = createWebsocketGateway({ wss: server.wss, jwtSecret: "test_secret", authService });
+    const ws = new WebSocket(server.url);
+    try {
+      await waitForOpen(ws);
+      const closed = waitForClose(ws);
+      await gateway.close();
+      await closed;
+      expect(ws.readyState).toBe(WebSocket.CLOSED);
+    } finally {
+      ws.close();
+      await server.closeHttp();
+    }
+  });
+
   it("Given a guest session token When a client sends an auth handshake Then the gateway responds with auth_ok", async () => {
     const now = 1_700_000_000_000;
     const authService = createAuthService({ jwtSecret: "test_secret", nowMs: () => now });
@@ -181,6 +198,38 @@ describe("websocketGateway", () => {
       expect(typeof msg.payload.message).toBe("string");
 
       await waitForClose(ws);
+    } finally {
+      ws.close();
+      await gateway.close();
+      await server.closeHttp();
+    }
+  });
+
+  it("Given a session revoked after the handshake When it is revalidated Then the gateway emits one error and stops dispatch", async () => {
+    const authService = createAuthService({ jwtSecret: "test_secret", skipEmailVerification: true, initialState: { users: [], sessions: [] } });
+    const created = authService.register("ws-revoked@example.com", "Ws-Test123!", "");
+    if (!created.ok) throw new Error("create failed");
+    const account = authService.listUsers().find(user => user.email === "ws-revoked@example.com");
+    if (!account) throw new Error("account missing");
+    const login = authService.login("ws-revoked@example.com", "Ws-Test123!");
+    if (!login.ok) throw new Error("login failed");
+    const server = await createServer();
+    const gateway = createWebsocketGateway({ wss: server.wss, jwtSecret: "test_secret", authService, heartbeatTimeoutMs: 5_000 });
+    const ws = new WebSocket(server.url);
+    const messages: any[] = [];
+    ws.on("message", data => messages.push(JSON.parse(Buffer.isBuffer(data) ? data.toString("utf8") : String(data))));
+    try {
+      await waitForOpen(ws);
+      ws.send(JSON.stringify({ type: "auth", payload: { sessionToken: login.value.session.sessionToken } }));
+      const authOk = (await waitForMessage(ws)) as any;
+      expect(authOk.type).toBe("auth_ok");
+      authService.banUser(account.id, "fixture revocation");
+
+      ws.send(JSON.stringify({ type: "auth", payload: { sessionToken: login.value.session.sessionToken } }));
+      await waitForClose(ws);
+      expect(messages.filter(message => message.type === "error")).toEqual([{
+        type: "error", payload: { code: "USER_BANNED", message: "User account is banned.", context: { reason: "fixture revocation" } }
+      }]);
     } finally {
       ws.close();
       await gateway.close();
@@ -531,7 +580,7 @@ describe("websocketGateway", () => {
   });
 
   it("Given an authenticated and an unauthenticated client When broadcast is called Then only the authenticated client receives the message", async () => {
-    const now = 1_700_000_000_000;
+    let now = 1_700_000_000_000;
     const authService = createAuthService({ jwtSecret: "test_secret", nowMs: () => now });
     const guest = authService.createGuestSession();
     if (!guest.ok) throw new Error("unreachable");
@@ -565,9 +614,12 @@ describe("websocketGateway", () => {
       unauthed.close();
       await waitForClose(unauthed);
 
-      // Also cover readyState branch (closed sockets are skipped).
-      authed.close();
-      await waitForClose(authed);
+      now = guest.value.session.expiresAtMs;
+      const expired = waitForMessage(authed);
+      const closed = waitForClose(authed);
+      gateway.broadcast("notice", { text: "must remain private" });
+      expect(await expired).toMatchObject({ type: "error", payload: { code: "INVALID_SESSION", message: "Session expired." } });
+      await closed;
       expect(() => gateway.broadcast("notice", { text: "hi" })).not.toThrow();
     } finally {
       authed.close();

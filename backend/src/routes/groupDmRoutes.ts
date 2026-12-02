@@ -42,7 +42,7 @@ export function installGroupDmRoutes(app: Express, deps: {
       if (!session?.userId) return;
       void handler(req, res, { ...session, userId: session.userId }).catch(error => {
         if (!res.headersSent) res.status(error instanceof MemberError ? error.status : 503)
-          .json({ message: error instanceof MemberError ? error.message : "Group messaging is temporarily unavailable." });
+          .json({ code: error instanceof MemberError ? error.code : "GROUP_MESSAGING_UNAVAILABLE", message: error instanceof MemberError ? error.message : "Group messaging is temporarily unavailable." });
       });
     };
   }
@@ -101,9 +101,15 @@ export function installGroupDmRoutes(app: Express, deps: {
   }));
 
   app.get(`${route}/:id/messages`, wrap(async (req, res, user) => {
-    const group = access(await read(), String(req.params.id), user.userId);
-    active(group);
-    return res.json({ messages: recent(group).map(message => deps.restrictedMessage?.(message.id)
+    const id = String(req.params.id);
+    const messages = await write(groups => {
+      const group = access(groups, id, user.userId);
+      active(group);
+      const retained = recent(group);
+      group.messages = retained;
+      return retained;
+    });
+    return res.json({ messages: messages.map(message => deps.restrictedMessage?.(message.id)
       ? { ...message, text: "Message unavailable while under safety review." } : message) });
   }));
 
@@ -138,9 +144,20 @@ export function installGroupDmRoutes(app: Express, deps: {
         throw new MemberError("RATE_LIMITED", "Wait before sending another message.", 429);
       }
       const message = { id: randomUUID(), authorId: user.userId, text: content, createdAtMs };
-      group.messages = [...messages, message].slice(-200);
+      // Retention, rather than an arbitrary count, owns message deletion. Keep
+      // older unexpired rows available for paginated/read and report paths.
+      group.messages = [...messages, message];
       return message;
     });
     return res.status(201).json({ message });
   }));
+
+  // The scheduled server sweep calls this without requiring a group member to
+  // open the conversation. Keep the read-path filter as a second safeguard.
+  return () => write(groups => {
+    const cutoff = Date.now() - CHAT_RETENTION_MS;
+    for (const group of groups) {
+      group.messages = group.messages.filter(message => message.createdAtMs >= cutoff);
+    }
+  });
 }

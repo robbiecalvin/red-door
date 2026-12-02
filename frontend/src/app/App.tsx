@@ -119,17 +119,6 @@ function safeSessionStorageRemove(key: string): void {
   }
 }
 
-function tokenFromLocationSearch(): string | null {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get("st");
-    const token = typeof raw === "string" ? raw.trim() : "";
-    return token.length > 0 ? token : null;
-  } catch {
-    return null;
-  }
-}
-
 function tokenFromWindowName(): string | null {
   try {
     const raw = typeof window.name === "string" ? window.name : "";
@@ -146,8 +135,6 @@ function initialSessionToken(): string | null {
   if (local) return local;
   const session = safeSessionStorageGet(SESSION_TOKEN_KEY);
   if (session) return session;
-  const searchToken = tokenFromLocationSearch();
-  if (searchToken) return searchToken;
   return tokenFromWindowName();
 }
 
@@ -188,12 +175,7 @@ function requestLocationPermission(): void {
       (pos) => {
         const lat = Number(pos.coords.latitude.toFixed(6));
         const lng = Number(pos.coords.longitude.toFixed(6));
-        try {
-          localStorage.setItem("reddoor_travel_center", JSON.stringify({ enabled: true, lat, lng }));
-        } catch {
-          // storage may be unavailable in strict privacy mode
-        }
-        window.dispatchEvent(new CustomEvent("rd:location-updated", { detail: { lat, lng } }));
+        window.dispatchEvent(new CustomEvent("rd:location-updated", { detail: { lat, lng, source: "device" } }));
       },
       () => {
         // deny/error is handled later by map presence fallbacks
@@ -215,7 +197,8 @@ function resolveApiBasePath(): string {
   const isLocalHost =
     window.location.hostname === "localhost" ||
     window.location.hostname === "127.0.0.1" ||
-    window.location.hostname === "::1";
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]";
   if (isLocalModeConfig && !isLocalHost) {
     return DEFAULT_SHARED_API_BASE;
   }
@@ -270,13 +253,12 @@ function hashForTab(tab: TopTab, discoverScreen: DiscoverScreen): string {
   return discoverScreen === "map" ? "#/discover-map" : "#/discover-chat";
 }
 
-function urlForTab(tab: TopTab, sessionToken?: string | null): string {
+function urlForTab(tab: TopTab): string {
   const path = window.location.pathname;
   const slash = path.lastIndexOf("/");
   const baseDir = slash >= 0 ? path.slice(0, slash + 1) : "/";
   const fileName = tab === DEFAULT_TAB ? "index.html" : `${tab}.html`;
-  const token = typeof sessionToken === "string" ? sessionToken.trim() : "";
-  return token.length > 0 ? `${baseDir}${fileName}?st=${encodeURIComponent(token)}` : `${baseDir}${fileName}`;
+  return `${baseDir}${fileName}`;
 }
 
 function parseOptionalInt(value: string): number | undefined {
@@ -347,8 +329,14 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
 
   const [sessionToken, setSessionToken] = useState<string | null>(() => initialSessionToken());
   const [session, setSession] = useState<Session | null>(null);
+  const activeToken = useRef(sessionToken);
+  function changeSessionToken(token: string | null) {
+    activeToken.current = token;
+    setSessionToken(token);
+  }
   const initialToken = useRef(sessionToken);
-  const liveState = useLiveState(api, session);
+  const [activeTab, setActiveTab] = useState<TopTab>(() => tabFromLocation());
+  const liveState = useLiveState(api, session, activeTab === "live");
   useEffect(() => {
     if (publicAuthTarget && session && sessionToken && sessionToken !== initialToken.current) {
       window.location.assign("./?app=1#/discover-chat");
@@ -359,7 +347,6 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   const [busy, setBusy] = useState<boolean>(false);
 
   const [authView, setAuthView] = useState<AuthView>("login");
-  const [activeTab, setActiveTab] = useState<TopTab>(() => tabFromLocation());
   const [discoverScreen, setDiscoverScreen] = useState<DiscoverScreen>(() => discoverScreenFromHash());
   const [discoverFilter, setDiscoverFilter] = useState<DiscoverFilter>("all");
   const [loginEmail, setLoginEmail] = useState("");
@@ -411,12 +398,20 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   const [ageYears, setAgeYears] = useState<string>("");
   const [ageDeclared, setAgeDeclared] = useState(false);
   const [profileSetupDraft, setProfileSetupDraft] = useState<ProfileSetupDraft>(() => emptyProfileSetupDraft());
-  const [profileSetupRequired, setProfileSetupRequired] = useState<boolean>(false);
-  const [profileSetupChecking, setProfileSetupChecking] = useState<boolean>(false);
+  const [profileSetup, setProfileSetup] = useState<{ token: string; status: "checking" | "required" | "ready" | "failed" } | null>(null);
+  const [profileCheckAttempt, setProfileCheckAttempt] = useState(0);
+  const profileSetupToken = session?.ageVerified && session.userType !== "guest" ? session.sessionToken : null;
+  const activeProfileToken = useRef(profileSetupToken);
+  activeProfileToken.current = profileSetupToken;
+  const profileStatus = profileSetupToken
+    ? profileSetup?.token === profileSetupToken ? profileSetup.status : "checking"
+    : "ready";
+  const profileSetupRequired = profileStatus === "required" || profileStatus === "failed";
+  const profileSetupChecking = profileStatus === "checking";
   const [topAvatarUrl, setTopAvatarUrl] = useState<string | null>(null);
   const [onlineCount, setOnlineCount] = useState<number>(0);
   const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
-  const unreadSyncInFlightRef = useRef<boolean>(false);
+  const sessionMutationRevision = useRef(0);
 
   const persistSessionToken = useCallback((token: string): void => {
     safeLocalStorageSet(SESSION_TOKEN_KEY, token);
@@ -441,41 +436,38 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, []);
 
   useEffect(() => {
-    const fromQuery = tokenFromLocationSearch();
-    if (fromQuery) persistSessionToken(fromQuery);
-    if (window.location.search.includes("st=")) {
-      const cleanUrl = `${window.location.pathname}${window.location.hash}`;
-      window.history.replaceState(null, "", cleanUrl);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("st")) {
+      url.searchParams.delete("st");
+      window.history.replaceState(null, "", url);
     }
-  }, [persistSessionToken]);
-
-  const refreshSession = useCallback(
-    async (token: string): Promise<void> => {
-      const res = await api.getSession(token);
-      setSession(res.session);
-    },
-    [api]
-  );
+  }, []);
 
   useEffect(() => {
-    if (!sessionToken) return;
-    if (session?.sessionToken === sessionToken) return;
+    if (!sessionToken || session?.sessionToken === sessionToken) return;
+    const token = sessionToken;
+    let cancelled = false;
     setLastError(null);
-    refreshSession(sessionToken)
-      .catch((e) => {
-        if (session) {
-          setLastError(normalizeUiError(e, "Session refresh failed. Keeping current session."));
-          return;
-        }
-        setLastError(normalizeUiError(e, "Session error."));
+    void api.getSession(token).then(result => {
+      if (!cancelled && activeToken.current === token) setSession(result.session);
+    }).catch(error => {
+      if (cancelled || activeToken.current !== token) return;
+      if (session) {
+        setLastError(normalizeUiError(error, "Session refresh failed. Keeping current session."));
+        return;
+      }
+      setLastError(normalizeUiError(error, "Session error."));
+      const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+      if (code === "INVALID_SESSION" || code === "SESSION_NOT_FOUND") {
         clearPersistedSessionToken();
-        setSessionToken(null);
-        setSession(null);
-      });
-  }, [clearPersistedSessionToken, refreshSession, session, sessionToken]);
+        changeSessionToken(null);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [api, clearPersistedSessionToken, session, sessionToken]);
 
   useEffect(() => {
-    if (!session) {
+    if (!session || profileStatus !== "ready") {
       setTopAvatarUrl(null);
       return;
     }
@@ -512,7 +504,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       window.clearInterval(id);
       window.removeEventListener("rd:profile-media-updated", onProfileMediaUpdated as EventListener);
     };
-  }, [api, session]);
+  }, [api, session, profileStatus]);
 
   useEffect(() => {
     if (!session || session.ageVerified !== true) {
@@ -548,39 +540,40 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       return;
     }
     let cancelled = false;
+    let refreshInFlight = false;
     const activeSession = session;
     const meKey = actorKey(activeSession);
 
-    async function safeListThreads(chatKind: "cruise" | "date"): Promise<ReadonlyArray<Readonly<{ otherKey: string }>>> {
-      if (activeSession.mode !== "hybrid" && activeSession.mode !== chatKind) return [];
-      try {
-        const res = await api.listChatThreads(activeSession.sessionToken, chatKind);
-        return Array.isArray(res.threads) ? (res.threads as ReadonlyArray<Readonly<{ otherKey: string }>>) : [];
-      } catch {
-        return [];
-      }
-    }
-
     async function refreshUnreadCount(force=false): Promise<void> {
-      if (cancelled || unreadSyncInFlightRef.current || (!force && document.hidden)) return;
-      unreadSyncInFlightRef.current = true;
+      if (cancelled || refreshInFlight || (!force && document.hidden)) return;
+      refreshInFlight = true;
       try {
-        const [cruiseThreads, dateThreads] = await Promise.all([safeListThreads("cruise"), safeListThreads("date")]);
-        const pairs = new Map<string, { chatKind: "cruise" | "date"; otherKey: string }>();
+        let incomplete = false;
+        const listThreads = async (kind: "cruise" | "date") => {
+          if (activeSession.mode !== "hybrid" && activeSession.mode !== kind) return [];
+          try { return (await api.listChatThreads(activeSession.sessionToken, kind)).threads; }
+          catch { incomplete = true; return []; }
+        };
+        const [cruiseThreads, dateThreads] = await Promise.all([listThreads("cruise"), listThreads("date")]);
+        const pairs = new Map<string, { chatKind: "cruise" | "date"; otherKey: string; unreadCount?: number }>();
         for (const row of cruiseThreads) {
           const otherKey = normalizePeerKey(String(row?.otherKey ?? ""));
           if (!otherKey || otherKey === meKey || otherKey.startsWith("spot:")) continue;
-          pairs.set(`cruise:${otherKey}`, { chatKind: "cruise", otherKey });
+          pairs.set(`cruise:${otherKey}`, { chatKind: "cruise", otherKey, unreadCount: typeof row.unreadCount === "number" ? row.unreadCount : undefined });
         }
         for (const row of dateThreads) {
           const otherKey = normalizePeerKey(String(row?.otherKey ?? ""));
           if (!otherKey || otherKey === meKey || otherKey.startsWith("spot:")) continue;
-          pairs.set(`date:${otherKey}`, { chatKind: "date", otherKey });
+          pairs.set(`date:${otherKey}`, { chatKind: "date", otherKey, unreadCount: typeof row.unreadCount === "number" ? row.unreadCount : undefined });
         }
 
         let unreadTotal = 0;
         for (const pair of pairs.values()) {
           if (cancelled) break;
+          if (typeof pair.unreadCount === "number") {
+            unreadTotal += Math.max(0, Math.trunc(pair.unreadCount));
+            continue;
+          }
           try {
             const res = await api.listChat(activeSession.sessionToken, pair.chatKind, pair.otherKey);
             const messages = ((res as { messages?: ReadonlyArray<{ fromKey?: string; toKey?: string; readAtMs?: number }> }).messages ?? []) as ReadonlyArray<{
@@ -601,14 +594,15 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
               }
             }
           } catch {
-            // Ignore per-thread errors and continue.
+            // A partial history poll cannot prove that the badge is clear.
+            incomplete = true;
           }
         }
         if (!cancelled) {
-          setUnreadChatCount((prev) => (prev === unreadTotal ? prev : unreadTotal));
+          if (!incomplete) setUnreadChatCount((prev) => (prev === unreadTotal ? prev : unreadTotal));
         }
       } finally {
-        unreadSyncInFlightRef.current = false;
+        refreshInFlight = false;
       }
     }
 
@@ -623,7 +617,6 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       cancelled = true;window.removeEventListener("rd:inbox-update",live);
-      unreadSyncInFlightRef.current = false;
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
@@ -641,7 +634,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   function onLogout(): void {
     if(session?.userId)void disablePush(api,session).catch(()=>{});
     clearPersistedSessionToken();
-    setSessionToken(null);
+    changeSessionToken(null);
     setSession(null);
     setUnreadChatCount(0);
     setLastError(null);
@@ -651,12 +644,13 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     setLoginPassword("");
     setRegisterEmail("");
     setRegisterPassword("");
+    setAnalyticsConsent(false);
+    setMarketingConsent(false);
     setRegisterAgeDeclared(false);
     setAgeDeclared(false);
     setPendingVerificationEmail(null);
     setVerificationCode("");
-    setProfileSetupRequired(false);
-    setProfileSetupChecking(false);
+    setProfileSetup(null);
     setProfileSetupDraft(emptyProfileSetupDraft());
   }
 
@@ -668,7 +662,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     try {
       const res = await api.createGuest();
       persistSessionToken(res.session.sessionToken);
-      setSessionToken(res.session.sessionToken);
+      changeSessionToken(res.session.sessionToken);
       setSession(res.session);
     } catch (e) {
       setLastError(normalizeUiError(e, "Auth failed."));
@@ -714,6 +708,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
         : null;
       const registration = googleRegistration ? null : await api.register(registerEmail, registerPassword, phoneE164, profile);
       setMarketingConsent(false);
+      setAnalyticsConsent(false);
       setAcceptedPolicy(false);
       setProfileSetupDraft((prev) => ({
         ...prev,
@@ -734,7 +729,15 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       } catch (loginError) {
         const requiresVerification = isVerificationRequiredError(loginError);
         if (!requiresVerification) {
-          throw loginError;
+          // Registration has already committed the account. A transient
+          // auto-login failure must not strand the member behind an
+          // "email already registered" retry loop; keep the verification
+          // recovery path available and let the user verify or sign in.
+          setPendingVerificationEmail(registerEmail.trim());
+          setAuthView("register");
+          setVerificationCode("");
+          setAuthInfo("Your account was created. Check your email for the verification code, then sign in.");
+          return;
         }
         setPendingVerificationEmail(registerEmail.trim());
         setAuthView("register");
@@ -766,10 +769,10 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
       const res = await api.verifyEmail(targetEmail, verificationCode.trim());
       const ageFromRegister = Number(registerAge);
       const preferredAge = Number.isFinite(ageFromRegister) ? ageFromRegister : undefined;
-      const nextSession = await autoVerifyAgeForRegisteredSession(res.session, preferredAge);
-      persistSessionToken(res.session.sessionToken);
-      setSessionToken(res.session.sessionToken);
-      setSession(nextSession);
+      await completeLogin(res.session, preferredAge);
+      setPendingVerificationEmail(null);
+      setVerificationCode("");
+      setAuthInfo("");
     } catch (e) {
       setLastError(normalizeUiError(e, "Email verification failed."));
     } finally {
@@ -800,7 +803,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   async function completeLogin(signedInSession: Session, preferredAge?: number): Promise<void> {
     const nextSession = await autoVerifyAgeForRegisteredSession(signedInSession, preferredAge);
     persistSessionToken(signedInSession.sessionToken);
-    setSessionToken(signedInSession.sessionToken);
+    changeSessionToken(signedInSession.sessionToken);
     setSession(nextSession);
     setLoginSequence(n => n + 1);
   }
@@ -835,12 +838,14 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
 
   async function submitAgeGate(): Promise<void> {
     if (!session || !ageDeclared) return;
+    const mutationRevision = ++sessionMutationRevision.current;
+    const token = session.sessionToken;
     setBusy(true);
     setLastError(null);
     try {
       const age = Number(ageYears);
-      const res = await api.verifyAge(session.sessionToken, age, ageDeclared);
-      setSession(res.session);
+      const res = await api.verifyAge(token, age, ageDeclared);
+      if (mutationRevision === sessionMutationRevision.current && activeToken.current === token) setSession(res.session);
     } catch (e) {
       setLastError(normalizeUiError(e, "Age declaration failed."));
     } finally {
@@ -849,11 +854,8 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }
 
   async function submitProfileSetup(): Promise<void> {
-    if (!session) return;
-    if (session.userType === "guest") {
-      setProfileSetupRequired(false);
-      return;
-    }
+    const token = profileSetupToken;
+    if (!token || profileStatus !== "required") return;
     const displayName = profileSetupDraft.displayName.trim();
     const ageNum = Number(profileSetupDraft.age);
     if (displayName.length < 2 || displayName.length > 32) {
@@ -867,7 +869,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     setBusy(true);
     setLastError(null);
     try {
-      await api.upsertMyProfile(session.sessionToken, {
+      await api.upsertMyProfile(token, {
         displayName,
         age: ageNum,
         bio: profileSetupDraft.bio.trim(),
@@ -878,9 +880,9 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
           position: profileSetupDraft.position || undefined
         }
       });
-      setProfileSetupRequired(false);
+      if (activeProfileToken.current === token) setProfileSetup({ token, status: "ready" });
     } catch (e) {
-      setLastError(normalizeUiError(e, "Profile setup failed."));
+      if (activeProfileToken.current === token) setLastError(normalizeUiError(e, "Profile setup failed."));
     } finally {
       setBusy(false);
     }
@@ -913,49 +915,33 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, [unreadChatCount]);
 
   useEffect(() => {
-    if (!session || session.userType === "guest" || session.ageVerified !== true) {
-      setProfileSetupChecking(false);
-      setProfileSetupRequired(false);
-      return;
-    }
+    const token = profileSetupToken;
+    if (!token) return;
     let cancelled = false;
-    setProfileSetupChecking(true);
-    api
-      .getMyProfile(session.sessionToken)
-      .then((res) => {
-        if (cancelled) return;
-        if (res.profile.displayName.trim().length >= 2 && Number.isInteger(res.profile.age) && res.profile.age >= 18 && res.profile.age <= 120) {
-          setProfileSetupRequired(false);
-          return;
-        }
-        setProfileSetupRequired(true);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        const err = e as ServiceError;
-        if (err?.code === "PROFILE_NOT_FOUND") {
-          setProfileSetupRequired(true);
-          setProfileSetupDraft((prev) => ({
-            ...prev,
-            displayName: prev.displayName || registerDisplayName.trim(),
-            age: prev.age || registerAge.trim() || ageYears.trim()
-          }));
-          return;
-        }
-        setLastError(normalizeUiError(e, "Unable to load profile status."));
-        setProfileSetupRequired(false);
-      })
-      .finally(() => {
-        if (!cancelled) setProfileSetupChecking(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, ageYears, registerAge, registerDisplayName, session?.sessionToken, session?.ageVerified, session?.userType, session?.userId]);
+    setProfileSetup({ token, status: "checking" });
+    api.getMyProfile(token).then(({ profile }) => {
+      if (cancelled) return;
+      const valid = profile.displayName.trim().length >= 2 && Number.isInteger(profile.age) && profile.age >= 18 && profile.age <= 120;
+      setProfileSetup({ token, status: valid ? "ready" : "required" });
+    }).catch((error: ServiceError) => {
+      if (cancelled) return;
+      if (error?.code === "PROFILE_NOT_FOUND") {
+        setProfileSetupDraft(prev => ({
+          ...prev, displayName: prev.displayName || registerDisplayName.trim(),
+          age: prev.age || registerAge.trim() || ageYears.trim()
+        }));
+        setProfileSetup({ token, status: "required" });
+      } else {
+        setLastError(normalizeUiError(error, "Unable to load profile status."));
+        setProfileSetup({ token, status: "failed" });
+      }
+    });
+    return () => { cancelled = true; };
+  }, [api, ageYears, registerAge, registerDisplayName, profileSetupToken, profileCheckAttempt]);
 
   const setTabAndRoute = useCallback((tab: TopTab, nextDiscoverScreen?: DiscoverScreen): void => {
     if (FULL_PAGE_TAB_NAV) {
-      const nextUrl = urlForTab(tab, sessionToken);
+      const nextUrl = urlForTab(tab);
       const currentPath = window.location.pathname;
       const currentSlash = currentPath.lastIndexOf("/");
       const currentBase = currentSlash >= 0 ? currentPath.slice(0, currentSlash + 1) : "/";
@@ -1036,10 +1022,25 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
   }, [session?.freePlus]);
   useEffect(() => {
     if (!session) return;
-    const refresh = () => { void api.getSession(session.sessionToken).then(r => setSession(r.session)).catch(e => { if (e?.code === "INVALID_SESSION" || e?.code === "SESSION_NOT_FOUND") onLogout(); }); };
+    const token = session.sessionToken;
+    let cancelled = false;
+    const refresh = () => {
+      const revision = sessionMutationRevision.current;
+      void api.getSession(token).then(result => {
+        if (!cancelled && activeToken.current === token && revision === sessionMutationRevision.current) setSession(result.session);
+      }).catch(error => {
+        if (!cancelled && activeToken.current === token && (error?.code === "INVALID_SESSION" || error?.code === "SESSION_NOT_FOUND")) onLogout();
+      });
+    };
     const timer = window.setInterval(refresh, 30_000);
-    window.addEventListener("focus", refresh);window.addEventListener("rd:plus-changed",refresh);
-    return () => { clearInterval(timer); window.removeEventListener("focus", refresh);window.removeEventListener("rd:plus-changed",refresh); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("rd:plus-changed", refresh);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("rd:plus-changed", refresh);
+    };
   }, [api, session?.sessionToken]);
   const topAvatar = topAvatarUrl ?? avatarForSeed(session?.userId ?? session?.sessionToken ?? "guest");
   const mobileFramedShell = isMobile && Boolean(session && session.ageVerified === true);
@@ -1079,7 +1080,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
     </>
   );
 
-  const passwordRecovery = (recoveryOpen ? <PasswordRecovery api={api} token={recoveryToken} onClose={() => { setRecoveryOpen(false); setRecoveryToken(""); }} onComplete={() => { onLogout(); setRecoveryOpen(false); setRecoveryToken(""); setAuthView("login"); setAuthInfo("Password updated. Sign in with your new password."); }} /> : null);
+  const passwordRecovery = (recoveryOpen ? <PasswordRecovery key={recoveryToken} api={api} token={recoveryToken} onClose={() => { setRecoveryOpen(false); setRecoveryToken(""); }} onComplete={() => { onLogout(); setRecoveryOpen(false); setRecoveryToken(""); setAuthView("login"); setAuthInfo("Password updated. Sign in with your new password."); }} /> : null);
   const authentication = (
     <section className="rd-card rd-auth-hero" aria-label="Authentication">
       <div className="rd-tabs" role="tablist" aria-label="Authentication tabs">
@@ -1136,10 +1137,10 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
           </div>
         ) : null}
 
-        {authInfo ? <div style={{ color: "#ff7a88", marginBottom: 12 }}>{authInfo}</div> : null}
+        {authInfo ? <div className="rd-error" role="status" style={{ marginBottom: 12 }}>{authInfo}</div> : null}
         {pendingVerificationEmail !== null ? (
           <div style={{ color: "var(--muted)", marginBottom: 12 }}>
-            Check the email or phone associated with your account. Contact support if your code does not arrive.
+            Check your email for the verification code. Contact support if your code does not arrive.
           </div>
         ) : null}
 
@@ -1424,6 +1425,12 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
                   ) : null}
                   {profileSetupChecking ? (
                     <div style={{ color: "var(--muted)", marginBottom: 12 }}>Checking profile status...</div>
+                  ) : profileStatus === "failed" ? (
+                    <button type="button" className="rd-btn" onClick={() => {
+                      if (profileSetupToken) setProfileSetup({ token: profileSetupToken, status: "checking" });
+                      setLastError(null);
+                      setProfileCheckAttempt(attempt => attempt + 1);
+                    }}>Retry profile check</button>
                   ) : (
                     <>
                       <div style={{ color: "var(--muted)", marginBottom: 12 }}>
@@ -1517,7 +1524,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
               </section>
             ) : (
             <Suspense fallback={<section className="rd-card"><div className="rd-card-body">Loading screen...</div></section>}>
-              <LiveContext.Provider value={liveState}><Router
+              <LiveContext.Provider value={liveState}><Router key={session.sessionToken}
                 api={api}
                 session={session}
                 setSession={setSession}
@@ -1550,7 +1557,7 @@ export function App({ publicAuthTarget }: { publicAuthTarget?: HTMLElement | nul
             onClick={() => setTabAndRoute("discover", discoverScreen)}>
             <Icon name="explore" active={activeTab === "discover"} />
           </button>
-          <button type="button" className="rd-btn rd-app-tool" aria-label="Inbox overlay" title="Inbox"
+          <button type="button" className="rd-btn rd-app-tool" aria-label="Instant Chat" title="Instant Chat"
             aria-current={activeTab === "threads" ? "page" : undefined}
             onClick={() => activeTab === "threads" && isMobile ? setTabAndRoute("discover", "map") : setTabAndRoute("threads")}>
             <Icon name="message" active={activeTab === "threads"} />

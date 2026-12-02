@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 
-import type { ChatMessage, ChatPersistenceState } from "../services/chatService";
+import type { ChatMessage, ChatPersistenceChange, ChatPersistenceState } from "../services/chatService";
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -37,7 +37,8 @@ function parseMessage(row: Record<string, unknown>): ChatMessage | null {
   const readAtRaw = row.read_at_ms;
   const expiresAtRaw = row.expires_at_ms;
 
-  if (!messageId || !threadId || !fromKey || !toKey || !text || !Number.isFinite(createdAtMs)) return null;
+  const media = parseMedia(row.media_json);
+  if (!messageId || !threadId || !fromKey || !toKey || (!text && !media) || !Number.isFinite(createdAtMs)) return null;
   if (chatKind !== "cruise" && chatKind !== "date") return null;
 
   const deliveredAtMs = deliveredAtRaw === null || deliveredAtRaw === undefined ? undefined : asNumber(deliveredAtRaw);
@@ -51,7 +52,7 @@ function parseMessage(row: Record<string, unknown>): ChatMessage | null {
     fromKey,
     toKey,
     text,
-    media: parseMedia(row.media_json),
+    media,
     createdAtMs,
     deliveredAtMs: Number.isFinite(deliveredAtMs) ? deliveredAtMs : undefined,
     readAtMs: Number.isFinite(readAtMs) ? readAtMs : undefined,
@@ -61,10 +62,18 @@ function parseMessage(row: Record<string, unknown>): ChatMessage | null {
 
 export type ChatStateRepository = Readonly<{
   loadState(): Promise<ChatPersistenceState>;
-  saveState(state: ChatPersistenceState): Promise<void>;
+  saveChange(change: ChatPersistenceChange): Promise<void>;
 }>;
 
 export function createPostgresChatStateRepository(pool: Pool): ChatStateRepository {
+  // The server serializes calls. Keep failed changes for the next flush.
+  const messages = new Map<string, ChatMessage | null>();
+  const cursors = new Map<string, number | null>();
+  const permanentSqlStates = new Set(["22001", "22003", "22007", "22P02", "23502", "23505", "23514"]);
+  const isPermanentRecordError = (error: unknown): boolean => {
+    const code = typeof error === "object" && error !== null && "code" in error ? (error as { code?: unknown }).code : undefined;
+    return typeof code === "string" && permanentSqlStates.has(code);
+  };
   return {
     async loadState(): Promise<ChatPersistenceState> {
       const [messagesRes, cursorsRes] = await Promise.all([
@@ -73,7 +82,7 @@ export function createPostgresChatStateRepository(pool: Pool): ChatStateReposito
                   created_at_ms, delivered_at_ms, read_at_ms, expires_at_ms
            FROM chat_messages`
         ),
-        pool.query("SELECT thread_user_key, read_at_ms FROM chat_read_cursors")
+        pool.query("SELECT thread_user_key, read_at_ms, receipt_at_ms FROM chat_read_cursors")
       ]);
 
       const grouped = new Map<string, ChatMessage[]>();
@@ -95,58 +104,105 @@ export function createPostgresChatStateRepository(pool: Pool): ChatStateReposito
           const key = asString((row as Record<string, unknown>).thread_user_key);
           const readAtMs = asNumber((row as Record<string, unknown>).read_at_ms);
           if (!key || !Number.isFinite(readAtMs)) return null;
-          return { threadUserKey: key, readAtMs };
+          const receiptAtMs = asNumber((row as Record<string, unknown>).receipt_at_ms);
+          return { threadUserKey: key, readAtMs, ...(Number.isFinite(receiptAtMs) ? { receiptAtMs } : {}) };
         })
         .filter((v): v is { threadUserKey: string; readAtMs: number } => v !== null);
 
       return { threads, readCursors };
     },
 
-    async saveState(state: ChatPersistenceState): Promise<void> {
+    async saveChange(change: ChatPersistenceChange): Promise<void> {
+      for (const msg of change.messages ?? []) messages.set(msg.messageId, msg);
+      for (const id of change.deletedMessageIds ?? []) messages.set(id, null);
+      if (change.cursor) cursors.set(change.cursor.threadUserKey, change.cursor.readAtMs);
+      for (const key of change.deletedCursorKeys ?? []) cursors.set(key, null);
+      if (!messages.size && !cursors.size) return;
+
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        await client.query("DELETE FROM chat_messages");
-        await client.query("DELETE FROM chat_read_cursors");
-
-        for (const thread of state.threads) {
-          for (const msg of thread.messages) {
-            await client.query(
-              `INSERT INTO chat_messages (
-                message_id, thread_id, chat_kind, from_key, to_key, text, media_json,
-                created_at_ms, delivered_at_ms, read_at_ms, expires_at_ms
-              ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7::jsonb,
-                $8, $9, $10, $11
-              )`,
-              [
-                msg.messageId,
-                thread.threadId,
-                msg.chatKind,
-                msg.fromKey,
-                msg.toKey,
-                msg.text,
-                msg.media ? JSON.stringify(msg.media) : null,
-                msg.createdAtMs,
-                msg.deliveredAtMs ?? null,
-                msg.readAtMs ?? null,
-                msg.expiresAtMs ?? null
-              ]
-            );
+        let permanentError: unknown;
+        let savepoint = 0;
+        for (const [id, msg] of messages) {
+          const point = `chat_message_${savepoint++}`;
+          await client.query(`SAVEPOINT ${point}`);
+          try {
+            if (!msg) {
+              await client.query("DELETE FROM chat_messages WHERE message_id = $1", [id]);
+            } else {
+              await client.query(
+                `INSERT INTO chat_messages (
+                  message_id, thread_id, chat_kind, from_key, to_key, text, media_json,
+                  created_at_ms, delivered_at_ms, read_at_ms, expires_at_ms
+                ) VALUES (
+                  $1, $2, $3, $4, $5, $6, $7::jsonb,
+                  $8, $9, $10, $11
+                ) ON CONFLICT (message_id) DO NOTHING`,
+                [
+                  msg.messageId,
+                  msg.chatId,
+                  msg.chatKind,
+                  msg.fromKey,
+                  msg.toKey,
+                  msg.text,
+                  msg.media ? JSON.stringify(msg.media) : null,
+                  msg.createdAtMs,
+                  msg.deliveredAtMs ?? null,
+                  msg.readAtMs ?? null,
+                  msg.expiresAtMs ?? null
+                ]
+              );
+            }
+            await client.query(`RELEASE SAVEPOINT ${point}`);
+          } catch (error) {
+            if (!isPermanentRecordError(error)) throw error;
+            await client.query(`ROLLBACK TO SAVEPOINT ${point}`);
+            await client.query(`RELEASE SAVEPOINT ${point}`);
+            messages.delete(id);
+            permanentError ??= error;
           }
         }
-
-        for (const cursor of state.readCursors) {
-          await client.query(
-            "INSERT INTO chat_read_cursors (thread_user_key, read_at_ms) VALUES ($1, $2)",
-            [cursor.threadUserKey, cursor.readAtMs]
-          );
+        for (const [key, readAtMs] of cursors) {
+          const point = `chat_cursor_${savepoint++}`;
+          await client.query(`SAVEPOINT ${point}`);
+          try {
+            if (readAtMs === null) {
+              await client.query("DELETE FROM chat_read_cursors WHERE thread_user_key = $1", [key]);
+            } else {
+              await client.query(
+                `INSERT INTO chat_read_cursors (thread_user_key, read_at_ms, receipt_at_ms) VALUES ($1, $2, $3)
+                 ON CONFLICT (thread_user_key) DO UPDATE
+                 SET read_at_ms = GREATEST(chat_read_cursors.read_at_ms, EXCLUDED.read_at_ms),
+                     receipt_at_ms = CASE WHEN EXCLUDED.read_at_ms > chat_read_cursors.read_at_ms
+                                          THEN EXCLUDED.receipt_at_ms ELSE chat_read_cursors.receipt_at_ms END`,
+                [key, readAtMs, change.cursor?.receiptAtMs ?? null]
+              );
+            }
+            await client.query(`RELEASE SAVEPOINT ${point}`);
+          } catch (error) {
+            if (!isPermanentRecordError(error)) throw error;
+            await client.query(`ROLLBACK TO SAVEPOINT ${point}`);
+            await client.query(`RELEASE SAVEPOINT ${point}`);
+            cursors.delete(key);
+            permanentError ??= error;
+          }
         }
-
         await client.query("COMMIT");
-      } catch (e) {
-        await client.query("ROLLBACK");
-        throw e;
+        messages.clear();
+        cursors.clear();
+        if (permanentError) throw permanentError;
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          // Preserve the write failure as the primary diagnostic. Attach the
+          // rollback failure for logging/inspection without masking the cause.
+          if (error && typeof error === "object") {
+            (error as { rollbackError?: unknown }).rollbackError = rollbackError;
+          }
+        }
+        throw error;
       } finally {
         client.release();
       }

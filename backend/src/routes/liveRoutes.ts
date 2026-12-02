@@ -19,6 +19,7 @@ type Broadcast = {
   ending: boolean;
   created: boolean;
   viewers: Map<string, Admission>;
+  issuedViewers: Set<string>;
 };
 
 export function installLiveRoutes(app: Express, deps: {
@@ -39,7 +40,7 @@ export function installLiveRoutes(app: Express, deps: {
   const enabled = !deps.disabled && process.env.LIVE_BETA_ENABLED === "true" && secureUrl && key && secret;
   if (!enabled || !url || !key || !secret) {
     app.get("/live", (_req, res) => res.set("Cache-Control", "no-store").json({ enabled: false, broadcasts: [] }));
-    return async () => {};
+    return { shutdown: async () => {}, revokeBlockedViewers: async (_a: string, _b: string) => {} };
   }
   const provider = new RoomServiceClient(url.replace(/^ws/, "http"), key, secret, { requestTimeout: 5 });
   const broadcasts = new Map<string, Broadcast>();
@@ -47,12 +48,33 @@ export function installLiveRoutes(app: Express, deps: {
   let ready = false;
   const pendingStops = new Map<string, Promise<void>>();
 
+  function isRoomNotFound(error: unknown): boolean {
+    if (typeof error !== "object" || error === null) return false;
+    const candidate = error as { status?: unknown; statusCode?: unknown; code?: unknown };
+    return candidate.status === 404 || candidate.statusCode === 404 ||
+      candidate.code === "not_found" || candidate.code === "room_not_found";
+  }
+
+  async function deleteRoom(room: string): Promise<void> {
+    try {
+      await provider.deleteRoom(room);
+    } catch (error) {
+      // LiveKit reports an already-removed room as a 404. Cleanup is complete
+      // when the authoritative provider state confirms that outcome.
+      if (!isRoomNotFound(error)) throw error;
+    }
+  }
+
+  function reportSweepFailure(): void {
+    console.error("[Badehaus X] Live sweep failed; retrying.");
+  }
+
   function stop(item: Broadcast) {
     const pending = pendingStops.get(item.id);
     if (pending) return pending;
     item.ending = true;
     item.live = false;
-    const operation = provider.deleteRoom(item.id).then(() => { broadcasts.delete(item.id); }).catch(error => {
+    const operation = deleteRoom(item.id).then(() => { broadcasts.delete(item.id); }).catch(error => {
       item.ending = false;
       item.expiresAt = 0;
       throw error;
@@ -67,11 +89,24 @@ export function installLiveRoutes(app: Express, deps: {
     try {
       const rooms = await provider.listRooms();
       if (!ready) {
-        await Promise.all(rooms.filter(room => room.name.startsWith(prefix)).map(room => provider.deleteRoom(room.name)));
+        // A replacement instance can overlap the old one. Only remove an
+        // abandoned, empty room after its admission grace period; an active
+        // room is authoritative evidence that another instance still serves it.
+        for (const room of rooms.filter(item => item.name.startsWith(prefix))) {
+          try {
+            const participants = await provider.listParticipants(room.name);
+            const createdAt = Number((room as { creationTime?: unknown }).creationTime) * 1000;
+            const oldEnough = !Number.isFinite(createdAt) || Date.now() - createdAt >= connectionGraceMs;
+            if (!participants.length && oldEnough) await deleteRoom(room.name);
+          } catch {
+            // Do not delete a room when its liveness cannot be established.
+            reportSweepFailure();
+          }
+        }
         ready = true;
         return;
       }
-      await Promise.allSettled([...broadcasts.values()].map(async item => {
+      const itemResults = await Promise.allSettled([...broadcasts.values()].map(async item => {
         if (item.ending || !item.created) return;
         if (Date.now() >= item.expiresAt || !deps.eligible(item.hostId, item.sessionToken) || !deps.discoverable(item.hostId)) {
           await stop(item);
@@ -95,14 +130,22 @@ export function installLiveRoutes(app: Express, deps: {
         for (const [id, admission] of item.viewers) {
           if (!connected.has(id) && Date.now() >= admission.holdUntil) item.viewers.delete(id);
         }
-        await Promise.allSettled(people.filter(person => {
+        const removals = await Promise.allSettled(people.filter(person => {
           if (person.identity === item.hostId) return false;
           const admission = item.viewers.get(person.identity);
           return !admission || !deps.eligible(person.identity, admission.sessionToken) || deps.blocked(item.hostId, person.identity);
         }).map(person => provider.removeParticipant(item.id, person.identity)));
+        if (removals.some(result => result.status === "rejected")) {
+          // Keep the room eligible for the next sweep and surface only the
+          // sanitized diagnostic used for provider failures.
+          throw new Error("viewer removal failed");
+        }
       }));
+      if (itemResults.some(result => result.status === "rejected")) reportSweepFailure();
     } catch {
-      // A temporary provider outage is retried on the next sweep.
+      // A temporary provider outage is retried on the next sweep. Keep the
+      // diagnostic independent of room IDs, credentials and provider details.
+      reportSweepFailure();
     } finally { sweeping = false; }
   }
   void sweep();
@@ -156,7 +199,7 @@ export function installLiveRoutes(app: Express, deps: {
     const item: Broadcast = {
       id: prefix + randomUUID(), hostId: user.userId, sessionToken: user.sessionToken,
       expiresAt: now + broadcastLimitMs, pendingUntil: now + connectionGraceMs,
-      live: false, ending: false, created: false, viewers: new Map()
+      live: false, ending: false, created: false, viewers: new Map(), issuedViewers: new Set()
     };
     broadcasts.set(item.id, item);
     try {
@@ -171,12 +214,20 @@ export function installLiveRoutes(app: Express, deps: {
   }));
   app.post("/live/:id/watch", wrap(async (req, res, user) => {
     const item = broadcasts.get(req.params.id);
-    if (!item || !visible(item, user.userId) || item.hostId === user.userId) throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
+    if (!item || !visible(item, user.userId) || !deps.eligible(user.userId, user.sessionToken) || item.hostId === user.userId) throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
     if (!item.viewers.has(user.userId) && item.viewers.size >= viewerLimit) {
       throw new MemberError("LIVE_CAPACITY", "This broadcast is full. Try again shortly.", 429);
     }
-    item.viewers.set(user.userId, { sessionToken: user.sessionToken, holdUntil: Date.now() + connectionGraceMs });
-    return res.json(await credentials(item, user.userId, false));
+    const admission = { sessionToken: user.sessionToken, holdUntil: Date.now() + connectionGraceMs };
+    item.viewers.set(user.userId, admission);
+    const access = await credentials(item, user.userId, false);
+    if (!visible(item, user.userId) || !deps.eligible(user.userId, user.sessionToken) ||
+        item.viewers.get(user.userId) !== admission) {
+      if (item.viewers.get(user.userId) === admission) item.viewers.delete(user.userId);
+      throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
+    }
+    item.issuedViewers.add(user.userId);
+    return res.json(access);
   }));
   app.delete("/live/:id", wrap(async (req, res, user) => {
     const item = broadcasts.get(req.params.id);
@@ -195,8 +246,20 @@ export function installLiveRoutes(app: Express, deps: {
     if (!item || !visible(item, user.userId) || item.hostId === user.userId) throw new MemberError("NOT_FOUND", "Broadcast unavailable.", 404);
     return res.status(201).json({ reportId: await deps.report(user, item.id, item.hostId, text(req.body?.reason, 500, "Report reason")) });
   }));
-  return async () => {
-    clearInterval(timer);
-    await Promise.allSettled([...broadcasts.values()].map(stop));
+  return {
+    async revokeBlockedViewers(a: string, b: string) {
+      await Promise.all([...broadcasts.values()].flatMap(item => {
+        const viewer = item.hostId === a ? b : item.hostId === b ? a : undefined;
+        if (!viewer) return [];
+        item.viewers.delete(viewer);
+        if (!item.issuedViewers.has(viewer)) return [];
+        // A signed credential can outlive admission. Close this room and require a fresh room ID.
+        return [stop(item)];
+      }));
+    },
+    async shutdown() {
+      clearInterval(timer);
+      await Promise.allSettled([...broadcasts.values()].map(stop));
+    }
   };
 }

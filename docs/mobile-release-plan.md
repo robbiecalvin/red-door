@@ -202,6 +202,23 @@ an iOS archive. Configure staging/production HTTPS API and WSS before building a
 package dist into the app, rather than loading an arbitrary remote website. Native
 apps still require the hosted backend and private media infrastructure.
 
+For a Google Play package, the native project must consume the Play-edition output,
+never the default web output. Build and sync it explicitly with the Play flags and
+set that package's Capacitor `webDir` to `dist-google-play`:
+
+```
+DUALMODE_EDITION=google-play \
+DUALMODE_API_BASE_PATH=https://<play-api> \
+DUALMODE_WS_URL=wss://<play-api>/ws \
+npm run build
+# in the Play Capacitor config: webDir: 'dist-google-play'
+npx cap sync android
+```
+
+Keep the ordinary web/native configuration on `dist` for non-Play builds. Verify
+the generated asset manifest before signing; this runbook does not claim a native
+package or store artifact has been built.
+
 Implement/test safe areas, keyboard/composer resize, Android back stack, session
 expiry/logout, loading/offline/retry UX and universal/app links with verified domain
 association. Store credentials in platform secure storage, not a long-lived plaintext

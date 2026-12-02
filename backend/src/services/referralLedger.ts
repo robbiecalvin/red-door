@@ -23,6 +23,7 @@ export function creditStatus(credit: ReferralCredit) {
   if (credit.payout) return "paid";
   if (credit.refundedCents >= credit.grossCents) return "reversed";
   if (credit.refundedCents > 0) return "refund-review";
+  if (credit.chargeback?.outcome === "lost") return "reversed";
   return credit.approved ? "earned" : "pending";
 }
 
@@ -143,7 +144,7 @@ export function createReferralLedger(repository: CommunityRepository) {
       }
       return update(ledger => {
         const credit = ledger.credits.find(row => row.live && row.invoiceId === invoiceId);
-        if (!credit?.payout || credit.chargeback || ledger.credits.some(row => row.chargeback?.disputeId === disputeId)) {
+        if (!credit || credit.chargeback || ledger.credits.some(row => row.chargeback?.disputeId === disputeId)) {
           throw new MemberError("INVALID_STATE", "This dispute cannot be recorded against the commission.", 409);
         }
         credit.chargeback = { disputeId, outcome, actorId, atMs: Date.now() };

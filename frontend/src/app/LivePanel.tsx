@@ -8,7 +8,7 @@ type Ticket = { id: string; url: string; token: string; expiresAt: number };
 type Connection = { id: string; host: boolean; room: Room };
 
 export function LivePanel({ api, session }: { api: Api; session: Session }) {
-  const { enabled, broadcasts } = useContext(LiveContext);
+  const { enabled, broadcasts, error: liveError } = useContext(LiveContext);
   const current = useRef<Connection | null>(null);
   const mounted = useRef(false);
   const video = useRef<HTMLVideoElement>(null);
@@ -139,7 +139,7 @@ export function LivePanel({ api, session }: { api: Api; session: Session }) {
             .then(() => setNotice("Broadcast ended.")).catch(cause => setError(cause.message || "Couldn’t end the broadcast."));
         }}>End as admin</button> : null}
       </li>)}</ul> : <p>No broadcasts right now.</p>}
-    </> : <p>Coming soon</p>}
+    </> : <>{liveError ? <p role="alert" className="rd-error">{liveError}</p> : <p>Coming soon</p>}</>}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert" className="rd-error">{error}</p> : null}
   </section>;

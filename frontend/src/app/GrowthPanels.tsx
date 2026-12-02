@@ -1,14 +1,22 @@
 import type { PayoutContact } from "../../../shared/payoutContact";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { MARKETING_CONSENT_LABEL } from "../../../shared/marketing";
 import type { apiClient, Session } from "./api";
 
 type Props = { api: ReturnType<typeof apiClient>; session: Session };
-type Credit = { payoutContact?: PayoutContact; ownerEmail?: string; invoiceId: string; live: boolean; grossCents: number; refundedCents: number; status: string; chargeback?: { disputeId: string; outcome: "won" | "lost"; applied?: { reference: string } }; payout?: { reference: string } };
+export type Credit = { payoutContact?: PayoutContact; ownerEmail?: string; invoiceId: string; live: boolean; grossCents: number; refundedCents: number; status: string; chargeback?: { disputeId: string; outcome: "won" | "lost"; applied?: { reference: string } }; payout?: { reference: string } };
 type Campaign = { id: string; subject: string; segment: string; atMs: number; status: string; accepted: number; failed: number; unconfirmed: number };
-type PayoutGroup = { id: string; name: string; contact?: PayoutContact; invoiceIds: string[]; adjustmentCents: number; netCents: number };
+export type PayoutGroup = { id: string; name: string; contact?: PayoutContact; invoiceIds: string[]; adjustmentCents: number; netCents: number };
 type Growth = { payoutWindow?: { closedAtMs: number; nextAtMs: number }; payouts?: PayoutGroup[]; referrals: number; verifiedReferrals: number; marketingSubscribers: number; marketingSendingEnabled: boolean; commissionCents: number; credits: Credit[]; campaigns: Campaign[] };
 const cad = (cents: number) => new Intl.NumberFormat("en-CA", { style: "currency", currency: "CAD" }).format(cents / 100);
+export function samePayoutGroup(left: PayoutGroup, right: PayoutGroup): boolean {
+  return left.id === right.id && left.netCents === right.netCents && left.adjustmentCents === right.adjustmentCents &&
+    left.invoiceIds.length === right.invoiceIds.length && left.invoiceIds.every((invoiceId, index) => invoiceId === right.invoiceIds[index]);
+}
+export function growthTotalCents(credits: readonly Credit[], status: string, commissionCents: number): number {
+  return credits.filter(row => row.live && (status === "paid" ? Boolean(row.payout) : row.status === status))
+    .reduce((sum, row) => sum + (status === "paid" && row.chargeback?.applied ? 0 : commissionCents), 0);
+}
 
 export function MarketingPreferences({ api, session }: Props) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -52,12 +60,20 @@ export function GrowthDashboard({ api, session }: Props) {
   const [sendAt, setSendAt] = useState("");
   const [payout, setPayout] = useState<{ group: PayoutGroup; reference: string } | null>(null);
   const [dispute, setDispute] = useState<{ invoiceId: string; disputeId: string; outcome: string } | null>(null);
+  const campaignRevision = useRef(0);
   const token = session.sessionToken;
   async function run(action?: () => Promise<unknown>, success?: string) {
     setBusy(true); setNotice(""); setError("");
     try {
       await action?.();
-      setData(await api.memberRequest<Growth>(token, "/admin/growth"));
+      const refreshed = await api.memberRequest<Growth>(token, "/admin/growth");
+      setData(refreshed);
+      setPayout(current => {
+        if (!current) return null;
+        const latest = refreshed.payouts?.find(group => group.id === current.group.id);
+        if (!latest || !samePayoutGroup(current.group, latest)) return null;
+        return { ...current, group: latest };
+      });
       if (success) setNotice(success);
     } catch (cause) { setError((cause as { message?: string }).message ?? "Growth reporting is unavailable."); }
     finally { setBusy(false); }
@@ -65,7 +81,7 @@ export function GrowthDashboard({ api, session }: Props) {
   useEffect(() => { if (session.role === "admin") void run(); }, [api, token, session.role]);
   if (session.role !== "admin") return null;
   const live = data?.credits.filter(row => row.live) ?? [];
-  const total = (status: string) => cad(live.filter(row => status === "paid" ? Boolean(row.payout) : row.status === status).length * (data?.commissionCents ?? 500));
+  const total = (status: string) => cad(growthTotalCents(live, status, data?.commissionCents ?? 500));
 
   return <section className="rd-card rd-settings-body">
     <h2>Growth dashboard</h2>
@@ -130,9 +146,13 @@ export function GrowthDashboard({ api, session }: Props) {
       <p>Prepare the Tuesday morning edition. Add confirmed releases to the draft before approval.</p>
       <label><input type="checkbox" checked={includeSignups} onChange={event => setIncludeSignups(event.target.checked)} /> Include aggregate registrations</label>
       <button type="button" className="rd-btn" disabled={busy} onClick={() => void run(async () => {
+        const revision = campaignRevision.current;
         const draft = await api.memberRequest<{ subject: string; body: string }>(token,
           `/admin/growth/newsletter-draft?includeSignups=${includeSignups}`);
-        setSubject(draft.subject); setBody(draft.body); setSegment("all"); setNewsletter(true); setApproved(false);
+        if (campaignRevision.current === revision) {
+          campaignRevision.current++;
+          setSubject(draft.subject); setBody(draft.body); setSegment("all"); setNewsletter(true); setApproved(false);
+        }
       }, "Weekly draft generated.")}>Generate weekly draft</button>
       {!data.marketingSendingEnabled && newsletter ? <label className="rd-field"><span>Draft message</span>
         <textarea className="rd-input" maxLength={4000} value={body} onChange={event => setBody(event.target.value)} />
@@ -141,17 +161,20 @@ export function GrowthDashboard({ api, session }: Props) {
       {data.marketingSendingEnabled ? <form onSubmit={event => {
         event.preventDefault();
         if (newsletter && !approved) return;
+        const revision = campaignRevision.current;
         void run(async () => {
           await api.memberRequest(token, "/admin/growth/campaign", { subject, body, segment, atMs: new Date(sendAt).getTime() });
-          setSubject(""); setBody(""); setSendAt(""); setNewsletter(false); setApproved(false);
+          if (campaignRevision.current === revision) {
+            setSubject(""); setBody(""); setSendAt(""); setNewsletter(false); setApproved(false);
+          }
         }, "Campaign scheduled.");
       }}>
-        <label className="rd-field"><span>Subject</span><input className="rd-input" maxLength={120} value={subject} onChange={e => { setSubject(e.target.value); setApproved(false); }} required /></label>
-        <label className="rd-field"><span>Message</span><textarea className="rd-input" maxLength={4000} value={body} onChange={e => { setBody(e.target.value); setApproved(false); }} required /></label>
-        <label className="rd-field"><span>Opted-in audience</span><select className="rd-input" value={segment} onChange={e => { setSegment(e.target.value); setApproved(false); }}><option value="all">All subscribers</option><option value="plus">{session.freePlus === false ? "Plus members" : "Members with a paid-plan entitlement"}</option><option value="free">Free members</option><option value="priority">Priority members</option></select></label>
-        <label className="rd-field"><span>Send time in your device timezone</span><input className="rd-input" type="datetime-local" value={sendAt} onChange={e => { setSendAt(e.target.value); setApproved(false); }} required /></label>
+        <label className="rd-field"><span>Subject</span><input className="rd-input" maxLength={120} value={subject} onChange={e => { campaignRevision.current++; setSubject(e.target.value); setApproved(false); }} required /></label>
+        <label className="rd-field"><span>Message</span><textarea className="rd-input" maxLength={4000} value={body} onChange={e => { campaignRevision.current++; setBody(e.target.value); setApproved(false); }} required /></label>
+        <label className="rd-field"><span>Opted-in audience</span><select className="rd-input" value={segment} onChange={e => { campaignRevision.current++; setSegment(e.target.value); setApproved(false); }}><option value="all">All subscribers</option><option value="plus">{session.freePlus === false ? "Plus members" : "Members with a paid-plan entitlement"}</option><option value="free">Free members</option><option value="priority">Priority members</option></select></label>
+        <label className="rd-field"><span>Send time in your device timezone</span><input className="rd-input" type="datetime-local" value={sendAt} onChange={e => { campaignRevision.current++; setSendAt(e.target.value); setApproved(false); }} required /></label>
         {newsletter ? <label className="rd-field"><span><input type="checkbox" checked={approved} required
-          onChange={event => setApproved(event.target.checked)} /> I’ve reviewed the draft, audience, and send time.</span></label> : null}
+          onChange={event => { campaignRevision.current++; setApproved(event.target.checked); }} /> I’ve reviewed the draft, audience, and send time.</span></label> : null}
         <button className="rd-btn" disabled={busy || (newsletter && !approved)}>Schedule campaign</button>
       </form> : <p>Campaign sending is disabled.</p>}
       {data.campaigns.map(row => <div key={row.id} className="rd-row">

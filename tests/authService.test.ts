@@ -122,7 +122,7 @@ describe("authService", () => {
       message: "Email verification required before login.",
       context: { email: "user@example.com", phoneE164: "+15555551234" }
     });
-    expect(sent.length).toBeGreaterThanOrEqual(1);
+    expect(sent).toHaveLength(1);
   });
 
   it("Given an issued code When verifyEmail is called with a valid code Then it verifies and returns JWT + session", () => {
@@ -787,6 +787,15 @@ describe("authService", () => {
     expect(res.error.code).toBe("INVALID_SESSION");
   });
 
+  it("reports ban status only after verifying the account password", () => {
+    const auth = createAuthService({ jwtSecret: "fixture", initialState: { users: [], sessions: [] } });
+    const account = auth.adminCreateUser("banned-fixture@example.com", "Fixture-pass123!", null, "registered", "free", "user");
+    if (!account.ok) throw new Error("Expected fixture account");
+    expect(auth.banUser(account.value.id, "fixture").ok).toBe(true);
+    expect(auth.login(account.value.email, "wrong-password")).toMatchObject({ ok: false, error: { code: "UNAUTHORIZED_ACTION" } });
+    expect(auth.login(account.value.email, "Fixture-pass123!")).toMatchObject({ ok: false, error: { code: "USER_BANNED" } });
+  });
+
   it("Given a banned user in initial state When getSession is called Then USER_BANNED is returned", () => {
     const svc = createAuthService({
       jwtSecret: "test_secret",
@@ -912,6 +921,7 @@ describe("authService", () => {
     expect(login.ok).toBe(true);
     if (!login.ok) throw new Error("unreachable");
     expect(login.value.user.email).toBe("autoverify@example.com");
+    expect(svc.snapshotState().users.find(user => user.email === "autoverify@example.com")?.emailVerified).toBe(true);
   });
 
   it("Given a configured admin email with a stored non-admin role When login is called Then requires fresh email verification", () => {
@@ -956,6 +966,32 @@ describe("authService", () => {
     const verified = svc.verifyEmail("promote@example.com", "123456");
     if (!verified.ok) throw new Error(verified.error.message);
     expect(verified.value.session.role).toBe("admin");
+  });
+
+  it("Given a session issued before administrator promotion When verification succeeds Then the old session is revoked", () => {
+    const service = createAuthService({
+      jwtSecret: "test_secret",
+      initialState: { users: [], sessions: [] },
+      adminEmails: ["promote-session@example.com"],
+      verificationCodeGenerator: () => "123456",
+      onVerificationCodeIssued: () => undefined
+    });
+    const registered = service.register("promote-session@example.com", "StrongPass1!", "+15555551234");
+    expect(registered.ok).toBe(true);
+    const snapshot = service.snapshotState();
+    const user = snapshot.users[0];
+    service.replaceState({
+      users: snapshot.users,
+      sessions: [{
+        sessionToken: "pre-promotion-session", userType: "registered", tier: "free", role: "user", mode: "cruise",
+        userId: user.id, ageVerified: false, hybridOptIn: false, expiresAtMs: Date.now() + 60_000
+      }]
+    });
+    const verified = service.verifyEmail("promote-session@example.com", "123456");
+    expect(verified.ok).toBe(true);
+    if (!verified.ok) throw new Error("unreachable");
+    expect(verified.value.session.role).toBe("admin");
+    expect(service.getSession("pre-promotion-session")).toMatchObject({ ok: false, error: { code: "INVALID_SESSION" } });
   });
 
   it("Given a persisted user store with malformed user entries When service loads Then malformed entries are ignored", () => {
@@ -1012,4 +1048,39 @@ describe("authService", () => {
     if (badLogin.ok) throw new Error("unreachable");
     expect(badLogin.error.code).toBe("UNAUTHORIZED_ACTION");
   });
+});
+
+it("uses reconciled verification attempt state and expires its fifteen-minute window", () => {
+  let now = 1_800_000_000_000;
+  const auth = createAuthService({ jwtSecret: "verification-fixture", nowMs: () => now,
+    initialState: { users: [], sessions: [] }, emailOnlyVerification: true,
+    verificationCodeGenerator: () => "123456", onVerificationCodeIssued: () => undefined });
+  const email = "reconcile@example.invalid";
+  expect(auth.register(email, "Strong-Test123!", "").ok).toBe(true);
+  expect(auth.verifyEmail(email, "000000")).toMatchObject({ error: { code: "INVALID_VERIFICATION_CODE" } });
+  const before = auth.snapshotState().users[0];
+  auth.replaceState({ users: [{ ...before, verificationAttemptCount: 5 }], sessions: [] });
+  expect(auth.verifyEmail(email, "123456")).toMatchObject({ error: { code: "RATE_LIMITED" } });
+  expect(auth.snapshotState().users[0].verificationAttemptCount).toBe(5);
+  now += 900_001;
+  expect(auth.resendVerificationCode(email).ok).toBe(true);
+  expect(auth.verifyEmail(email, "000000")).toMatchObject({ error: { code: "INVALID_VERIFICATION_CODE" } });
+  expect(auth.snapshotState().users[0]).toMatchObject({ verificationAttemptCount: 1, verificationAttemptStartedAtMs: now });
+});
+
+it("prunes expired sessions without token reuse and publishes only one changed snapshot", () => {
+  let now = 1000;
+  const onStateChanged = jest.fn();
+  const auth = createAuthService({ jwtSecret: "fixture", nowMs: () => now, guestSessionLifetimeMinutes: 1,
+    initialState: { users: [], sessions: [] }, onStateChanged });
+  const expired = auth.createGuestSession();
+  now += 30_000;
+  const active = auth.createGuestSession();
+  if (!expired.ok || !active.ok) throw new Error("Expected fixture sessions.");
+  now += 30_000;
+  onStateChanged.mockClear();
+  auth.pruneExpiredSessions();
+  auth.pruneExpiredSessions();
+  expect(onStateChanged).toHaveBeenCalledTimes(1);
+  expect(auth.snapshotState().sessions).toEqual([active.value.session]);
 });

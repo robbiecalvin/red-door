@@ -1,3 +1,4 @@
+import { approximateCoordinate, parseLocationMessage } from "../../../../shared/locationPrivacy";
 import { ApprovedPhotoPicker } from "../../app/ApprovedPhotoPicker";
 import { ReportProfileMediaButton } from "../../app/MemberPanels";
 import type { apiClient, Session } from "../../app/api";
@@ -25,12 +26,8 @@ function formatTime(ms: number): string {
 }
 
 function parseLocationPayload(text: string): { lat: number; lng: number; link: string } | null {
-  if (!text.startsWith("LOCATION|")) return null;
-  const [, latRaw, lngRaw] = text.split("|");
-  const lat = Number(latRaw);
-  const lng = Number(lngRaw);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-  return { lat, lng, link: `https://maps.google.com/?q=${lat},${lng}` };
+  const point = parseLocationMessage(text);
+  return point ? { ...point, link: `https://maps.google.com/?q=${point.lat},${point.lng}` } : null;
 }
 
 function displayMessageText(text: string): string {
@@ -58,10 +55,6 @@ function fallbackAuthorLabel(actorKey: string): string {
   if (trimmed.startsWith("user:")) {
     const id = trimmed.slice("user:".length).trim();
     return id ? `User ${id.slice(0, 8)}` : "User";
-  }
-  if (trimmed.startsWith("session:")) {
-    const id = trimmed.slice("session:".length).trim();
-    return "Anon";
   }
   if (trimmed.startsWith("spot:")) {
     return "Spot";
@@ -114,12 +107,23 @@ export function ChatWindow({
   const [lastError, setLastError] = useState<string | null>(null);
   const [sending, setSending] = useState<boolean>(false);
   const [mediaUrlsByKey, setMediaUrlsByKey] = useState<Record<string, string>>({});
+  const mediaUrlsByKeyRef = useRef(mediaUrlsByKey);
+  mediaUrlsByKeyRef.current = mediaUrlsByKey;
   const [recording, setRecording] = useState<boolean>(false);
   const [videoRecording, setVideoRecording] = useState<boolean>(false);
   const [actionsOpen, setActionsOpen] = useState<boolean>(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const recorderFailedRef = useRef(false);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const captureRevision = useRef(0);
+  const capturePending = useRef(false);
+  const [photoPreview, setPhotoPreview] = useState<{ file: File; url: string } | null>(null);
+  useEffect(() => () => {
+    if (photoPreview) URL.revokeObjectURL(photoPreview.url);
+  }, [photoPreview]);
   const recordChunksRef = useRef<Blob[]>([]);
   const videoRecorderRef = useRef<MediaRecorder | null>(null);
+  const videoRecorderFailedRef = useRef(false);
   const videoChunksRef = useRef<Blob[]>([]);
   const videoStreamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -149,8 +153,15 @@ export function ChatWindow({
   const reviewToken = reviewedPhotos?.session.sessionToken;
   const reviewedBlobUrls = useRef(new Map<string, string>());
   useEffect(() => () => {
+    const revokedKeys = Array.from(reviewedBlobUrls.current.keys());
     for (const url of reviewedBlobUrls.current.values()) URL.revokeObjectURL(url);
     reviewedBlobUrls.current.clear();
+    if (revokedKeys.length) {
+      const next = { ...mediaUrlsByKeyRef.current };
+      for (const key of revokedKeys) delete next[key];
+      mediaUrlsByKeyRef.current = next;
+      setMediaUrlsByKey(next);
+    }
   }, [reviewToken, peerKey]);
   useEffect(() => {
     if (!reviewToken) return;
@@ -174,10 +185,10 @@ export function ChatWindow({
     async function loadMissingMediaUrls(): Promise<void> {
       for (const key of mediaObjectKeys) {
         if (cancelled) return;
-        if (mediaUrlsByKey[key]) continue;
+        if (mediaUrlsByKeyRef.current[key]) continue;
         try {
           let url = await client.getMediaUrl(key);
-          if (reviewToken && key.startsWith("review-photo:")) {
+          if (reviewToken && (key.startsWith("review-photo:") || key.startsWith("review-chat-"))) {
             const response = await fetch(url, { headers: { "x-session-token": reviewToken }, cache: "no-store" });
             if (!response.ok) continue;
             const blob = await response.blob();
@@ -196,27 +207,46 @@ export function ChatWindow({
     return () => {
       cancelled = true;
     };
-  }, [client, mediaObjectKeys, mediaUrlsByKey, reviewToken]);
+  }, [client, mediaObjectKeys, reviewToken]);
 
   const [replyQuote,setReplyQuote]=useState(()=>peekReply(peerKey));
-  useEffect(()=>{clearReply(peerKey);const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey)setReplyQuote(detail.quote);};window.addEventListener("rd:compose-reply",reply);return()=>window.removeEventListener("rd:compose-reply",reply);},[peerKey]);
+  useEffect(()=>{
+    const queued = peekReply(peerKey);
+    clearReply(peerKey);
+    setReplyQuote(queued);
+    const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey){setReplyQuote(detail.quote);clearReply(peerKey);}};
+    window.addEventListener("rd:compose-reply",reply);
+    return()=>window.removeEventListener("rd:compose-reply",reply);
+  },[peerKey]);
   const [reviewedPhotoOpen, setReviewedPhotoOpen] = useState(false);
-  const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment} | null>(null);
+  const [reviewedClipOpen, setReviewedClipOpen] = useState(false);
+  const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment; chatKind: ChatKind; peerKey: string; sessionKey: string} | null>(null);
+  const conversationScope = `${currentUserKey}|${chatKind}|${peerKey}`;
+  const conversationScopeRef = useRef(conversationScope);
+  conversationScopeRef.current = conversationScope;
+  useEffect(() => {
+    setFailedMessage(null);
+    setLastError(null);
+    setReplyQuote(peekReply(peerKey));
+  }, [chatKind, peerKey]);
   async function onSend(media?: ChatMediaAttachment, retryText?: string): Promise<void> {
     const draftText=draft.trim();
+    const isRetry = retryText !== undefined;
     const text = retryText ?? (replyQuote && (draftText || media) ? `Reply to “${replyQuote}”\n\n${draftText}` : draftText);
     if (text.length === 0 && !media) return;
     setSending(true);
     setLastError(null);
     try {
       await client.sendMessage(chatKind, peerKey, text, media);
-      setDraft(current => current.trim() === draftText ? "" : current);
-      setReplyQuote("");
-      setFailedMessage(null);
+      if (conversationScopeRef.current === conversationScope && !isRetry) {
+        setDraft(current => current.trim() === draftText ? "" : current);
+        setReplyQuote("");
+      }
+      if (conversationScopeRef.current === conversationScope) setFailedMessage(null);
     } catch (e) {
       const err = e as ServiceError;
-      setFailedMessage({text,media});
-      setLastError(typeof err?.message === "string" ? err.message : "Message rejected.");
+      if (conversationScopeRef.current === conversationScope) setFailedMessage({text, media, chatKind, peerKey, sessionKey: currentUserKey});
+      if (conversationScopeRef.current === conversationScope) setLastError(typeof err?.message === "string" ? err.message : "Message rejected.");
     } finally {
       setSending(false);
     }
@@ -266,68 +296,56 @@ export function ChatWindow({
       setLastError("Microphone is not available in this browser.");
       return;
     }
+    if (capturePending.current) return;
+    capturePending.current = true;
+    const revision = captureRevision.current;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (revision !== captureRevision.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       const recorder = new MediaRecorder(stream);
+      voiceStreamRef.current = stream;
       recordChunksRef.current = [];
+      recorderFailedRef.current = false;
       recorderRef.current = recorder;
       recorder.ondataavailable = (evt: BlobEvent) => {
         if (evt.data.size > 0) recordChunksRef.current.push(evt.data);
       };
+      recorder.onerror = () => {
+        recorderFailedRef.current = true;
+        if (revision === captureRevision.current) setLastError("Voice recording failed. Nothing was sent.");
+      };
       recorder.onstop = () => {
         const blob = new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" });
         const file = new File([blob], `voice-${Date.now()}.webm`, { type: recorder.mimeType || "audio/webm" });
-        void sendSelectedFile(file);
-        for (const track of stream.getTracks()) track.stop();
+        if (!recorderFailedRef.current && revision === captureRevision.current && blob.size) void sendSelectedFile(file);
+        for (const track of voiceStreamRef.current?.getTracks() ?? []) track.stop();
+        voiceStreamRef.current = null;
         recorderRef.current = null;
+        recorderFailedRef.current = false;
         setRecording(false);
       };
       recorder.start();
       setRecording(true);
     } catch (e) {
+      for (const track of stream?.getTracks() ?? []) track.stop();
+      if (revision !== captureRevision.current) return;
       const err = e as ServiceError;
       setLastError(typeof err?.message === "string" ? err.message : "Unable to record voice.");
       setRecording(false);
+    } finally {
+      if (revision === captureRevision.current) capturePending.current = false;
     }
   }
 
-  async function capturePhoto(): Promise<void> {
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-      photoInputRef.current?.click();
-      return;
-    }
-    setSending(true);
-    setLastError(null);
-    let stream: MediaStream | null = null;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-      const video = document.createElement("video");
-      video.srcObject = stream;
-      video.muted = true;
-      video.playsInline = true;
-      await video.play();
-      const width = Math.max(320, video.videoWidth || 720);
-      const height = Math.max(320, video.videoHeight || 960);
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Unable to access camera frame.");
-      ctx.drawImage(video, 0, 0, width, height);
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Photo capture failed."))), "image/jpeg", 0.9);
-      });
-      const file = new File([blob], `photo-${Date.now()}.jpg`, { type: "image/jpeg" });
-      await sendSelectedFile(file);
-    } catch (e) {
-      const err = e as ServiceError;
-      setLastError(typeof err?.message === "string" ? err.message : "Unable to access camera.");
-    } finally {
-      if (stream) {
-        for (const track of stream.getTracks()) track.stop();
-      }
-      setSending(false);
-    }
+  function previewPhoto(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file?.type.startsWith("image/")) return;
+    setPhotoPreview({ file, url: URL.createObjectURL(file) });
   }
 
   async function toggleVideoRecording(): Promise<void> {
@@ -340,33 +358,51 @@ export function ChatWindow({
       return;
     }
     setLastError(null);
+    if (capturePending.current) return;
+    capturePending.current = true;
+    const revision = captureRevision.current;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: true });
+      if (revision !== captureRevision.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       const recorder = new MediaRecorder(stream);
       videoStreamRef.current = stream;
       videoChunksRef.current = [];
+      videoRecorderFailedRef.current = false;
       videoRecorderRef.current = recorder;
       recorder.ondataavailable = (evt: BlobEvent) => {
         if (evt.data.size > 0) videoChunksRef.current.push(evt.data);
+      };
+      recorder.onerror = () => {
+        videoRecorderFailedRef.current = true;
+        if (revision === captureRevision.current) setLastError("Video recording failed. Nothing was sent.");
       };
       recorder.onstop = () => {
         const mimeType = recorder.mimeType || "video/webm";
         const blob = new Blob(videoChunksRef.current, { type: mimeType });
         const file = new File([blob], `video-${Date.now()}.webm`, { type: mimeType });
-        void sendSelectedFile(file);
+        if (!videoRecorderFailedRef.current && revision === captureRevision.current && blob.size) void sendSelectedFile(file);
         if (videoStreamRef.current) {
           for (const track of videoStreamRef.current.getTracks()) track.stop();
         }
         videoStreamRef.current = null;
         videoRecorderRef.current = null;
+        videoRecorderFailedRef.current = false;
         setVideoRecording(false);
       };
       recorder.start();
       setVideoRecording(true);
     } catch (e) {
+      for (const track of stream?.getTracks() ?? []) track.stop();
+      if (revision !== captureRevision.current) return;
       const err = e as ServiceError;
       setLastError(typeof err?.message === "string" ? err.message : "Unable to record video.");
       setVideoRecording(false);
+    } finally {
+      if (revision === captureRevision.current) capturePending.current = false;
     }
   }
 
@@ -381,8 +417,8 @@ export function ChatWindow({
       const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
         navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: false, timeout: 12000, maximumAge: 30000 });
       });
-      const lat = Number(pos.coords.latitude.toFixed(5));
-      const lng = Number(pos.coords.longitude.toFixed(5));
+      const lat = approximateCoordinate(pos.coords.latitude);
+      const lng = approximateCoordinate(pos.coords.longitude);
       const text = `LOCATION|${lat}|${lng}`;
       await client.sendMessage(chatKind, peerKey, text);
     } catch (e) {
@@ -393,17 +429,30 @@ export function ChatWindow({
     }
   }
 
-  useEffect(
-    () => () => {
-      if (videoRecorderRef.current && videoRecorderRef.current.state !== "inactive") {
-        videoRecorderRef.current.stop();
+  useEffect(() => {
+    setPhotoPreview(null);
+    setRecording(false);
+    setVideoRecording(false);
+    return () => {
+      captureRevision.current++;
+      capturePending.current = false;
+      for (const ref of [recorderRef, videoRecorderRef]) {
+        const recorder = ref.current;
+        if (recorder) {
+          recorder.onstop = null;
+          recorder.ondataavailable = null;
+          if (recorder.state !== "inactive") recorder.stop();
+        }
+        ref.current = null;
       }
-      if (videoStreamRef.current) {
-        for (const track of videoStreamRef.current.getTracks()) track.stop();
+      for (const ref of [voiceStreamRef, videoStreamRef]) {
+        for (const track of ref.current?.getTracks() ?? []) track.stop();
+        ref.current = null;
       }
-    },
-    []
-  );
+      recordChunksRef.current = [];
+      videoChunksRef.current = [];
+    };
+  }, [chatKind, peerKey, currentUserKey]);
 
   return (
     <section
@@ -484,7 +533,7 @@ export function ChatWindow({
             lineHeight: 1.4
           }}
         >
-          {lastError}{failedMessage ? <button type="button" className="rd-btn" disabled={sending} onClick={() => void onSend(failedMessage.media, failedMessage.text)}>Retry message</button> : null}
+          {lastError}{failedMessage && `${failedMessage.sessionKey}|${failedMessage.chatKind}|${failedMessage.peerKey}` === conversationScope ? <button type="button" className="rd-btn" disabled={sending} onClick={() => void onSend(failedMessage.media, failedMessage.text)}>Retry message</button> : null}
         </div>
       ) : null}
 
@@ -579,6 +628,9 @@ export function ChatWindow({
                 {reviewedPhotos && !mine && m.media?.kind === "image" && m.media.objectKey.startsWith("review-photo:") &&
                   <ReportProfileMediaButton {...reviewedPhotos} mediaId={m.media.objectKey.slice("review-photo:".length)} video={false}
                     reportPath="/chat/media/report" context={{ chatKind, messageId: m.messageId, peerKey }} />}
+                {reviewedPhotos && !mine && (m.media?.kind === "video" || m.media?.kind === "audio") && m.media.objectKey.startsWith("review-chat-") &&
+                  <ReportProfileMediaButton {...reviewedPhotos} mediaId={m.media.objectKey.split(":")[1]} video={m.media.kind === "video"}
+                    reportPath="/chat/media/report" context={{ chatKind, messageId: m.messageId, peerKey }} labelOverride="Report this media" />}
                 {reviewedPhotos && !mine && !m.media && m.text && m.text !== "Message unavailable while under safety review." &&
                   <ReportProfileMediaButton {...reviewedPhotos} mediaId={m.messageId} video={false} labelOverride="Report message"
                     reportPath="/report/message" context={{ chatKind, messageId: m.messageId, targetKey: m.fromKey }} />}
@@ -646,6 +698,26 @@ export function ChatWindow({
             await onSend({ kind: "image", objectKey: `review-photo:${id}`, mimeType: "image/jpeg" });
           }} />
         </Sheet>}
+        {reviewedPhotos && <button className="rd-btn" type="button" disabled={sending} onClick={() => setReviewedClipOpen(true)}>Clip</button>}
+        {reviewedPhotos && reviewedClipOpen && <Sheet title="Send an approved clip" onClose={() => setReviewedClipOpen(false)}>
+          <ApprovedPhotoPicker {...reviewedPhotos} destination="chat-video" action="Send video" disabled={sending} onChoose={async id => {
+            setReviewedClipOpen(false);
+            await onSend({ kind: "video", objectKey: `review-chat-video:${id}`, mimeType: "video/mp4" });
+          }} />
+          <ApprovedPhotoPicker {...reviewedPhotos} destination="chat-audio" action="Send audio" disabled={sending} onChoose={async id => {
+            setReviewedClipOpen(false);
+            await onSend({ kind: "audio", objectKey: `review-chat-audio:${id}`, mimeType: "audio/mp4" });
+          }} />
+        </Sheet>}
+        {photoPreview && <Sheet title="Review photo" onClose={() => setPhotoPreview(null)}>
+          <img src={photoPreview.url} alt="Photo to send" style={{ maxWidth: "100%", maxHeight: "50vh", objectFit: "contain" }} />
+          <button type="button" className="rd-btn" onClick={() => setPhotoPreview(null)}>Discard</button>
+          <button type="button" className="rd-btn primary" disabled={sending} onClick={() => {
+            const { file } = photoPreview;
+            setPhotoPreview(null);
+            void sendSelectedFile(file);
+          }}>Send photo</button>
+        </Sheet>}
         <div style={{ position: "relative",display:allowAttachments?"block":"none" }}>
           <input
             ref={fileInputRef}
@@ -661,7 +733,7 @@ export function ChatWindow({
             accept="image/*"
             capture="environment"
             disabled={sending}
-            onChange={(e) => void onAttachFile(e)}
+            onChange={previewPhoto}
             style={{ display: "none" }}
           />
           <input
@@ -701,7 +773,7 @@ export function ChatWindow({
                 disabled={sending}
                 onClick={() => {
                   setActionsOpen(false);
-                  void capturePhoto();
+                  photoInputRef.current?.click();
                 }}
                 style={{
                   background: "rgba(0,0,0,0.6)",

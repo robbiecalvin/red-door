@@ -36,6 +36,42 @@ describe("earlyAccessWebhook", () => {
     );
   });
 
+  it("follows the HTTPS Apps Script response redirect without replaying signup data", async () => {
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: "https://script.googleusercontent.com/result" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    const webhook = createEarlyAccessWebhook("https://script.google.com/exec", { fetchImpl });
+    await webhook.notifySignup({ name: "Fixture", email: "fixture@example.com", membershipCode: "RED-FIXTURE", createdAtMs: 1 });
+    expect(fetchImpl.mock.calls[1]).toEqual(["https://script.googleusercontent.com/result", {
+      method: "GET", redirect: "manual", signal: expect.any(AbortSignal)
+    }]);
+  });
+
+  it("aborts a hanging delivery at the configured deadline", async () => {
+    let observedSignal: AbortSignal | undefined;
+    const fetchImpl = jest.fn((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal as AbortSignal;
+      return new Promise<Response>((_resolve, reject) => {
+        observedSignal?.addEventListener("abort", () => reject(observedSignal?.reason), { once: true });
+      });
+    }) as unknown as typeof fetch;
+    const webhook = createEarlyAccessWebhook("https://script.google.com/exec", { fetchImpl, timeoutMs: 10 });
+
+    await expect(webhook.notifySignup({
+      name: "Fixture", email: "fixture@example.com", membershipCode: "RED-FIXTURE", createdAtMs: 1
+    })).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it("requires HTTPS before sending a signup", async () => {
+    const fetchImpl = jest.fn();
+    const webhook = createEarlyAccessWebhook("http://local.invalid/exec", { fetchImpl });
+    await expect(webhook.notifySignup({
+      name: "Fixture", email: "fixture@example.com", membershipCode: "RED-FIXTURE", createdAtMs: 1
+    })).rejects.toThrow(/requires HTTPS/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("does nothing when the webhook URL is not configured", async () => {
     const fetchImpl = jest.fn() as unknown as typeof fetch;
     const webhook = createEarlyAccessWebhook("", { fetchImpl });

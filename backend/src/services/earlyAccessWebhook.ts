@@ -18,24 +18,6 @@ export type EarlyAccessWebhook = Readonly<{
   notifySignup(signup: EarlyAccessSignup): Promise<void>;
 }>;
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timeoutId = setTimeout(() => {
-      reject(new Error(`Google Sheets webhook timed out after ${timeoutMs}ms.`));
-    }, timeoutMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timeoutId);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timeoutId);
-        reject(error);
-      }
-    );
-  });
-}
-
 export function createEarlyAccessWebhook(
   webhookUrl: string | undefined,
   deps: EarlyAccessWebhookDeps = {}
@@ -58,20 +40,30 @@ export function createEarlyAccessWebhook(
         createdAtMs: signup.createdAtMs,
         source: "red-door"
       };
-      const response = await withTimeout(
-        fetchImpl(normalizedUrl, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json"
-          },
-          body: JSON.stringify(payload)
-        }),
-        timeoutMs
-      );
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`Google Sheets webhook failed with ${response.status}${text ? `: ${text}` : ""}`);
+      let url = new URL(normalizedUrl);
+      let method = "POST";
+      const signal = AbortSignal.timeout(timeoutMs);
+      for (let redirects = 0; redirects <= 5; redirects++) {
+        if (url.protocol !== "https:" || url.username || url.password) {
+          throw new Error("Early-access webhook requires HTTPS without URL credentials.");
+        }
+        const response = await fetchImpl(url.href, {
+          method, signal, redirect: "manual",
+          ...(method === "POST" ? {
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload)
+          } : {})
+        });
+        if (response.ok) return;
+        const location = response.headers?.get("location");
+        if (![301, 302, 303, 307, 308].includes(response.status) || !location) {
+          throw new Error(`Google Sheets webhook failed with ${response.status}.`);
+        }
+        if ([301, 302, 303].includes(response.status)) method = "GET";
+        url = new URL(location, url);
+        await response.body?.cancel();
       }
+      throw new Error("Google Sheets webhook redirected too many times.");
     }
   };
 }

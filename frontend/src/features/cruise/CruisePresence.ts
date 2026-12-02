@@ -51,6 +51,16 @@ export function useCruisePresence(options: CruisePresenceOptions): Readonly<{
       }
       return;
     }
+    let socketUrl: string;
+    try {
+      const parsed = new URL(options.wsUrl, window.location.href);
+      if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:" || parsed.hash || parsed.username || parsed.password) throw new Error("Invalid realtime URL");
+      socketUrl = parsed.href;
+    } catch {
+      setByKey(new Map());
+      setLastErrorMessage("Realtime configuration is unavailable.");
+      return;
+    }
     let stopped = false;
     let consecutiveFailures = 0;
     let heartbeat: number | null = null;
@@ -75,11 +85,9 @@ export function useCruisePresence(options: CruisePresenceOptions): Readonly<{
       if (stopped) return;
       let ws: WebSocket;
       try {
-        ws = new WebSocket(options.wsUrl);
+        ws = new WebSocket(socketUrl);
       } catch {
-        consecutiveFailures += 1;
         setLastErrorMessage("Realtime unavailable in this mode.");
-        scheduleReconnect();
         return;
       }
       wsRef.current = ws;

@@ -28,7 +28,14 @@ export type EarlyAccessSignupRecord = EarlyAccessSignup &
 
 type PersistedStore = Readonly<{
   version: 1;
-  signups: ReadonlyArray<EarlyAccessSignup>;
+  signups: ReadonlyArray<PersistedSignup>;
+}>;
+
+type PersistedSignup = EarlyAccessSignup & Readonly<{
+  notificationDeliveredAtMs?: number;
+  notificationNextAttemptAtMs?: number;
+  notificationAttempts?: number;
+  notificationClaimedUntilMs?: number;
 }>;
 
 export type EarlyAccessServiceDeps = Readonly<{
@@ -40,6 +47,8 @@ export type EarlyAccessServiceDeps = Readonly<{
 export type EarlyAccessService = Readonly<{
   registerInterest(name: string, email: string): Promise<Result<EarlyAccessSignupRecord>>;
   validateMembershipCode(membershipCode: string): Promise<Result<EarlyAccessSignup>>;
+  claimPendingNotifications(nowMs?: number, limit?: number): Promise<ReadonlyArray<EarlyAccessSignup>>;
+  completeNotification(email: string, delivered: boolean, nowMs?: number): Promise<void>;
 }>;
 
 const DEFAULT_STORE_FILE_PATH = path.resolve(process.cwd(), "backend/.data/early-access-signups.json");
@@ -85,6 +94,15 @@ function defaultMembershipCodeGenerator(): string {
   return `RED-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 }
 
+function publicSignup(signup: PersistedSignup): EarlyAccessSignup {
+  return {
+    name: signup.name,
+    email: signup.email,
+    membershipCode: signup.membershipCode,
+    createdAtMs: signup.createdAtMs
+  };
+}
+
 async function readStore(filePath: string): Promise<PersistedStore> {
   try {
     const raw = await fs.readFile(filePath, "utf8");
@@ -92,12 +110,12 @@ async function readStore(filePath: string): Promise<PersistedStore> {
     if (parsed.version !== 1 || !Array.isArray(parsed.signups)) {
       throw new Error("Invalid early access store format.");
     }
-    const signups: EarlyAccessSignup[] = [];
+    const signups: PersistedSignup[] = [];
     for (const row of parsed.signups) {
       if (!row || typeof row !== "object") {
         throw new Error("Invalid early access signup record.");
       }
-      const signup = row as Partial<EarlyAccessSignup>;
+      const signup = row as Partial<PersistedSignup>;
       const name = normalizeName(String(signup.name ?? ""));
       const email = normalizeEmail(String(signup.email ?? ""));
       const membershipCode = normalizeMembershipCode(String(signup.membershipCode ?? ""));
@@ -105,7 +123,17 @@ async function readStore(filePath: string): Promise<PersistedStore> {
       if (!name || !email || !membershipCode || !Number.isFinite(createdAtMs) || createdAtMs <= 0) {
         throw new Error("Invalid early access signup record.");
       }
-      signups.push({ name, email, membershipCode, createdAtMs: Math.trunc(createdAtMs) });
+      const deliveredAtRaw = Number(signup.notificationDeliveredAtMs);
+      const nextAttemptRaw = Number(signup.notificationNextAttemptAtMs);
+      const attemptsRaw = Number(signup.notificationAttempts);
+      const claimedUntilRaw = Number(signup.notificationClaimedUntilMs);
+      signups.push({
+        name, email, membershipCode, createdAtMs: Math.trunc(createdAtMs),
+        ...(Number.isFinite(deliveredAtRaw) && deliveredAtRaw > 0 ? { notificationDeliveredAtMs: Math.trunc(deliveredAtRaw) } : {}),
+        ...(Number.isFinite(nextAttemptRaw) && nextAttemptRaw > 0 ? { notificationNextAttemptAtMs: Math.trunc(nextAttemptRaw) } : {}),
+        ...(Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? { notificationAttempts: Math.trunc(attemptsRaw) } : {}),
+        ...(Number.isFinite(claimedUntilRaw) && claimedUntilRaw > 0 ? { notificationClaimedUntilMs: Math.trunc(claimedUntilRaw) } : {})
+      });
     }
     return { version: 1, signups };
   } catch (error) {
@@ -119,7 +147,15 @@ async function readStore(filePath: string): Promise<PersistedStore> {
 
 async function writeStore(filePath: string, store: PersistedStore): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, JSON.stringify(store, null, 2), "utf8");
+  const temporary = filePath + "." + crypto.randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(temporary, JSON.stringify(store, null, 2), { flag: "wx", mode: 0o600 });
+    await fs.rename(temporary, filePath);
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(() => {
+      console.error("[Badehaus X] Could not remove a staged signup file.");
+    });
+  }
 }
 
 export function createEarlyAccessService(deps: EarlyAccessServiceDeps = {}): EarlyAccessService {
@@ -159,19 +195,19 @@ export function createEarlyAccessService(deps: EarlyAccessServiceDeps = {}): Ear
         const store = await readStore(filePath);
         const existing = store.signups.find((signup) => signup.email === normalizedEmail.value);
         if (existing) {
-          return ok({ ...existing, existing: true });
+          return ok({ ...publicSignup(existing), existing: true });
         }
 
         const createdAtMs = nowMs();
         const membershipCode = await nextMembershipCode(store);
-        const signup: EarlyAccessSignup = {
+        const signup: PersistedSignup = {
           name: normalizedName.value,
           email: normalizedEmail.value,
           membershipCode,
           createdAtMs
         };
         await writeStore(filePath, { version: 1, signups: [...store.signups, signup] });
-        return ok({ ...signup, existing: false });
+        return ok({ ...publicSignup(signup), existing: false });
       });
     },
 
@@ -186,7 +222,48 @@ export function createEarlyAccessService(deps: EarlyAccessServiceDeps = {}): Ear
         if (!signup) {
           return err("MEMBERSHIP_CODE_NOT_FOUND", "Membership code not found.");
         }
-        return ok(signup);
+        return ok(publicSignup(signup));
+      });
+    },
+
+    async claimPendingNotifications(at = nowMs(), limit = 20): Promise<ReadonlyArray<EarlyAccessSignup>> {
+      return withLock(async () => {
+        const store = await readStore(filePath);
+        const eligible = store.signups
+          .filter(signup => signup.notificationDeliveredAtMs === undefined &&
+            (signup.notificationNextAttemptAtMs === undefined || signup.notificationNextAttemptAtMs <= at) &&
+            (signup.notificationClaimedUntilMs === undefined || signup.notificationClaimedUntilMs <= at))
+          .slice(0, Math.max(1, Math.min(100, Math.trunc(limit))));
+        if (!eligible.length) return [];
+        const claimedUntilMs = at + 5 * 60_000;
+        const claimedEmails = new Set(eligible.map(signup => signup.email));
+        await writeStore(filePath, {
+          version: 1,
+          signups: store.signups.map(signup => claimedEmails.has(signup.email)
+            ? { ...signup, notificationClaimedUntilMs: claimedUntilMs }
+            : signup)
+        });
+        return eligible.map(publicSignup);
+      });
+    },
+
+    async completeNotification(email: string, delivered: boolean, at = nowMs()): Promise<void> {
+      await withLock(async () => {
+        const store = await readStore(filePath);
+        const index = store.signups.findIndex(signup => signup.email === normalizeEmail(email));
+        if (index < 0) return;
+        const current = store.signups[index];
+        if (current.notificationDeliveredAtMs !== undefined) return;
+        const next = [...store.signups];
+        if (delivered) {
+          const { notificationNextAttemptAtMs: _next, notificationAttempts: _attempts, notificationClaimedUntilMs: _claim, ...base } = current;
+          next[index] = { ...base, notificationDeliveredAtMs: Math.trunc(at) };
+        } else {
+          const attempts = (current.notificationAttempts ?? 0) + 1;
+          const delay = Math.min(60 * 60_000, 30_000 * (2 ** Math.min(attempts - 1, 7)));
+          next[index] = { ...current, notificationAttempts: attempts, notificationNextAttemptAtMs: Math.trunc(at + delay), notificationClaimedUntilMs: undefined };
+        }
+        await writeStore(filePath, { version: 1, signups: next });
       });
     }
   };

@@ -59,4 +59,31 @@ describe("earlyAccessService", () => {
     expect(result.value.membershipCode).toBe("RED-ACCESS01");
     expect(normalizeMembershipCode(result.value.membershipCode)).toBe("RED-ACCESS01");
   });
+
+  it("persists a failed notification for retry and does not re-claim a delivered signup", async () => {
+    const filePath = tempStorePath();
+    try {
+      let now = 1_700_000_000_000;
+      const svc = createEarlyAccessService({ filePath, nowMs: () => now, membershipCodeGenerator: () => "RED-RETRY01" });
+      const created = await svc.registerInterest("Retry Member", "retry@example.com");
+      expect(created.ok).toBe(true);
+
+      const first = await svc.claimPendingNotifications(now);
+      expect(first).toHaveLength(1);
+      expect(await svc.claimPendingNotifications(now)).toEqual([]);
+      await svc.completeNotification("retry@example.com", false, now);
+      expect(await svc.claimPendingNotifications(now)).toEqual([]);
+      now += 31_000;
+      expect(await svc.claimPendingNotifications(now)).toHaveLength(1);
+      await svc.completeNotification("retry@example.com", true, now);
+      now += 60 * 60_000;
+      expect(await svc.claimPendingNotifications(now)).toEqual([]);
+
+      const restarted = createEarlyAccessService({ filePath, nowMs: () => now });
+      expect(await restarted.claimPendingNotifications(now)).toEqual([]);
+    } finally {
+      const fs = await import("node:fs/promises");
+      await fs.rm(filePath, { force: true });
+    }
+  });
 });

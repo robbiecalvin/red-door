@@ -1,3 +1,5 @@
+import { ACTIVE_SPOT_CHECK_IN_MS } from "../../../shared/locationPrivacy";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -2122,6 +2124,7 @@ export function createCruisingSpotsService(
 ): Readonly<{
   list(viewer?: SessionLike): Result<ReadonlyArray<CruisingSpot>>;
   listAll(): Result<ReadonlyArray<CruisingSpot>>;
+  pruneExpiredCheckIns(): void;
   create(
     session: SessionLike,
     input: Readonly<{ name: unknown; address: unknown; lat: unknown; lng: unknown; description: unknown; photoMediaId?: unknown }>
@@ -2139,28 +2142,17 @@ export function createCruisingSpotsService(
   const onStateChanged = deps?.onStateChanged;
   const spots: CruisingSpot[] = [];
   const checkInsBySpot = new Map<string, Map<string, SpotCheckIn>>();
-  const actionBySpot = new Map<string, Map<string, { spotId: string; actorKey: string; markedAtMs: number }>>();
-
-  function updateSpotCounts(spotId: string): void {
-    const idx = spots.findIndex((s) => s.spotId === spotId);
-    if (idx < 0) return;
-    const checkInCount = (checkInsBySpot.get(spotId) ?? new Map()).size;
-    const actionCount = (actionBySpot.get(spotId) ?? new Map()).size;
-    spots[idx] = { ...spots[idx], checkInCount, actionCount };
+  function activeCheckIns(spotId: string) {
+    const rows = checkInsBySpot.get(spotId);
+    if (!rows) return [];
+    const cutoff = nowMs() - ACTIVE_SPOT_CHECK_IN_MS;
+    for (const [actor, row] of rows) if (row.checkedInAtMs <= cutoff) rows.delete(actor);
+    if (!rows.size) checkInsBySpot.delete(spotId);
+    return [...rows.values()];
   }
 
   function snapshotStateInternal(): CruisingSpotsState {
-    return {
-      spots: [...spots],
-      checkIns: Array.from(checkInsBySpot.entries()).map(([spotId, rows]) => ({
-        spotId,
-        rows: Array.from(rows.values())
-      })),
-      actions: Array.from(actionBySpot.entries()).map(([spotId, rows]) => ({
-        spotId,
-        rows: Array.from(rows.values())
-      }))
-    };
+    return { spots: spots.map(spot => ({ ...spot, checkInCount: 0 })), checkIns: [], actions: [] };
   }
 
   function notifyStateChanged(): void {
@@ -2172,50 +2164,35 @@ export function createCruisingSpotsService(
     }
   }
 
-  function persistState(): void {
+  function persistState(rollback: () => void): void {
     if (!persistenceFilePath) {
       notifyStateChanged();
       return;
     }
     const dir = path.dirname(persistenceFilePath);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      persistenceFilePath,
-      JSON.stringify({ version: 1, ...snapshotStateInternal() }),
-      "utf8"
-    );
+    const temporary = persistenceFilePath + "." + randomUUID() + ".tmp";
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(temporary, JSON.stringify({ version: 1, ...snapshotStateInternal() }), { flag: "wx", mode: 0o600 });
+      fs.renameSync(temporary, persistenceFilePath);
+    } catch (error) {
+      rollback();
+      throw error;
+    } finally {
+      try {
+        fs.rmSync(temporary, { force: true });
+      } catch {
+        console.error("[Badehaus X] Could not remove a staged cruising spot file.");
+      }
+    }
     notifyStateChanged();
-  }
-
-  function hydrateSpotCounts(): void {
-    for (const spot of spots) updateSpotCounts(spot.spotId);
   }
 
   function loadState(): void {
     const initial = deps?.initialState;
     const applyState = (state: CruisingSpotsState): void => {
-      spots.splice(0, spots.length, ...mergePermanentCruisingSpots(state.spots ?? []));
-      checkInsBySpot.clear();
-      actionBySpot.clear();
-      for (const group of state.checkIns ?? []) {
-        if (!group || typeof group.spotId !== "string") continue;
-        const map = new Map<string, SpotCheckIn>();
-        for (const row of group.rows ?? []) {
-          if (!row || typeof row.actorKey !== "string") continue;
-          map.set(row.actorKey, row);
-        }
-        checkInsBySpot.set(group.spotId, map);
-      }
-      for (const group of state.actions ?? []) {
-        if (!group || typeof group.spotId !== "string") continue;
-        const map = new Map<string, { spotId: string; actorKey: string; markedAtMs: number }>();
-        for (const row of group.rows ?? []) {
-          if (!row || typeof row.actorKey !== "string") continue;
-          map.set(row.actorKey, row);
-        }
-        actionBySpot.set(group.spotId, map);
-      }
-      hydrateSpotCounts();
+      const restored = mergePermanentCruisingSpots(state.spots ?? []).map(spot => ({ ...spot, checkInCount: 0 }));
+      spots.splice(0, spots.length, ...restored);
     };
     if (initial) {
       applyState(initial);
@@ -2246,6 +2223,10 @@ export function createCruisingSpotsService(
   loadState();
 
   return {
+    pruneExpiredCheckIns() {
+      for (const id of checkInsBySpot.keys()) activeCheckIns(id);
+    },
+
     list(viewer?: SessionLike): Result<ReadonlyArray<CruisingSpot>> {
       const isAdmin = viewer?.role === "admin";
       const viewerActorKey = viewer ? actorKey(viewer) : null;
@@ -2255,17 +2236,19 @@ export function createCruisingSpotsService(
             if (spot.moderationStatus === "approved") return true;
             return viewerActorKey !== null && spot.creatorUserId === viewerActorKey;
           });
-      return ok([...visible].sort((a, b) => b.createdAtMs - a.createdAtMs));
+      return ok(visible.map(spot => ({ ...spot, checkInCount: activeCheckIns(spot.spotId).length })).sort((a, b) => b.createdAtMs - a.createdAtMs));
     },
 
     listAll(): Result<ReadonlyArray<CruisingSpot>> {
-      return ok([...spots].sort((a, b) => b.createdAtMs - a.createdAtMs));
+      return ok(spots.map(spot => ({ ...spot, checkInCount: activeCheckIns(spot.spotId).length })).sort((a, b) => b.createdAtMs - a.createdAtMs));
     },
 
     create(
       session: SessionLike,
       input: Readonly<{ name: unknown; description: unknown; address: unknown; lat: unknown; lng: unknown; photoMediaId?: unknown }>
     ): Result<CruisingSpot> {
+      const age = requireAge(session);
+      if (!age.ok) return age;
       const name = asText(input.name);
       const description = asText(input.description);
       const address = asText(input.address);
@@ -2301,7 +2284,7 @@ export function createCruisingSpotsService(
         moderatedByUserId: "system:auto"
       };
       spots.push(spot);
-      persistState();
+      persistState(() => { spots.pop(); });
       return ok(spot);
     },
 
@@ -2316,8 +2299,7 @@ export function createCruisingSpotsService(
       const map = checkInsBySpot.get(id) ?? new Map<string, SpotCheckIn>();
       map.set(key, record);
       checkInsBySpot.set(id, map);
-      updateSpotCounts(id);
-      persistState();
+      activeCheckIns(id);
       return ok(record);
     },
 
@@ -2329,11 +2311,10 @@ export function createCruisingSpotsService(
       if (!spots.some((s) => s.spotId === id)) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
       const actor = actorKey(session);
       const row = { spotId: id, actorKey: actor, markedAtMs: nowMs() };
-      const map = actionBySpot.get(id) ?? new Map<string, { spotId: string; actorKey: string; markedAtMs: number }>();
-      map.set(actor, row);
-      actionBySpot.set(id, map);
-      updateSpotCounts(id);
-      persistState();
+      const index = spots.findIndex(spot => spot.spotId === id);
+      const spot = spots[index];
+      spots[index] = { ...spot, actionCount: (spot.actionCount ?? 0) + 1 };
+      persistState(() => { spots[index] = spot; });
       return ok(row);
     },
 
@@ -2341,7 +2322,7 @@ export function createCruisingSpotsService(
       const id = asText(spotId);
       if (!id) return err("INVALID_INPUT", "Spot id is required.");
       if (!spots.some((s) => s.spotId === id)) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
-      const values = Array.from((checkInsBySpot.get(id) ?? new Map()).values()).sort((a, b) => b.checkedInAtMs - a.checkedInAtMs);
+      const values = activeCheckIns(id).sort((a, b) => b.checkedInAtMs - a.checkedInAtMs);
       return ok(values);
     },
 
@@ -2352,14 +2333,15 @@ export function createCruisingSpotsService(
       if (idx < 0) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
       const adminUserId = typeof adminSession.userId === "string" && adminSession.userId.trim() ? adminSession.userId : "system";
       const reasonText = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 500) : undefined;
+      const previous = spots[idx];
       spots[idx] = {
-        ...spots[idx],
+        ...previous,
         moderationStatus: "approved",
         moderatedAtMs: nowMs(),
         moderatedByUserId: adminUserId,
         ...(reasonText ? { moderationReason: reasonText } : {})
       };
-      persistState();
+      persistState(() => { spots[idx] = previous; });
       return ok(spots[idx]);
     },
 
@@ -2370,14 +2352,15 @@ export function createCruisingSpotsService(
       if (idx < 0) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
       const adminUserId = typeof adminSession.userId === "string" && adminSession.userId.trim() ? adminSession.userId : "system";
       const reasonText = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 500) : undefined;
+      const previous = spots[idx];
       spots[idx] = {
-        ...spots[idx],
+        ...previous,
         moderationStatus: "rejected",
         moderatedAtMs: nowMs(),
         moderatedByUserId: adminUserId,
         ...(reasonText ? { moderationReason: reasonText } : {})
       };
-      persistState();
+      persistState(() => { spots[idx] = previous; });
       return ok(spots[idx]);
     },
 
@@ -2389,10 +2372,9 @@ export function createCruisingSpotsService(
       }
       const idx = spots.findIndex((s) => s.spotId === id);
       if (idx < 0) return err("SPOT_NOT_FOUND", "Cruising spot not found.");
-      spots.splice(idx, 1);
+      const [removed] = spots.splice(idx, 1);
+      persistState(() => { spots.splice(idx, 0, removed); });
       checkInsBySpot.delete(id);
-      actionBySpot.delete(id);
-      persistState();
       return ok({ spotId: id });
     }
   };

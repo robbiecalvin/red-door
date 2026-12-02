@@ -34,7 +34,7 @@ describe("Google credential verification", () => {
 
   it("Given a signed Google credential When two requests use the same challenge Then only one can authenticate", async () => {
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     const token = credential(nonce);
     const results = await Promise.all([google.verify(token, nonce), google.verify(token, nonce)]);
     expect(results).toEqual([{ email: "member@gmail.com", subject: "google-member" }, null]);
@@ -42,14 +42,14 @@ describe("Google credential verification", () => {
 
   it("Given a Google credential for another client or issuer When verifying it Then Google authentication rejects it", async () => {
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
-    await expect(google.verify(credential(nonce, { aud: "different-client" }), nonce)).rejects.toThrow(/audience/i);
-    await expect(google.verify(credential(nonce, { iss: "https://example.com" }), nonce)).rejects.toThrow(/issuer/i);
+    const { nonce } = google.challenge()!;
+    await expect(google.verify(credential(nonce, { aud: "different-client" }), nonce)).resolves.toBeNull();
+    await expect(google.verify(credential(nonce, { iss: "https://example.com" }), nonce)).resolves.toBeNull();
   });
 
   it("Given a wrong challenge, an unverified email or a non-Google-managed address When verifying it Then no identity is returned", async () => {
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     await expect(google.verify(credential("wrong"), nonce)).resolves.toBeNull();
     await expect(google.verify(credential(nonce, { email_verified: false }), nonce)).resolves.toBeNull();
     await expect(google.verify(credential(nonce, { email: "member@example.com" }), nonce)).resolves.toBeNull();
@@ -57,10 +57,38 @@ describe("Google credential verification", () => {
       .resolves.toEqual({ email: "member@example.com", subject: "google-member" });
   });
 
+  it("propagates signing certificate and unexpected verifier faults", async () => {
+    const google = createGoogleSignIn(clientId);
+    const { nonce } = google.challenge()!;
+    const error = new Error("synthetic certificate service unavailable");
+    jest.mocked(OAuth2Client.prototype.getFederatedSignonCertsAsync).mockRejectedValueOnce(error);
+    await expect(google.verify(credential(nonce), nonce)).rejects.toBe(error);
+    jest.spyOn(OAuth2Client.prototype, "verifySignedJwtWithCertsAsync").mockRejectedValueOnce(error);
+    await expect(google.verify(credential(nonce), nonce)).rejects.toBe(error);
+    await expect(google.verify(credential(nonce), nonce)).resolves.toMatchObject({ subject: "google-member" });
+  });
+
+  it("treats malformed ES256 signatures as rejected credentials rather than provider outages", async () => {
+    const google = createGoogleSignIn(clientId);
+    const { nonce } = google.challenge()!;
+    jest.spyOn(OAuth2Client.prototype, "verifySignedJwtWithCertsAsync")
+      .mockRejectedValueOnce(new Error('"ES256" signatures must be "64" bytes, saw "3"'));
+    await expect(google.verify(credential(nonce), nonce)).resolves.toBeNull();
+  });
+
+  it("bounds outstanding challenges and makes room when they expire", () => {
+    const time = jest.spyOn(Date, "now").mockReturnValue(1000);
+    const google = createGoogleSignIn(clientId);
+    for (let i = 0; i < 10_000; i++) expect(google.challenge()).not.toBeNull();
+    expect(google.challenge()).toBeNull();
+    time.mockReturnValue(1000 + 15 * 60 * 1000);
+    expect(google.challenge()).not.toBeNull();
+  });
+
   it("Given an expired challenge When verifying a Google credential Then no identity is returned", async () => {
     const time = jest.spyOn(Date, "now").mockReturnValue(1000);
     const google = createGoogleSignIn(clientId);
-    const { nonce } = google.challenge();
+    const { nonce } = google.challenge()!;
     time.mockReturnValue(1000 + 15 * 60 * 1000);
     await expect(google.verify(credential(nonce), nonce)).resolves.toBeNull();
   });
@@ -129,7 +157,11 @@ describe("Badehaus X accounts using Google", () => {
     const verified = auth.verifyEmail(member.email, "123456");
     if (!verified.ok) throw new Error(verified.error.message);
     const id = verified.value.user.id;
-    expect(auth.loginWithGoogle(member)).toMatchObject({ ok: true, value: { session: { userId: id, ageVerified: false } } });
+    expect(auth.loginWithGoogle(member)).toMatchObject({
+      ok: false, error: { code: "UNAUTHORIZED_ACTION", message: "Sign in with your password before linking a Google account." }
+    });
+    expect(auth.linkGoogle(id, member)).toMatchObject({ ok: true, value: { session: { userId: id, ageVerified: false } } });
+    expect(auth.loginWithGoogle(member)).toMatchObject({ ok: true, value: { session: { userId: id } } });
     auth.banUser(id, "Policy violation");
     expect(auth.loginWithGoogle(member)).toMatchObject({ ok: false, error: { code: "USER_BANNED" } });
   });

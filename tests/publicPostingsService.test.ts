@@ -1,3 +1,4 @@
+import { CHAT_RETENTION_MS } from "../shared/chatRetention";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -168,7 +169,10 @@ describe("publicPostingsService", () => {
     expect(service.listEventInvites(waiting)).toMatchObject({
       ok: true, value: [{ invitedUserIds: ["waiting"], inviteExpiresAtByUserId: { waiting: 2000 } }]
     });
-    expect(service.list("event")).toMatchObject({ ok: true, value: [{ inviteExpiresAtByUserId: {} }] });
+    const listed = service.list("event");
+    expect(listed).toMatchObject({ ok: true, value: [{ inviteExpiresAtByUserId: {} }] });
+    if (!listed.ok) throw new Error("Expected event listing");
+    expect(Object.keys(listed.value[0]?.inviteExpiresAtByUserId ?? {})).toHaveLength(0);
     now = 1999;
     expect(service.respondToEventInvite(accepted, "event", true).ok).toBe(true);
     now = 2000;
@@ -219,7 +223,7 @@ describe("publicPostingsService", () => {
       const host = { userType: "registered", userId: "host", ageVerified: true } as const;
       const viewer = { ...host, userId: "viewer" };
       expect(first.create(host, {
-        type: "event", title: "Group", body: "Summary", lat: 1, lng: 2, eventStartAtMs: 5000,
+        type: "event", title: "Group", body: "Summary", lat: 1, lng: 2, eventStartAtMs: 1000 + 2 * CHAT_RETENTION_MS,
         locationInstructions: "Address", groupDetails: "Details"
       }).ok).toBe(true);
       expect(first.sendGroupMessage(host, "event", "Fixture private group message").ok).toBe(true);
@@ -229,13 +233,37 @@ describe("publicPostingsService", () => {
       });
       expect(restored.listGroupDiscussion(viewer, "event").ok).toBe(false);
       expect(JSON.stringify(restored.list("event", host))).not.toContain("Fixture private group message");
-      now = 5000;
+      now = 1000 + CHAT_RETENTION_MS;
+      expect(restored.listGroupDiscussion(host, "event")).toEqual({ ok: true, value: [] });
+      expect(restored.list("event", host)).toMatchObject({ ok: true, value: [{ postingId: "event" }] });
+      expect(fs.readFileSync(deps.persistenceFilePath, "utf8")).not.toContain("Fixture private group message");
+      now = 1000 + 2 * CHAT_RETENTION_MS;
       expect(restored.listGroupDiscussion(host, "event").ok).toBe(false);
       expect(restored.list("event", host)).toEqual({ ok: true, value: [] });
       expect(fs.readFileSync(deps.persistenceFilePath, "utf8")).not.toContain("Fixture private group message");
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it("keeps per-sender discussion rate limits after display history is truncated", () => {
+    const service = createPublicPostingsService({ nowMs: () => 1000, idFactory: () => "event-rate" });
+    const host = { userType: "registered" as const, userId: "host", ageVerified: true };
+    expect(service.create(host, {
+      type: "event", title: "Rate test", body: "Summary", lat: 1, lng: 2, eventStartAtMs: 5000,
+      locationInstructions: "Door", groupDetails: "Details"
+    }).ok).toBe(true);
+    const attendees = ["a", "b", "c", "d", "e"].map(userId => ({ ...host, userId }));
+    for (const attendee of attendees) {
+      expect(service.inviteToEvent(host, "event-rate", attendee.userId).ok).toBe(true);
+      expect(service.respondToEventInvite(attendee, "event-rate", true).ok).toBe(true);
+    }
+    for (let i = 0; i < 20; i++) expect(service.sendGroupMessage(host, "event-rate", `host-${i}`).ok).toBe(true);
+    for (const attendee of attendees) {
+      for (let i = 0; i < 20; i++) expect(service.sendGroupMessage(attendee, "event-rate", `${attendee.userId}-${i}`).ok).toBe(true);
+    }
+    const blocked = service.sendGroupMessage(host, "event-rate", "host-over-limit");
+    expect(blocked).toMatchObject({ ok: false, error: { code: "RATE_LIMITED" } });
   });
 
   it.each([0, -1, 1.5, "2", Number.MAX_SAFE_INTEGER + 1])("rejects invalid group guest limit %s", guestLimit => {
@@ -299,4 +327,50 @@ describe("publicPostingsService", () => {
     if (!listed.ok) throw new Error("unreachable");
     expect(listed.value).toHaveLength(0);
   });
+
+  it("restores moderation state when an approval or rejection cannot be persisted", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "posting-moderation-"));
+    const persistenceFilePath = path.join(dir, "postings.json");
+    const posting = {
+      postingId: "pending-1", type: "ad" as const, title: "Pending", body: "Review me", authorUserId: "member",
+      createdAtMs: 1, moderationStatus: "pending" as const
+    };
+    const service = createPublicPostingsService({ persistenceFilePath, nowMs: () => 1000, initialState: { posts: [posting] } });
+    const rename = jest.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("fixture persistence failure"); });
+    try {
+      expect(() => service.approve({ userType: "registered", userId: "admin", role: "admin", ageVerified: true }, "pending-1")).toThrow("fixture persistence failure");
+      rename.mockRestore();
+      const admin = { userType: "registered" as const, userId: "admin", role: "admin" as const, ageVerified: true };
+      expect(service.list(undefined, admin)).toMatchObject({ ok: true, value: [{ postingId: "pending-1", moderationStatus: "pending" }] });
+      const secondRename = jest.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("fixture persistence failure"); });
+      expect(() => service.reject({ userType: "registered", userId: "admin", role: "admin", ageVerified: true }, "pending-1")).toThrow("fixture persistence failure");
+      secondRename.mockRestore();
+      expect(service.list(undefined, admin)).toMatchObject({ ok: true, value: [{ postingId: "pending-1", moderationStatus: "pending" }] });
+    } finally {
+      if (rename.mockRestore) rename.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+it("persists startup expiration, preserves unexpired messages, and fails startup if the cleaned state cannot be written", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "review-discussions-"));
+  const persistenceFilePath = path.join(dir, "postings.json");
+  const obstruction = persistenceFilePath + ".tmp";
+  const now = CHAT_RETENTION_MS + 2000;
+  const old = { messageId: "old", authorUserId: "host", text: "Expired fixture body", createdAtMs: 1000 };
+  const fresh = { messageId: "new", authorUserId: "host", text: "Fresh fixture body", createdAtMs: now - 1 };
+  fs.writeFileSync(persistenceFilePath, JSON.stringify({ version: 1, posts: [{ type: "event", postingId: "fixture" }],
+    groupDiscussions: { fixture: [old, fresh] } }));
+  try {
+    fs.mkdirSync(obstruction);
+    expect(() => createPublicPostingsService({ persistenceFilePath, nowMs: () => now })).toThrow();
+    expect(fs.readFileSync(persistenceFilePath, "utf8")).toContain(old.text);
+    fs.rmdirSync(obstruction);
+    createPublicPostingsService({ persistenceFilePath, nowMs: () => now });
+    const saved = JSON.parse(fs.readFileSync(persistenceFilePath, "utf8"));
+    expect(saved.groupDiscussions.fixture).toEqual([fresh]);
+    createPublicPostingsService({ persistenceFilePath, nowMs: () => now });
+    expect(JSON.parse(fs.readFileSync(persistenceFilePath, "utf8"))).toEqual(saved);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

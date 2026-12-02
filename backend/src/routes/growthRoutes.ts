@@ -15,6 +15,7 @@ type Campaign = {
   id: string; subject: string; body: string; segment: Segment; atMs: number; actorId: string;
   status: "scheduled" | "sending" | "completed" | "canceled";
   deliveries: Record<string, "claimed" | "accepted" | "failed">;
+  suppressionChecks?: Record<string, string>;
 };
 const campaignKey = "marketingCampaigns";
 const segments = new Set(["all", "plus", "free", "priority"]);
@@ -41,27 +42,59 @@ export function installGrowthRoutes(app: Express, deps: {
       res.set("Cache-Control", "private, no-store");
       void handler(req, res).catch(error => {
         if (!res.headersSent) res.status(error instanceof MemberError ? error.status : 503)
-          .json({ message: error instanceof MemberError ? error.message : "Unable to complete this request." });
+          .json({ code: error instanceof MemberError ? error.code : "STORAGE_ERROR", message: error instanceof MemberError ? error.message : "Unable to complete this request." });
       });
     };
   }
-  async function consent(user: StoredUser, enabled: boolean, source: MarketingConsent["history"][number]["source"]) {
-    const previous = user.plusData?.marketing;
-    if (Boolean(previous?.enabled) === enabled) return;
-    deps.auth.updatePlus(user.id, { plusData: { ...user.plusData, marketing: { enabled,
-      token: enabled ? randomBytes(32).toString("hex") : undefined,
-      history: [...(previous?.history ?? []), { enabled, source, atMs: Date.now(), version: MARKETING_CONSENT_VERSION }]
-    } } });
-    await deps.persist();
+  const optOutKey = "pendingMarketingOptOuts";
+  const consentWrites = new Map<string, Promise<void>>();
+  async function pendingOptOuts() {
+    return (await deps.repository.readSetting<Record<string, true>>(optOutKey)) ?? {};
+  }
+  function recordOptOut(userId: string, pending: boolean) {
+    return deps.repository.update(state => {
+      const intents = (state.settings[optOutKey] ?? {}) as Record<string, true>;
+      if (pending) intents[userId] = true;
+      else delete intents[userId];
+      state.settings[optOutKey] = intents;
+    });
+  }
+  function consent(userId: string, enabled: boolean, source: MarketingConsent["history"][number]["source"], token?: string) {
+    const operation = (consentWrites.get(userId) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const pending = (await pendingOptOuts())[userId] === true;
+      const user = deps.auth.getUser(userId);
+      if (!user) return;
+      const previous = user.plusData?.marketing;
+      if (token && previous?.token !== token) return;
+      const changed = Boolean(previous?.enabled) !== enabled || (enabled && pending);
+      if (!enabled && changed && !pending) await recordOptOut(userId, true);
+      if (changed) {
+        const latest = deps.auth.getUser(userId);
+        if (!latest) return;
+        const updated = deps.auth.updatePlus(userId, { plusData: { ...latest.plusData, marketing: { enabled,
+          token: enabled ? randomBytes(32).toString("hex") : previous?.token,
+          history: [...(previous?.history ?? []), { enabled, source, atMs: Date.now(), version: MARKETING_CONSENT_VERSION }]
+        } } });
+        if (!updated.ok) throw new Error("Could not save marketing preference.");
+      } else {
+        deps.auth.persistLocalUsers();
+      }
+      await deps.persist();
+      if (pending || (!enabled && changed)) await recordOptOut(userId, false);
+    }).finally(() => {
+      if (consentWrites.get(userId) === operation) consentWrites.delete(userId);
+    });
+    consentWrites.set(userId, operation);
+    return operation;
   }
   app.get("/account/marketing", route(async (req, res) => {
     const actor = deps.member(req, res); if (!actor) return;
-    return res.json({ enabled: actor.user.plusData?.marketing?.enabled === true });
+    return res.json({ enabled: !(await pendingOptOuts())[actor.user.id] && actor.user.plusData?.marketing?.enabled === true });
   }));
   app.put("/account/marketing", route(async (req, res) => {
     const actor = deps.member(req, res); if (!actor) return;
     if (typeof req.body?.enabled !== "boolean") throw new MemberError("INVALID_INPUT", "Choose a preference.");
-    await consent(actor.user, req.body.enabled, "settings");
+    await consent(actor.user.id, req.body.enabled, "settings");
     return res.json({ enabled: req.body.enabled });
   }));
   app.get("/email/unsubscribe/:token", route(async (req, res) => {
@@ -72,7 +105,7 @@ export function installGrowthRoutes(app: Express, deps: {
   app.post("/email/unsubscribe/:token", route(async (req, res) => {
     if (!/^[a-f0-9]{64}$/.test(req.params.token)) return res.sendStatus(404);
     const user = users().find(row => row.plusData?.marketing?.token === req.params.token);
-    if (user) await consent(user, false, "unsubscribe");
+    if (user) await consent(user.id, false, "unsubscribe", req.params.token);
     res.set("Referrer-Policy", "no-referrer");
     return res.type("text").send("Marketing email is unsubscribed.");
   }));
@@ -86,10 +119,10 @@ export function installGrowthRoutes(app: Express, deps: {
   } catch {}
   const sendingEnabled = process.env.MARKETING_SEND_ENABLED === "true" && Boolean(deps.send && marketingAddress && marketingFrom && base);
   async function campaigns() { return (await deps.repository.readSetting<Campaign[]>(campaignKey)) ?? []; }
-  function change<T>(fn: (rows: Campaign[]) => T) {
+  function change<T>(fn: (rows: Campaign[], settings: Record<string, unknown>) => T) {
     return deps.repository.update(state => {
       const rows = (state.settings[campaignKey] as Campaign[] | undefined) ?? [];
-      const result = fn(rows);
+      const result = fn(rows, state.settings);
       state.settings[campaignKey] = rows;
       return result;
     });
@@ -105,9 +138,18 @@ export function installGrowthRoutes(app: Express, deps: {
     if (!sendingEnabled || sending || shuttingDown) return;
     sending = true;
     try {
-      const due = (await campaigns()).find(row => (row.status === "scheduled" || row.status === "sending") && row.atMs <= Date.now());
+      const dueRows = (await campaigns()).filter(row => (row.status === "scheduled" || row.status === "sending") && row.atMs <= Date.now());
+      if (!dueRows.length) return;
+      const pending = await pendingOptOuts();
+      // A claimed delivery has an unknown provider outcome and is deliberately
+      // never retried automatically. It must not, however, prevent a later due
+      // campaign from making progress after a worker or process disappeared.
+      const due = dueRows.find(row => {
+        const audience = users().some(user => !pending[user.id] && inAudience(user, row.segment) && !row.deliveries[user.id]);
+        return audience || !Object.values(row.deliveries).includes("claimed");
+      });
       if (!due) return;
-      const audience = users().filter(user => inAudience(user, due.segment) && !due.deliveries[user.id]).slice(0, 10);
+      const audience = users().filter(user => !pending[user.id] && inAudience(user, due.segment) && !due.deliveries[user.id]).slice(0, 10);
       if (!audience.length) {
         if (Object.values(due.deliveries).includes("claimed")) return;
         await change(rows => {
@@ -118,9 +160,40 @@ export function installGrowthRoutes(app: Express, deps: {
       }
       for (const person of audience) {
         if (shuttingDown) break;
-        const claimed = await change(rows => {
+        const checkId = randomUUID();
+        const reserved = await change(rows => {
           const row = rows.find(item => item.id === due.id);
           if (!row || !["scheduled", "sending"].includes(row.status) || row.deliveries[person.id]) return false;
+          (row.suppressionChecks ??= {})[person.id] = checkId;
+          return true;
+        });
+        if (!reserved) continue;
+        let suppressed;
+        try {
+          suppressed = (await pendingOptOuts())[person.id];
+        } catch {
+          console.error("[Badehaus X] Could not check marketing suppression. Will retry.");
+          try {
+            await change(rows => {
+              const checks = rows.find(item => item.id === due.id)?.suppressionChecks;
+              if (checks?.[person.id] === checkId) delete checks[person.id];
+            });
+          } catch {
+            // Future attempts can replace this pre-send reservation, including after a restart.
+            console.error("[Badehaus X] Could not release an unsent marketing reservation. Will retry.");
+            throw new Error("Marketing claim release unavailable.");
+          }
+          return;
+        }
+        const claimed = await change((rows, settings) => {
+          const row = rows.find(item => item.id === due.id);
+          if (!row || !["scheduled", "sending"].includes(row.status) || row.deliveries[person.id] ||
+              row.suppressionChecks?.[person.id] !== checkId) return false;
+          delete row.suppressionChecks[person.id];
+          if (suppressed || (settings[optOutKey] as Record<string, true> | undefined)?.[person.id]) {
+            row.deliveries[person.id] = "failed";
+            return false;
+          }
           row.status = "sending";
           row.deliveries[person.id] = "claimed";
           return true;
@@ -134,7 +207,10 @@ export function installGrowthRoutes(app: Express, deps: {
             await deps.send!({ to: current.email, subject: due.subject, text: `Badehaus X\n\n${due.body}\n\n${marketingAddress}\nUnsubscribe: ${url}`,
               headers: { "List-Unsubscribe": `<${url}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } });
             result = "accepted";
-          } catch {}
+          } catch (error) {
+            const category = error instanceof Error ? error.name : "unknown";
+            console.error(`[Badehaus X] Marketing delivery failed for campaign ${due.id} (${category}).`);
+          }
         }
         await change(rows => { const row = rows.find(item => item.id === due.id); if (row) row.deliveries[person.id] = result; });
       }

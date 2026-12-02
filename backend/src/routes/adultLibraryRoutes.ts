@@ -70,6 +70,14 @@ export function installAdultLibraryRoutes(app: Express, deps: {
   saveFavorites(userId: string, ids: string[]): Promise<void>;
   changeFavorite?(userId: string, update: (ids: string[]) => string[]): Promise<string[]>;
 }) {
+  function consentingMember(req: Request, res: Response) {
+    const actor = deps.member(req, res);
+    if (!actor) return null;
+    if (req.get("x-explicit-content-consent") === "show") return actor;
+    res.status(403).json({ code: "EXPLICIT_CONTENT_CONSENT_REQUIRED", message: "Choose to show explicit content first." });
+    return null;
+  }
+
   function admin(req: Request, res: Response): boolean {
     const actor = deps.member(req, res);
     if (!actor) return false;
@@ -89,7 +97,7 @@ export function installAdultLibraryRoutes(app: Express, deps: {
   }
 
   app.get("/adult-library", route(async (req, res) => {
-    const actor = deps.member(req, res);
+    const actor = consentingMember(req, res);
     if (!actor) return;
     const videos = await deps.repository.readSetting<AdultVideo[]>(libraryKey) ?? [];
     const savedVideos = await adultProfileFavorites(deps.repository, actor.user.plusData?.adultVideoFavorites, deps.bulkCatalogPage);
@@ -97,7 +105,7 @@ export function installAdultLibraryRoutes(app: Express, deps: {
   }));
 
   app.get("/adult-library/previews", route(async (req, res) => {
-    if (!deps.member(req, res)) return;
+    if (!consentingMember(req, res)) return;
     const videos = await deps.repository.readSetting<AdultVideo[]>(libraryKey) ?? [];
     if (videos.length <= 3) return res.json({ videos });
     const day = new Date().toISOString().slice(0, 10);
@@ -106,7 +114,7 @@ export function installAdultLibraryRoutes(app: Express, deps: {
   }));
 
   app.get("/adult-library/catalog", route(async (req, res) => {
-    const actor = deps.member(req, res);
+    const actor = consentingMember(req, res);
     if (!actor) return;
     const { category, page } = req.query;
     if (typeof category !== "string" || !new RegExp(`^${categoryPattern}$`).test(category) ||
@@ -120,7 +128,7 @@ export function installAdultLibraryRoutes(app: Express, deps: {
   }));
 
   app.put("/adult-library/favorite", route(async (req, res) => {
-    const actor = deps.member(req, res);
+    const actor = consentingMember(req, res);
     if (!actor) return;
     const { id, saved } = req.body ?? {};
     if (typeof id !== "string" || id.length > 160 || typeof saved !== "boolean" || !deps.changeFavorite) {
@@ -145,7 +153,7 @@ export function installAdultLibraryRoutes(app: Express, deps: {
   }));
 
   app.put("/adult-library/favorites", route(async (req, res) => {
-    const actor = deps.member(req, res);
+    const actor = consentingMember(req, res);
     if (!actor) return;
     const ids: unknown = req.body?.ids;
     if (!Array.isArray(ids) || ids.length > 3 || new Set(ids).size !== ids.length ||

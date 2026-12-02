@@ -12,7 +12,7 @@ Badehaus X may restrict access or remove material for safety, legal or policy re
 
 ## Privacy Policy
 
-We handle account details, optional profile fields, information used to run discovery and location features, messages and uploads, reports, membership and payment records, and your communication preferences. The service uses this information to operate your account, help you connect, process payments, investigate reports and improve the product. Payment processing is handled by Stripe. Confirm the full list of processors, data locations, retention schedules and deletion exceptions before publication.
+We handle account details, optional profile fields, information used to run discovery and location features, messages and uploads, reports, membership and payment records, and your communication preferences. The service uses this information to operate your account, help you connect, process payments, investigate reports and improve the product. Payment processing is handled by Stripe. Map requests also disclose the viewer's IP address and requested map extent to the configured map provider. Confirm the full list of processors, data locations, retention schedules and deletion exceptions before publication.
 
 Choose what you disclose in your profile. Precise location shared in a conversation should be treated as sensitive. Keep other people's information private. E-transfer contacts are used for payout administration. Any approved payout sheet must be private and limited to authorized operators.
 

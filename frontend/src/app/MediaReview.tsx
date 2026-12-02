@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 const destinations = {
   "profile-photo": "Profile photo", "profile-gallery": "Gallery photo", "profile-video": "Profile video",
@@ -21,6 +21,8 @@ export function MediaReview({ baseUrl, token, admin }: { baseUrl: string; token:
   const [retention, setRetention] = useState("");
   const [retentionId, setRetentionId] = useState("");
   const [retentionReason, setRetentionReason] = useState("");
+  const previewRequest = useRef(0);
+  const previewUrl = useRef<string>();
 
   const request = useCallback(async (path: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
@@ -43,7 +45,34 @@ export function MediaReview({ baseUrl, token, admin }: { baseUrl: string; token:
   }, [admin, filter, request]);
 
   useEffect(() => { void refresh().catch(error => setError(error.message)); }, [refresh]);
-  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+  const clearPreview = useCallback(() => {
+    previewRequest.current += 1;
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    previewUrl.current = undefined;
+    setPreview(undefined);
+  }, []);
+  useEffect(() => () => {
+    // Invalidate an in-flight preview before unmount. If the response resolves
+    // after cleanup, loadPreview will revoke its late object URL instead of
+    // retaining it in a detached panel.
+    previewRequest.current += 1;
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    previewUrl.current = undefined;
+  }, []);
+
+  async function loadPreview(item: Submission): Promise<void> {
+    const requestId = ++previewRequest.current;
+    const response = await request(`/admin/media-review/${item.id}/content`);
+    const url = URL.createObjectURL(await response.blob());
+    if (requestId !== previewRequest.current) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current);
+    previewUrl.current = url;
+    setReason("");
+    setPreview({ id: item.id, mimeType: item.mimeType, url });
+  }
 
   async function perform(action: () => Promise<void>) {
     setBusy(true);
@@ -89,16 +118,14 @@ export function MediaReview({ baseUrl, token, admin }: { baseUrl: string; token:
     {admin && <>
       <h3>Moderator queue</h3>
       <label>Status <select value={filter} onChange={event => {
-        setPreview(undefined);
+        clearPreview();
         setReason("");
         setFilter(event.target.value === "approved" ? "approved" : "pending");
       }}><option value="pending">Pending</option><option value="approved">Approved</option></select></label>
       <button type="button" className="rd-btn" disabled={busy} onClick={() => void perform(refresh)}>Refresh</button>
       <ul>{queue.map(item => <li key={item.id}>
         <button type="button" className="rd-btn" disabled={busy} onClick={() => void perform(async () => {
-          const response = await request(`/admin/media-review/${item.id}/content`);
-          setReason("");
-          setPreview({ id: item.id, mimeType: item.mimeType, url: URL.createObjectURL(await response.blob()) });
+          await loadPreview(item);
         })}>Review {destinations[item.destination]}</button>
         <small> Media reference {item.id}</small>
       </li>)}</ul>
@@ -112,7 +139,7 @@ export function MediaReview({ baseUrl, token, admin }: { baseUrl: string; token:
             await request(`/admin/media-review/${preview.id}/decision`, {
               method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, reason })
             });
-            setPreview(undefined);
+            clearPreview();
             await refresh();
           })}>{action === "approved" ? "Approve" : action === "rejected" ? "Reject" : "Remove"}</button>)}
       </div>}

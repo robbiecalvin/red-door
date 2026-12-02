@@ -25,6 +25,8 @@ export function installBackroomRoutes(app: Express, deps: {
     return (req: Request, res: Response) => {
       res.set("Cache-Control", "no-store");
       void handler(req, res).catch(error => {
+        const category = error instanceof MemberError ? error.code : error instanceof Error ? error.name : "unknown";
+        console.error(`[Badehaus X] Backroom ${req.method} ${req.path} failed (${category}).`);
         if (!res.headersSent) res.status(error instanceof MemberError ? error.status : 503)
           .json({ message: error instanceof MemberError ? error.message : "The Backroom is unavailable." });
       });

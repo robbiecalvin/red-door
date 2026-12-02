@@ -3,6 +3,8 @@ const VERSION = '__RED_DOOR_BUILD__';
 const PUBLIC_FILES = /*__RED_DOOR_PUBLIC_FILES__*/[];
 const CACHE_PREFIX = 'reddoor-public-' + encodeURIComponent(new URL(self.registration.scope).pathname) + '-';
 const CACHE_NAME = CACHE_PREFIX + VERSION;
+const ACTIVE_MARKER_CACHE = CACHE_PREFIX + '__active__';
+const ACTIVE_MARKER_URL = new URL('__active-build__', self.registration.scope).href;
 const PUBLIC_URLS = new Set(PUBLIC_FILES.map(path => new URL(path, self.registration.scope).href));
 const OFFLINE_URL = new URL('offline.html', self.registration.scope).href;
 self.addEventListener('install', event => {
@@ -16,9 +18,15 @@ self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     // Keep the previous public build for open tabs loading older lazy chunks.
     try {
-      const names = (await caches.keys()).filter(name => name.startsWith(CACHE_PREFIX));
-      const previous = names.filter(name => name !== CACHE_NAME).slice(-1);
-      await Promise.all(names.filter(name => name !== CACHE_NAME && !previous.includes(name)).map(name => caches.delete(name)));
+      const names = (await caches.keys()).filter(name => name.startsWith(CACHE_PREFIX) && name !== ACTIVE_MARKER_CACHE);
+      const marker = await caches.open(ACTIVE_MARKER_CACHE);
+      const markerResponse = await marker.match(ACTIVE_MARKER_URL);
+      const previousName = markerResponse ? (await markerResponse.text()).trim() : '';
+      const previous = previousName && names.includes(previousName) && previousName !== CACHE_NAME
+        ? previousName
+        : names.filter(name => name !== CACHE_NAME).slice(-1)[0];
+      await Promise.all(names.filter(name => name !== CACHE_NAME && name !== previous).map(name => caches.delete(name)));
+      await marker.put(ACTIVE_MARKER_URL, new Response(CACHE_NAME));
     } catch {
       // Cache cleanup can be retried during the next update.
     }
@@ -36,7 +44,11 @@ self.addEventListener('fetch', event => {
     if (url.search && !publicAppQuery) return;
     if (relative !== '' && !/^(index|discover|threads|public|profile|settings|submissions|promoted)\.html$/.test(relative)) return;
     const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),8000);
-    event.respondWith(fetch(request,{signal:controller.signal,cache:'no-cache'}).catch(async () => (await caches.open(CACHE_NAME)).match(OFFLINE_URL).then(response => response ?? new Response('Reconnect to use Badehaus X.', {status:503,headers:{'content-type':'text/plain'}}))).finally(()=>clearTimeout(timer)));
+    event.respondWith(fetch(request,{signal:controller.signal,cache:'no-cache'}).catch(async error => {
+      const name = error && typeof error === 'object' && 'name' in error ? String(error.name) : '';
+      if (name !== 'AbortError' && name !== 'TypeError') throw error;
+      return (await caches.open(CACHE_NAME)).match(OFFLINE_URL).then(response => response ?? new Response('Reconnect to use Badehaus X.', {status:503,headers:{'content-type':'text/plain'}}));
+    }).finally(()=>clearTimeout(timer)));
     return;
   }
   if (url.search) return;

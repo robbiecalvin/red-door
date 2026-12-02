@@ -5,6 +5,24 @@ import path from "node:path";
 import { createChatService } from "../backend/src/services/chatService";
 
 describe("chatService", () => {
+  it("removes an unacknowledged message before a client retry", () => {
+    const svc = createChatService({ rateLimitPerMinute: 100 });
+    const session = { sessionToken: "s_a", userType: "guest", mode: "cruise", ageVerified: true } as const;
+    const sent = svc.sendMessage(session, { chatKind: "cruise", toKey: "session:s_b", text: "retry-safe", messageId: "client-retry-1" });
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) throw new Error("unreachable");
+    expect(svc.removeMessage(sent.value.messageId)).toBe(true);
+    expect(svc.removeMessage(sent.value.messageId)).toBe(false);
+    const retry = svc.sendMessage(session, { chatKind: "cruise", toKey: "session:s_b", text: "retry-safe", messageId: "client-retry-1" });
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) throw new Error("unreachable");
+    const history = svc.listMessages(session, "cruise", "session:s_b");
+    expect(history.ok).toBe(true);
+    if (!history.ok) throw new Error("unreachable");
+    expect(history.value).toHaveLength(1);
+    expect(history.value[0]?.messageId).toBe("client-retry-1");
+  });
+
   it("Given invalid dependencies When createChatService is called Then it throws deterministically", () => {
     expect(() => createChatService({ cruiseRetentionHours: 0 })).toThrow("chatService requires a positive cruiseRetentionHours.");
     expect(() => createChatService({ rateLimitPerMinute: 0 })).toThrow("chatService requires a positive rateLimitPerMinute.");
@@ -152,11 +170,10 @@ describe("chatService", () => {
     expect(new Set(threads.value.map((row) => row.otherKey))).toEqual(new Set(["user:u_real", "session:s_anon"]));
   });
 
-  it("Given a chat created while both participants are in Cruise Mode When 72 hours have elapsed since message creation Then the messages are expired and no longer retrievable And expired messages cannot be restored", () => {
+  it("Given a chat created while both participants are in Cruise Mode When 120 days have elapsed since message creation Then the messages are expired and no longer retrievable And expired messages cannot be restored", () => {
     let now = 1_700_000_000_000;
     const svc = createChatService({
       nowMs: () => now,
-      cruiseRetentionHours: 72,
       rateLimitPerMinute: 100
     });
 
@@ -177,7 +194,7 @@ describe("chatService", () => {
     expect(before.value).toHaveLength(1);
 
     // Advance time to expiry boundary.
-    now += 72 * 60 * 60 * 1000;
+    now += 120 * 24 * 60 * 60 * 1000;
 
     const after = svc.listMessages(
       { sessionToken: "s_a", userType: "guest", mode: "cruise", ageVerified: true },
@@ -680,6 +697,17 @@ describe("chatService", () => {
     expect(thread.chatId).toBe("cruise::session:a::session:z");
   });
 
+  it("filters the spot history with the current per-author block", () => {
+    let blocked = false;
+    const svc = createChatService({ blockChecker: { isBlocked: (a, b) => blocked && a === "user:reader" && b === "user:author" } });
+    const reader = { sessionToken: "reader", userId: "reader", userType: "registered", mode: "cruise", ageVerified: true } as const;
+    const author = { ...reader, sessionToken: "author", userId: "author" };
+    expect(svc.sendMessage(author, { chatKind: "cruise", toKey: "spot:fixture", text: "Hello" }).ok).toBe(true);
+    expect(svc.listMessages(reader, "cruise", "spot:fixture")).toMatchObject({ ok: true, value: [{ text: "Hello" }] });
+    blocked = true;
+    expect(svc.listMessages(reader, "cruise", "spot:fixture")).toEqual({ ok: true, value: [] });
+  });
+
   it("Given a cruise spot key When multiple users post to that spot Then all users see one shared spot thread", () => {
     const svc = createChatService({ rateLimitPerMinute: 100 });
 
@@ -879,6 +907,47 @@ describe("Cruise retention after configuration correction", () => {
     svc.purgeExpired();
     expect(svc.snapshotState().threads).toHaveLength(0);
   });
+
+  it("batches expiry persistence across threads and removes expired rows discovered at startup", () => {
+    let now = 1_700_000_000_000;
+    const onPersistenceChange = jest.fn();
+    const message = (id: string, createdAtMs: number) => ({
+      messageId: id, chatId: `cruise::user:${id}::user:peer`, chatKind: "cruise" as const,
+      fromKey: `user:${id}`, toKey: "user:peer", text: "old", createdAtMs
+    });
+    const service = createChatService({ nowMs: () => now, maxHistoryDays: 1, onPersistenceChange,
+      initialState: { threads: [{ threadId: "cruise::user:a::user:peer", messages: [message("a", now)] }], readCursors: [] } });
+    now += 2 * 86400000;
+    service.sendMessage({ sessionToken: "peer", userId: "peer", userType: "registered", mode: "cruise", ageVerified: true },
+      { chatKind: "cruise", toKey: "user:new", text: "fresh" });
+    onPersistenceChange.mockClear();
+    service.listThreads({ sessionToken: "peer", userId: "peer", userType: "registered", mode: "cruise", ageVerified: true }, "cruise");
+    expect(onPersistenceChange).toHaveBeenCalledTimes(1);
+    expect(onPersistenceChange.mock.calls[0][0].deletedMessageIds).toEqual(["a"]);
+    expect(service.snapshotState().threads.every(thread => thread.messages.every(row => row.messageId !== "a"))).toBe(true);
+  });
+
+  it("emits durable deletions when startup drops an already-expired message", () => {
+    const onPersistenceChange = jest.fn();
+    const now = 1_700_000_000_000;
+    createChatService({ nowMs: () => now, maxHistoryDays: 1, onPersistenceChange,
+      initialState: { threads: [{ threadId: "cruise::user:a::user:b", messages: [
+        { messageId: "expired-at-start", chatId: "cruise::user:a::user:b", chatKind: "cruise", fromKey: "user:a", toKey: "user:b", text: "old", createdAtMs: now - 2 * 86400000 }
+      ] }], readCursors: [] } });
+    expect(onPersistenceChange).toHaveBeenCalledWith({ deletedMessageIds: ["expired-at-start"] });
+  });
+
+  it("keeps the receipt timestamp when a delayed read does not advance coverage", () => {
+    let now = 1_700_000_000_000;
+    const service = createChatService({ nowMs: () => now });
+    const reader = { sessionToken: "reader", userId: "reader", userType: "registered" as const, mode: "cruise" as const, ageVerified: true };
+    service.markRead(reader, "cruise", "user:peer", 100);
+    now += 5000;
+    service.markRead(reader, "cruise", "user:peer", 50);
+    expect(service.snapshotState().readCursors[0]).toEqual({
+      threadUserKey: "cruise::user:peer::user:reader::user:reader", readAtMs: 100, receiptAtMs: 1_700_000_000_000
+    });
+  });
   it.each(["file", "callback"])("erases a member's conversations and read cursors with %s persistence", (persistence) => {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), "reddoor-chat-erasure-"));
     const file = path.join(temp, "chat.json");
@@ -911,4 +980,28 @@ describe("Cruise retention after configuration correction", () => {
     }
   });
 
+});
+
+it("persists targeted spot erasure while preserving other participants and their cursors", () => {
+  const onStateChanged = jest.fn();
+  const chat = createChatService({ nowMs: () => 1000, onPersistenceChange: onStateChanged });
+  const spot = "spot:fixture";
+  const first = { userId: "first", sessionToken: "a", userType: "registered", mode: "cruise", ageVerified: true } as const;
+  const second = { ...first, userId: "second", sessionToken: "b" };
+  const sent = chat.sendMessage(first, { chatKind: "cruise", toKey: spot, text: "remove me" });
+  expect(sent.ok).toBe(true);
+  if (!sent.ok) throw new Error("Expected fixture message.");
+  expect(onStateChanged).toHaveBeenLastCalledWith({ messages: [sent.value] });
+  expect(chat.sendMessage(second, { chatKind: "cruise", toKey: spot, text: "keep me" }).ok).toBe(true);
+  expect(chat.markRead(first, "cruise", spot).ok).toBe(true);
+  expect(chat.markRead(second, "cruise", spot).ok).toBe(true);
+  chat.eraseActor("user:first");
+  expect(chat.listMessages(second, "cruise", spot)).toMatchObject({ ok: true, value: [{ text: "keep me" }] });
+  expect(onStateChanged).toHaveBeenLastCalledWith({
+    deletedMessageIds: [sent.value.messageId],
+    deletedCursorKeys: ["cruise::spot:fixture::user:first"]
+  });
+  expect(chat.snapshotState().readCursors).toEqual([{ threadUserKey: "cruise::spot:fixture::user:second", readAtMs: 1000, receiptAtMs: 1000 }]);
+  chat.eraseActor("user:second");
+  expect(chat.snapshotState()).toEqual({ threads: [], readCursors: [] });
 });

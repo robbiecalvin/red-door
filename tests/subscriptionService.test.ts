@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { hasPlus, launchGrant, LAUNCH_CODE, LAUNCH_END_MS, limits } from "../shared/plus";
 import { createAuthService } from "../backend/src/services/authService";
-import { assertPlusPrice, signAlbumAccess, validAlbumAccess, verifyStripeEvent } from "../backend/src/services/subscriptionService";
+import { assertPlusPrice, parsePublicAppUrl, signAlbumAccess, validAlbumAccess, verifyStripeEvent } from "../backend/src/services/subscriptionService";
 
 // Acceptance: Plus never extends Cruise retention or safety rules; grants are account-bound,
 // end at the published cutoff, and cannot be asserted by a checkout redirect or browser state.
@@ -85,7 +85,7 @@ describe("Billing and private media trust boundaries", () => {
   it("Given a Stripe price When currency, amount or renewal period differs Then rejects checkout", () => {
     const price = { active: true, unit_amount: 799, currency: "cad", recurring: { interval: "month", interval_count: 1 } };
     expect(() => assertPlusPrice(price)).not.toThrow();
-    for (const changed of [{...price, currency:"usd"}, {...price, unit_amount:999}, {...price, active:false}, {...price, recurring:{interval:"year", interval_count:1}}]) expect(() => assertPlusPrice(changed)).toThrow("CAD");
+    for (const changed of [{...price, currency:"usd"}, {...price, unit_amount:999}, {...price, active:false}, {...price, recurring:{interval:"year", interval_count:1}}, {...price, recurring:{interval:"month", interval_count:1, usage_type:"metered"}}]) expect(() => assertPlusPrice(changed)).toThrow("CAD");
   });
   it("Given a private photo link When the viewer, media, expiry or signature changes Then access fails", () => {
     const now = Date.now(), end = now + 60000, signature = signAlbumAccess("test", "owner", "viewer", "photo", end);
@@ -123,6 +123,10 @@ describe("Billing configuration diagnostics", () => {
     const env = { STRIPE_SECRET_KEY: "sensitive", STRIPE_WEBHOOK_SECRET: "secret", STRIPE_PLUS_PRICE_ID: "price_1", PUBLIC_APP_URL: "https://example.com/" };
     expect(billingConfiguration(env).configured).toBe(true);
     expect(billingConfiguration({ ...env, PUBLIC_APP_URL: "http://example.com" }).configured).toBe(false);
+    expect(billingConfiguration({ ...env, PUBLIC_APP_URL: "https://user:pass@example.com/" }).configured).toBe(false);
+    expect(billingConfiguration({ ...env, PUBLIC_APP_URL: "https://example.com/?checkout=1" }).configured).toBe(false);
+    expect(parsePublicAppUrl("https://example.com/account/")?.href).toBe("https://example.com/account/");
+    expect(parsePublicAppUrl("https://example.com/#billing")).toBeUndefined();
     expect(billingConfiguration({ ...env, STRIPE_WEBHOOK_SECRET: "  " }).missing).toEqual(["STRIPE_WEBHOOK_SECRET"]);
     expect(JSON.stringify(billingConfiguration(env))).not.toContain("sensitive");
   });

@@ -46,14 +46,19 @@ it("limits profile favorites to three catalog videos and restricts catalog editi
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>(resolve => server.once("listening", resolve));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  function request(route: string, member = "member", method = "GET", body?: unknown) {
+  function request(route: string, member = "member", method = "GET", body?: unknown, consent = true) {
     return fetch(origin + route, {
-      method, headers: { "x-fixture-member": member, "content-type": "application/json", connection: "close" },
+      method, headers: { ...(consent ? { "x-explicit-content-consent": "show" } : {}), "x-fixture-member": member, "content-type": "application/json", connection: "close" },
       body: body === undefined ? undefined : JSON.stringify(body)
     });
   }
   try {
     const catalogRoute = `/adult-library/catalog?category=${category}&page=1`;
+    for (const route of [catalogRoute, "/adult-library", "/adult-library/previews"]) {
+      const denied = await request(route, "member", "GET", undefined, false);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ code: "EXPLICIT_CONTENT_CONSENT_REQUIRED" });
+    }
     expect((await request(catalogRoute, "guest")).status).toBe(403);
     expect((await request(catalogRoute.replace("page=1", "page=2"))).status).toBe(404);
     const catalogResponse = await request(catalogRoute);
@@ -84,6 +89,15 @@ it("limits profile favorites to three catalog videos and restricts catalog editi
     }
     const selected = [ids[2], ids[0], ids[1]];
     expect((await request("/adult-library/favorites", "member", "PUT", { ids: selected })).status).toBe(200);
+    for (const [route, body] of [
+      ["/adult-library/favorite", { id: ids[2], saved: false }],
+      ["/adult-library/favorites", { ids: [ids[3]] }]
+    ] as const) {
+      const denied = await request(route, "member", "PUT", body, false);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ code: "EXPLICIT_CONTENT_CONSENT_REQUIRED" });
+      expect(favorites).toEqual(selected);
+    }
     const response = await request("/adult-library");
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toMatchObject({ videos, favorites: selected });

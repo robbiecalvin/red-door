@@ -29,6 +29,8 @@ let checkoutParams=new URLSearchParams(),setupCustomer="cus_renewal",setupUserId
 let mail: Awaited<ReturnType<typeof createTlsMail>>;
 async function customWebhook(type:string,object:unknown,id:string,livemode=false){const raw=JSON.stringify({id,type,livemode,data:{object}}),timestamp=Math.floor(Date.now()/1000),mac=crypto.createHmac("sha256",WEBHOOK_SECRET).update(`${timestamp}.${raw}`).digest("hex");return fetch(base+"/billing/webhook",{method:"POST",headers:{"content-type":"application/json","stripe-signature":`t=${timestamp},v1=${mac}`},body:raw});}
 let upstreamRequests=0;
+let priorPaidCheckout: Record<string, unknown> | undefined;
+let checkoutExpirations = 0;
 let providerPosts = 0, backend: ChildProcess, stub: http.Server, base: string, root: string;
 async function freePort() { const server = net.createServer(); server.listen(0, "127.0.0.1"); await once(server, "listening"); const port = (server.address() as net.AddressInfo).port; await new Promise<void>(r => server.close(() => r())); return port; }
 async function request(route: string, data?: unknown, token?: string, method?: string, expected = 200): Promise<any> {
@@ -63,9 +65,32 @@ async function webhook(type: string, id: string, valid = true, livemode = false)
 let admin: { token: string; id: string }, alice: { token: string; id: string }, bob: { token: string; id: string };
 let backendCwd: string | undefined;
 const sheetsToken = "fixture-only-priority-sheets-passphrase";
+function readGateEvent(event: "armed" | "pending", kind: string) {
+  return new Promise<void>((resolve, reject) => {
+    const child = backend;
+    const timer = setTimeout(() => {
+      child.off("message", onMessage);
+      reject(new Error(`Timed out waiting for ${event} ${kind}`));
+    }, 5000);
+    function onMessage(message: unknown) {
+      if (typeof message !== "object" || !message || (message as Record<string, unknown>)[event] !== kind) return;
+      clearTimeout(timer);
+      child.off("message", onMessage);
+      resolve();
+    }
+    child.on("message", onMessage);
+  });
+}
+
+async function armRead(kind: string) {
+  const armed = readGateEvent("armed", kind);
+  backend.send({ hold: kind });
+  await armed;
+}
+
 async function startBackend(referralEmail = false, freePlus: boolean | "default" = false, edition?: "google-play", mediaRetention = false){
-  backend = spawn(process.execPath, ["--import", require.resolve("tsx"), "--import", path.resolve(__dirname, "fixtures/stripe-fetch.mjs"), path.resolve(__dirname, "../backend/src/server.ts")], {
-    cwd: backendCwd ?? root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, DUALMODE_EDITION: edition, CHILD_SAFETY_REVIEWER_EMAILS: "smoke-admin@example.com", PLAY_MEDIA_RETENTION_ENABLED: String(mediaRetention), FREE_PLUS_ENABLED: freePlus === "default" ? undefined : String(freePlus), PORT: new URL(base).port, JWT_SECRET: "smoke-only-test-key", DATABASE_URL: "", NEON_DATABASE_URL: "", REQUIRE_DATABASE: "false", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", NODE_EXTRA_CA_CERTS:mail.ca, SMTP_HOST: "127.0.0.1", SMTP_PORT:String(mail.port), SMTP_SECURE:"true", SMTP_USER:"fixture-user", SMTP_PASS:"fixture-pass", SMTP_FROM:"noreply@example.com", MARKETING_SEND_ENABLED:"true", MARKETING_FROM:"news@example.com", MARKETING_CONTACT_ADDRESS:"Badehaus X fixture postal address", MARKETING_PUBLIC_API_URL:"https://example.com", REFERRAL_EMAIL_ENABLED:String(referralEmail), PRIORITY_SHEETS_SYNC_TOKEN:sheetsToken, TWILIO_ACCOUNT_SID: "", GOOGLE_SHEETS_WEBHOOK_URL: "", ADMIN_EMAILS: "smoke-admin@example.com", ANALYTICS_ENABLED: "true", STRIPE_SECRET_KEY: "sk_test_smoke_not_real", STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_PLUS_PRICE_ID: "price_smoke", STRIPE_FOUNDER_PRICE_ID: founderPrice.id, STRIPE_PRIORITY_RENEWAL_PRICE_ID: referralPrice.id, STRIPE_PRIORITY_INTRO_PRICE_ID: introPrice.id, PUBLIC_APP_URL: "https://example.com/",MD_SHARED_SECRET:MD_SECRET,MD_API_BASE_URL:`http://127.0.0.1:${(stub.address() as net.AddressInfo).port}`,MD_ALLOW_LOCAL_TESTS:"true", REDDOOR_TEST_STRIPE_ORIGIN: `http://127.0.0.1:${(stub.address() as net.AddressInfo).port}` }
+  backend = spawn(process.execPath, ["--import", require.resolve("tsx"), "--require", path.resolve(__dirname, "fixtures/phase01-pending-reads.cjs"), "--import", path.resolve(__dirname, "fixtures/stripe-fetch.mjs"), path.resolve(__dirname, "../backend/src/server.ts")], {
+    cwd: backendCwd ?? root, stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, DUALMODE_EDITION: edition, CHILD_SAFETY_REVIEWER_EMAILS: "smoke-admin@example.com", PLAY_MEDIA_RETENTION_ENABLED: String(mediaRetention), FREE_PLUS_ENABLED: freePlus === "default" ? undefined : String(freePlus), PORT: new URL(base).port, JWT_SECRET: "smoke-only-test-key", DATABASE_URL: "", NEON_DATABASE_URL: "", REQUIRE_DATABASE: "false", S3_BUCKET: "", S3_ACCESS_KEY_ID: "", NODE_EXTRA_CA_CERTS:mail.ca, SMTP_HOST: "127.0.0.1", SMTP_PORT:String(mail.port), SMTP_SECURE:"true", SMTP_USER:"fixture-user", SMTP_PASS:"fixture-pass", SMTP_FROM:"noreply@example.com", RESEND_API_KEY:"", RESEND_FROM:"", MARKETING_SEND_ENABLED:"true", MARKETING_FROM:"news@example.com", MARKETING_CONTACT_ADDRESS:"Badehaus X fixture postal address", MARKETING_PUBLIC_API_URL:"https://example.com", REFERRAL_EMAIL_ENABLED:String(referralEmail), PRIORITY_SHEETS_SYNC_TOKEN:sheetsToken, TWILIO_ACCOUNT_SID: "", GOOGLE_OAUTH_CLIENT_ID: "fixture-client", GOOGLE_SHEETS_WEBHOOK_URL: "", ADMIN_EMAILS: "smoke-admin@example.com", CORS_ALLOWED_ORIGINS: "https://*.example.com,https://badehausx.com,https://www.badehausx.com", ANALYTICS_ENABLED: "true", STRIPE_SECRET_KEY: "sk_test_smoke_not_real", STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_PLUS_PRICE_ID: "price_smoke", STRIPE_FOUNDER_PRICE_ID: founderPrice.id, STRIPE_PRIORITY_RENEWAL_PRICE_ID: referralPrice.id, STRIPE_PRIORITY_INTRO_PRICE_ID: introPrice.id, PUBLIC_APP_URL: "https://example.com/",MD_SHARED_SECRET:MD_SECRET,MD_API_BASE_URL:`http://127.0.0.1:${(stub.address() as net.AddressInfo).port}`,MD_ALLOW_LOCAL_TESTS:"true", REDDOOR_TEST_STRIPE_ORIGIN: `http://127.0.0.1:${(stub.address() as net.AddressInfo).port}` }
   });
   let startup = ""; backend.stderr?.on("data", chunk => { startup += chunk; });
   let ready = false;
@@ -84,6 +109,14 @@ beforeAll(async () => {
   seed.adminCreateUser("smoke-admin@example.com", "Smoke-test123!", null, "registered", "free", "admin");
   seed.adminCreateUser("ordinary-admin@example.com", "Smoke-test123!", null, "registered", "free", "admin");
   seed.adminCreateUser("reset-smoke@example.com", "Smoke-test123!", null, "registered", "free", "user");
+  const legacySpot = "cruise::spot:legacy-fixture";
+  fs.writeFileSync(path.join(root, "backend/.data/chat.json"), JSON.stringify({
+    version: 1, threads: [{ threadId: legacySpot, messages: [{
+      messageId: "legacy-spot-fixture", chatId: legacySpot, chatKind: "cruise", fromKey: "session:legacy-fixture-id",
+      toKey: "spot:legacy-fixture", text: "Legacy fixture message", createdAtMs: Date.now(),
+      media: { kind: "image", mimeType: "image/png", objectKey: "fixture/legacy-fixture-id/image" }
+    }] }]
+  }));
   resetToken = seed.requestPasswordReset("reset-smoke@example.com")!.token;
   stub = http.createServer(async (req, res) => {
     upstreamRequests++;
@@ -106,7 +139,11 @@ beforeAll(async () => {
     if (req.url === "/v1/invoices/in_referral") return res.end(JSON.stringify({ lines: { data: [{ price: introPrice }] } }));
     if (req.url?.startsWith("/v1/subscriptions/")) return res.end(JSON.stringify(providerState));
     if (req.url === "/v1/checkout/sessions") {checkoutParams=params;if(params.get("mode")==="setup"){setupUserId=params.get("metadata[userId]")!;setupCheckout={id:"cs_setup_launch",mode:"setup",status:"complete",customer:params.get("customer"),setup_intent:"seti_launch",metadata:{userId:setupUserId,flow:"launch-renewal"}};return res.end(JSON.stringify({id:setupCheckout.id,url:"https://checkout.stripe.com/setup-fixture"}));}return res.end(JSON.stringify({ id: "cs_smoke", url: "https://checkout.stripe.com/smoke" }));}
-    if (req.url?.startsWith("/v1/checkout/sessions/")) return res.end(JSON.stringify(req.url.includes("cs_setup_launch")?setupCheckout:{ id: "cs_smoke", status: "open", url: "https://checkout.stripe.com/smoke" }));
+    if (req.url?.endsWith("/expire")) {
+      checkoutExpirations++;
+      return res.end(JSON.stringify({ status: "expired" }));
+    }
+    if (req.url?.startsWith("/v1/checkout/sessions/")) return res.end(JSON.stringify(req.url.includes("cs_setup_launch")?setupCheckout:priorPaidCheckout ?? { id: "cs_smoke", status: "open", url: "https://checkout.stripe.com/smoke" }));
     if (req.url === "/v1/billing_portal/sessions") return res.end(JSON.stringify({ url: "https://billing.stripe.com/smoke" }));
     res.statusCode = 404; res.end("{}");
   });
@@ -124,15 +161,47 @@ afterAll(async () => {
 
 // Real HTTP contracts against an isolated backend and a local Stripe fixture; never live charges.
 describe("Core API and payment lifecycle smoke checks", () => {
+  it("returns only public admin-created account fields and requires email ownership", async () => {
+    const admin = await account("admin");
+    const email = "admin-created-fixture@example.com";
+    const result = await request("/admin/users/create", {
+      email, password: "Smoke-test123!", userType: "registered", tier: "free", role: "admin"
+    }, admin.token, "POST", 201);
+    expect(result.user).toEqual({
+      id: expect.any(String), email, userType: "registered", tier: "free", role: "admin",
+      ageVerified: true, emailVerified: false, createdAtMs: expect.any(Number)
+    });
+    const before = mail.messages.length;
+    await request("/auth/login", { email, password: "Smoke-test123!" }, undefined, "POST", 403);
+    const message = await mail.next(before);
+    expect(message).toContain(`To: ${email}`);
+    const code = /verification code is (\d{6})/.exec(message)?.[1];
+    expect(code).toMatch(/^\d{6}$/);
+    const verified = await request("/auth/verify-email", { email, code });
+    expect(verified.session.role).toBe("admin");
+  });
+
+  it("reports the exhausted global challenge capacity with the rate-limit contract", async () => {
+    expect(await request("/auth/google/challenge", {}, undefined, "POST", 429))
+      .toEqual({ code: "RATE_LIMITED", message: "Sign-in is busy. Try again shortly." });
+  });
+
+  it("acknowledges new and repeat early-access signups identically", async () => {
+    const first = await request("/early-access/signup", { name: "Fixture", email: "phase01-signup@example.com" });
+    const repeat = await request("/early-access/signup", { name: "Repeat", email: "phase01-signup@example.com" });
+    expect(first).toEqual({ accepted: true });
+    expect(repeat).toEqual(first);
+  });
+
   it("allows registration preflight from both Badehaus X domains", async () => {
-    for (const origin of ["https://badehausx.com", "https://www.badehausx.com", "https://unrelated.example"]) {
+    for (const origin of ["https://badehausx.com", "https://www.badehausx.com", "https://sub.example.com", "http://sub.example.com", "https://unrelated.example"]) {
       const response = await fetch(base + "/auth/register", {
         method: "OPTIONS",
         headers: { Origin: origin, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" }
       });
       expect(response.status).toBe(204);
       expect(response.headers.get("vary")).toMatch(/origin/i);
-      expect(response.headers.get("access-control-allow-origin")).toBe(origin === "https://unrelated.example" ? null : origin);
+      expect(response.headers.get("access-control-allow-origin")).toBe(["https://badehausx.com", "https://www.badehausx.com", "https://sub.example.com"].includes(origin) ? origin : null);
     }
   });
 
@@ -171,6 +240,11 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect(sent.message.expiresAtMs - sent.message.createdAtMs).toBe(120 * 24 * 3600000);
     await request("/chat/send", { chatKind: "cruise", toKey: `user:${alice.id}`, text: "Hi back" }, bob.token);
     await request("/chat/read", { chatKind: "cruise", otherKey: `user:${alice.id}` }, bob.token);
+    const history = await fetch(`${base}/chat/messages?chatKind=cruise&otherKey=user:${bob.id}`, {
+      headers: { "x-session-token": alice.token }
+    });
+    expect(history.headers.get("cache-control")).toBe("private, no-store");
+    await history.json();
     const listed = await request(`/chat/messages?chatKind=cruise&otherKey=user:${bob.id}`, undefined, alice.token);
     expect(listed.messages).toHaveLength(2); expect(listed.messages[0].readAtMs).toBeUndefined();
     const threads = await request("/chat/threads?chatKind=cruise", undefined, bob.token);
@@ -216,6 +290,24 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await fetch(link.downloadUrl)).status).toBe(403);
     await request("/unblock", { targetKey: `user:${alice.id}` }, bob.token);
   });
+  it("filters a block created while the presence repository read is pending", async () => {
+    await request("/presence", { lat: 49.28273, lng: -123.12073 }, alice.token);
+    const key = `user:${alice.id}`;
+    expect((await request("/presence/active", undefined, bob.token)).presence).toEqual(
+      expect.arrayContaining([expect.objectContaining({ key })]));
+    await armRead("presence");
+    const paused = readGateEvent("pending", "presence");
+    const response = request("/presence/active", undefined, bob.token);
+    try {
+      await paused;
+      await request("/block", { targetKey: key }, bob.token);
+    } finally {
+      backend.send({ release: "presence" });
+    }
+    expect((await response).presence).not.toEqual(expect.arrayContaining([expect.objectContaining({ key })]));
+    await request("/unblock", { targetKey: key }, bob.token);
+  });
+
   it("Given a private album request When approved then revoked Then rejects unauthorized and stale private links", async () => {
     const owner = await account("private-album-owner");
     const viewer = await account("private-album-viewer");
@@ -343,7 +435,8 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const known = await request("/auth/password-reset/request", { email: "alice@example.com" });
     const unknown = await request("/auth/password-reset/request", { email: "unknown@example.com" });
     expect(known).toEqual(unknown);
-    await mail.next(mail.messages.length-1);
+    const recoveryMessage = mail.messages.length;
+    await mail.next(recoveryMessage);
     await request("/auth/password-reset/confirm", { token: "invalid", password: "New-Smoke123!" }, undefined, undefined, 400);
   });
   it("Given a private photo object key When requested through the chat-media signer Then rejects it", async () => {
@@ -389,11 +482,25 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/members/me",{discovery:{intent:"",interest:"Coffee",verifiedOnly:false}},bob.token,"PUT",402);
   });
   it("Given a free member hiding location When presence is updated Then hides coordinates from HTTP and realtime discovery",async()=>{
+    const observer = new WebSocket(base.replace("http:", "ws:"));
+    await once(observer, "open");
+    const authenticated = once(observer, "message");
+    observer.send(JSON.stringify({ type: "auth", payload: { sessionToken: bob.token } }));
+    expect(JSON.parse(String((await authenticated)[0])).type).toBe("auth_ok");
+    const realtime: any[] = [];
+    observer.on("message", data => realtime.push(JSON.parse(String(data))));
+    try {
     await request("/members/me",{hideLocation:true},alice.token,"PUT");
     await request("/presence",{lat:49.28,lng:-123.12},alice.token);
     const list=await request("/presence/active",undefined,bob.token);expect(list.presence.some((p:any)=>p.key===`user:${alice.id}`)).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(realtime.some(item => item.type === "presence_update" && item.payload?.key === `user:${alice.id}`)).toBe(false);
     await request("/members/me",{hideLocation:false},alice.token,"PUT");
+    await request("/presence",{lat:49.28,lng:-123.12},alice.token);
     expect((await request("/presence/active",undefined,bob.token)).presence.some((p:any)=>p.key===`user:${alice.id}`)).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(realtime.some(item => item.type === "presence_update" && item.payload?.key === `user:${alice.id}`)).toBe(true);
+    } finally { observer.terminate(); }
   });
   it("Given Plus off-grid browsing When listing profiles Then hides the profile but preserves existing connections",async()=>{
     const member=await account("offgrid",false,"THEREDDOORLAUNCH");
@@ -451,6 +558,14 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/session",undefined,publicKey.slice(8),undefined,401);
     const sent=await request("/chat/send",{chatKind:"cruise",toKey:`user:${bob.id}`,text:"Guest hello"},token);expect(sent.message.fromKey).toBe(publicKey);expect(JSON.stringify(sent)).not.toContain(token);
     await request("/chat/send",{chatKind:"cruise",toKey:publicKey,text:"Reply to Anon"},bob.token);expect((await request(`/chat/messages?chatKind=cruise&otherKey=user:${bob.id}`,undefined,token)).messages).toHaveLength(2);
+    await request("/chat/send", { chatKind: "cruise", toKey: "spot:phase01-fixture", text: "Guest at the fixture spot" }, token);
+    const spot = await request("/chat/messages?chatKind=cruise&otherKey=spot:phase01-fixture", undefined, bob.token);
+    expect(spot.messages).toMatchObject([{ fromKey: publicKey }]);
+    expect(JSON.stringify(spot)).not.toContain(token);
+    const legacy = await request("/chat/messages?chatKind=cruise&otherKey=spot:legacy-fixture", undefined, bob.token);
+    expect(legacy.messages).toMatchObject([{ fromKey: expect.stringMatching(/^session:[a-f0-9]{64}$/), text: "Legacy fixture message" }]);
+    expect(legacy.messages[0].media).toBeUndefined();
+    expect(JSON.stringify(legacy)).not.toContain("legacy-fixture-id");
     const upload=await request("/chat/media/initiate",{mimeType:"image/png",sizeBytes:1},token);expect(upload.objectKey).not.toContain(token);
     await request("/block",{targetKey:`user:${bob.id}`},token);await request("/chat/send",{chatKind:"cruise",toKey:publicKey,text:"Blocked reply"},bob.token,undefined,403);
     expect((await request("/presence/active", undefined, bob.token)).guestKeys).not.toContain(publicKey);
@@ -461,13 +576,37 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/plus/redeem",{code:"REDDOORLAUNCH"},gifted.token);state=await request("/plus",undefined,gifted.token);expect(state.providerTutorialPending).toBe(false);await request("/plus/tutorial/dismiss",{},gifted.token,undefined,410);expect((await request("/plus",undefined,gifted.token)).providerTutorialPending).toBe(false);
     const registered=await account("gifted-at-registration",false,"REDDOORLAUNCH");expect((await request("/plus",undefined,registered.token)).providerTutorialPending).toBe(false);
   });
+  it("opens a renewal setup instead of reusing an open paid checkout", async () => {
+    const member = await account("checkout-flow-fixture");
+    await request("/billing/checkout", {}, member.token);
+    await request("/plus/redeem", { code: "REDDOORUNLOCKED" }, member.token);
+    const before = checkoutExpirations;
+    priorPaidCheckout = { id: "cs_smoke", mode: "subscription", client_reference_id: member.id,
+      status: "open", url: "https://checkout.stripe.com/smoke" };
+    try {
+      const setup = await request("/billing/enroll", { acceptRenewal: true }, member.token);
+      expect(setup.url).toBe("https://checkout.stripe.com/setup-fixture");
+      expect(checkoutParams.get("mode")).toBe("setup");
+      expect(checkoutExpirations).toBe(before + 1);
+    } finally {
+      priorPaidCheckout = undefined;
+    }
+  });
+
   it("Given launch access When saving billing Then requires consent and schedules January 1 without extending complimentary access or reenrolling after cancellation",async()=>{
     const member=await account("renewal-enrollment",false,"REDDOORUNLOCKED");await request("/billing/enroll",{acceptRenewal:false},member.token,undefined,400);
     const checkout=await request("/billing/enroll",{acceptRenewal:true},member.token);expect(checkout.url).toContain("setup-fixture");expect(checkoutParams.get("mode")).toBe("setup");expect(checkoutParams.get("line_items[0][price]")).toBeNull();expect(checkoutParams.get("custom_text[submit][message]")).toContain("CAD $7.99 monthly starting January 1, 2027");
     expect((await request("/plus",undefined,member.token)).hasPaymentMethod).toBe(false);
     const paid=await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_launch");expect(paid.status).toBe(200);const enabled=await request("/plus",undefined,member.token);expect(enabled.hasPaymentMethod).toBe(true);expect(enabled.autoRenew).toBe(true);expect(enabled.expiresAtMs).toBe(LAUNCH_END_MS);expect(enabled.nextBillingAtMs).toBe(LAUNCH_END_MS);expect(scheduleState.start_date*1000).toBe(LAUNCH_END_MS);expect(scheduleCreates).toBe(1);
+    // A redelivery after a process restart must still wait for the durable
+    // processed-setup state before acknowledging and must not create a second schedule.
+    backend.kill("SIGTERM"); await once(backend, "exit"); await startBackend();
+    const reauthenticate = async (email: string) => { const login = await request("/auth/login", { email, password: "Smoke-test123!" }); return { token: login.session.sessionToken, id: login.session.userId }; };
+    admin = await reauthenticate("smoke-admin@example.com"); alice = await reauthenticate("alice@example.com"); bob = await reauthenticate("bob@example.com");
+    const reloaded=await request("/auth/login",{email:"renewal-enrollment@example.com",password:"Smoke-test123!"});
+    expect((await request("/plus",undefined,reloaded.session.sessionToken)).autoRenew).toBe(true);
     expect((await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_replay")).status).toBe(200);expect(scheduleCreates).toBe(1);
-    await request("/billing/enrollment/cancel",{},member.token);expect((await request("/plus",undefined,member.token)).autoRenew).toBe(false);expect((await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_replay_after_cancel")).status).toBe(200);expect(scheduleCreates).toBe(1);expect((await request("/plus",undefined,member.token)).autoRenew).toBe(false);
+    await request("/billing/enrollment/cancel",{},reloaded.session.sessionToken);expect((await request("/plus",undefined,reloaded.session.sessionToken)).autoRenew).toBe(false);expect((await customWebhook("checkout.session.completed",setupCheckout,"evt_setup_replay_after_cancel")).status).toBe(200);expect(scheduleCreates).toBe(1);expect((await request("/plus",undefined,reloaded.session.sessionToken)).autoRenew).toBe(false);
   });
   it("Given registration or guest entry When age is missing, invalid or under eighteen Then enforces the server boundary",async()=>{
     for(const age of [undefined,null,"18",17,18.5,121]){
@@ -508,7 +647,21 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const member=await account("restore-member",false,"REDDOORLAUNCH"),peer=await account("restore-peer");
     await request("/profile/me",{displayName:"Restore Member",age:29,bio:"Restore drill"},member.token,"PUT");
     await request("/members/me",{hideProfile:true,interests:["Coffee"]},member.token,"PUT");
-    await request("/favorites/toggle",{targetUserId:peer.id},member.token);
+    const stagedCommunity = path.join(root, "backend/.data/community.json.tmp");
+    fs.mkdirSync(stagedCommunity);
+    try {
+      expect(await request("/favorites/toggle", {targetUserId:peer.id}, member.token, undefined, 503)).toEqual({
+        code: "STORAGE_ERROR", message: "Unable to save favorites. Please refresh before retrying."
+      });
+      expect((await request("/favorites", undefined, member.token)).favorites).not.toContain(peer.id);
+    } finally {
+      fs.rmdirSync(stagedCommunity);
+    }
+    await armRead("favorites-read-failure");
+    expect(await request("/favorites", undefined, member.token, undefined, 503)).toEqual({
+      code: "STORAGE_ERROR", message: "Unable to load favorites. Please retry."
+    });
+    expect(await request("/favorites/toggle", {targetUserId:peer.id}, member.token)).toMatchObject({isFavorite:true});
     const sent=await request("/chat/send",{chatKind:"cruise",toKey:`user:${peer.id}`,text:"Persistent private conversation"},member.token);
 
     await request("/report/user",{targetKey:`user:${peer.id}`,reason:"Restore drill safety report"},member.token);
@@ -709,7 +862,9 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("redeems Priority without a screenshot, respects discovery constraints, and gates referrals on paid proof", async () => {
-    const priority = await account("priority-owner", false, "PRIORITY X90");
+    const priority = await account("priority-owner");
+    await request("/admin/membership", { action: "invite-priority", email: "priority-owner@example.com" }, admin.token);
+    await request("/membership/priority/apply", {}, priority.token);
     const viewer = await account("priority-viewer");
     const payoutContact = "/membership/payout-contact";
     await request(payoutContact, undefined, viewer.token, undefined, 403);
@@ -726,12 +881,13 @@ describe("Core API and payment lifecycle smoke checks", () => {
     await request("/profile/me", { displayName: "Priority Member Test", age: 25, bio: "Hello" }, priority.token, "PUT");
     const apply = "/membership/priority/apply";
     const existing = await account("priority-existing");
-    await request(apply, { code: "wrong" }, existing.token, undefined, 400);
+    await request(apply, { code: "wrong" }, existing.token, undefined, 403);
     expect(await request("/plus", undefined, existing.token)).toMatchObject({ priority: false, active: false });
-    await request(apply, { code: "PRIORITY X90" }, existing.token);
+    await request("/admin/membership", { action: "invite-priority", email: "priority-existing@example.com" }, admin.token);
+    await request(apply, {}, existing.token);
     const claimed = await request("/plus", undefined, existing.token);
     expect(claimed).toMatchObject({ priority: true, active: true });
-    await request(apply, { code: "PRIORITY X90" }, existing.token);
+    await request(apply, {}, existing.token);
     expect((await request("/plus", undefined, existing.token)).priorityReferralCode).toBe(claimed.priorityReferralCode);
     const awarded = await request("/plus", undefined, priority.token);
     expect(awarded).toMatchObject({ priority: true, active: true });
@@ -803,7 +959,7 @@ describe("Core API and payment lifecycle smoke checks", () => {
     } finally { providerState = prior; }
     await request("/admin/membership", { action: "revoke-priority", email: "priority-owner@example.com" }, admin.token);
     expect(await request("/plus", undefined, priority.token)).toMatchObject({ active: false, priority: false });
-    await request("/membership/priority/apply", { code: "PRIORITY X90" }, priority.token, undefined, 403);
+    await request("/membership/priority/apply", {}, priority.token, undefined, 403);
     await request("/auth/register", { ageDeclaration: true, email: "revoked-referral@example.com", password: "Smoke-test123!", age: 25, promoCode: awarded.priorityReferralCode }, undefined, undefined, 400);
   });
 
@@ -856,7 +1012,9 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("keeps Backroom drafts private, then publishes reviewed contributions", async () => {
-    const author = await account("backroom-priority", false, "PRIORITY X90");
+    const author = await account("backroom-priority");
+    await request("/admin/membership", { action: "invite-priority", email: "backroom-priority@example.com" }, admin.token);
+    await request("/membership/priority/apply", {}, author.token);
     const reader = await account("backroom-reader");
     const route = "/backroom/editor/voices-after-midnight";
     const article = { title: "Voices after midnight", byline: "Night editor", synopsis: "An editorial feature.", body: "The room is open." };
@@ -879,7 +1037,9 @@ describe("Core API and payment lifecycle smoke checks", () => {
   });
 
   it("rehearses a grouped Priority payout through the admin API", async () => {
-    const owner = await account("payout-rehearsal", false, "PRIORITY X90");
+    const owner = await account("payout-rehearsal");
+    await request("/admin/membership", { action: "invite-priority", email: "payout-rehearsal@example.com" }, admin.token);
+    await request("/membership/priority/apply", {}, owner.token);
     const contact = { kind: "email", value: "payout-rehearsal@example.com" };
     await request("/membership/payout-contact", { contact }, owner.token, "PUT");
     const { payoutWindow: { closedAtMs } } = await request("/admin/growth", undefined, admin.token);
@@ -1152,9 +1312,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await fetch(galleryUrl)).status).toBe(404);
     await request("/members/me", { hideProfile: false }, owner.token, "PUT");
 
+    let approvedChatAudioId: string | undefined;
+    let approvedChatVideoId: string | undefined;
     for (const fixture of [
       { destination: "chat-audio", file: "review-test.wav", source: "sine=frequency=440:duration=1", mimeType: "audio/mp4" },
-      { destination: "profile-video", file: "review-test.mp4", source: "color=black:s=32x32:d=1", mimeType: "video/mp4" }
+      { destination: "profile-video", file: "review-test.mp4", source: "color=black:s=32x32:d=1", mimeType: "video/mp4" },
+      { destination: "chat-video", file: "review-chat.mp4", source: "color=black:s=32x32:d=1", mimeType: "video/mp4" }
     ]) {
       const file = path.join(root, fixture.file);
       const generated = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", fixture.source, "-threads", "1", file]);
@@ -1170,10 +1333,35 @@ describe("Core API and payment lifecycle smoke checks", () => {
         const video = await fetch(videoUrl);
         expect(video.status).toBe(200);
         expect(video.headers.get("content-type")).toBe("video/mp4");
+      } else if (fixture.destination === "chat-audio") {
+        approvedChatAudioId = submission.id;
+        await request(`/media/public/${submission.id}/url`, undefined, moderator.token, "GET", 404);
       } else {
+        approvedChatVideoId = submission.id;
         await request(`/media/public/${submission.id}/url`, undefined, moderator.token, "GET", 404);
       }
     }
+    expect(approvedChatAudioId).toBeTruthy();
+    expect(approvedChatVideoId).toBeTruthy();
+    const approvedClip = { kind: "audio", objectKey: `review-chat-audio:${approvedChatAudioId}`, mimeType: "audio/mp4" };
+    const clipMessage = await request("/chat/send", {
+      chatKind: "cruise", toKey: `user:${moderator.id}`, text: "Approved clip", media: approvedClip
+    }, owner.token);
+    const clipPath = `/chat/media/url?objectKey=${encodeURIComponent(approvedClip.objectKey)}`;
+    const { downloadUrl: clipUrl } = await request(clipPath, undefined, moderator.token);
+    const clipDownload = await fetch(clipUrl, { headers: { "x-session-token": moderator.token } });
+    expect(clipDownload.status).toBe(200);
+    expect(clipDownload.headers.get("content-type")).toContain("audio/mp4");
+    expect(clipMessage.message.media).toMatchObject({ kind: "audio", objectKey: approvedClip.objectKey });
+    const approvedVideo = { kind: "video", objectKey: `review-chat-video:${approvedChatVideoId}`, mimeType: "video/mp4" };
+    await request("/chat/send", {
+      chatKind: "cruise", toKey: `user:${moderator.id}`, text: "Approved video", media: approvedVideo
+    }, owner.token);
+    const videoPath = `/chat/media/url?objectKey=${encodeURIComponent(approvedVideo.objectKey)}`;
+    const { downloadUrl: videoUrl } = await request(videoPath, undefined, moderator.token);
+    const videoDownload = await fetch(videoUrl, { headers: { "x-session-token": moderator.token } });
+    expect(videoDownload.status).toBe(200);
+    expect(videoDownload.headers.get("content-type")).toContain("video/mp4");
 
     const imageUpload = await upload(image, "group-photo");
     expect(imageUpload.status).toBe(201);
@@ -1192,6 +1380,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const groupPhoto = (token?: string) => fetch(base + photoPath, { headers: token ? { "x-session-token": token } : {} });
     expect((await groupPhoto()).status).toBe(401);
     expect((await groupPhoto(moderator.token)).status).toBe(200);
+    await armRead("review-storage-404");
+    expect((await groupPhoto(moderator.token)).status).toBe(404);
+    await armRead("review-storage-500");
+    const groupStorageError = await groupPhoto(moderator.token);
+    expect(groupStorageError.status).toBe(503);
+    expect(await groupStorageError.json()).toMatchObject({ code: "STORAGE_ERROR" });
     const groupReport = await request(`${photoPath}/report`, { mediaId: cover.id, reason: "Review this group cover" }, moderator.token);
     expect(groupReport.reportId).toBeTruthy();
     await request("/block", { targetKey: `user:${moderator.id}` }, owner.token);
@@ -1222,8 +1416,25 @@ describe("Core API and payment lifecycle smoke checks", () => {
     const download = (url: string, token?: string) => fetch(url, { headers: token ? { "x-session-token": token } : {} });
     expect((await download(albumUrl)).status).toBe(403);
     expect((await download(albumUrl, moderator.token)).status).toBe(200);
+    await armRead("review-storage-404");
+    expect((await download(albumUrl, moderator.token)).status).toBe(404);
+    await armRead("review-storage-500");
+    const albumStorageError = await download(albumUrl, moderator.token);
+    expect(albumStorageError.status).toBe(503);
+    expect(await albumStorageError.json()).toMatchObject({ code: "STORAGE_ERROR" });
     const albumReport = await request(`/plus/albums/${owner.id}/photos/${albumId}/report`, { reason: "Review this album photo" }, moderator.token);
-    await request(`/plus/album-requests/${moderator.id}/respond`, { action: "revoke" }, owner.token);
+    await armRead("album");
+    const paused = readGateEvent("pending", "album");
+    const pendingDownload = download(albumUrl, moderator.token);
+    try {
+      await paused;
+      await request(`/plus/album-requests/${moderator.id}/respond`, { action: "revoke" }, owner.token);
+    } finally {
+      backend.send({ release: "album" });
+    }
+    const revoked = await pendingDownload;
+    expect(revoked.status).toBe(404);
+    expect(await revoked.text()).toBe("");
     expect((await download(albumUrl, moderator.token)).status).toBe(403);
 
     const media = { kind: "image", objectKey: `review-photo:${chatId}`, mimeType: "image/jpeg" };
@@ -1235,6 +1446,12 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect((await download(chatUrl)).status).toBe(403);
     expect((await download(chatUrl, owner.token)).status).toBe(403);
     expect((await download(chatUrl, moderator.token)).status).toBe(200);
+    await armRead("review-storage-404");
+    expect((await download(chatUrl, moderator.token)).status).toBe(404);
+    await armRead("review-storage-500");
+    const chatStorageError = await download(chatUrl, moderator.token);
+    expect(chatStorageError.status).toBe(503);
+    expect(await chatStorageError.json()).toMatchObject({ code: "STORAGE_ERROR" });
     const outsider = await account("play-photo-outsider");
     await request(mediaPath, undefined, outsider.token, "GET", 403);
     const chatReport = await request("/chat/media/report", {
@@ -1305,6 +1522,18 @@ describe("Core API and payment lifecycle smoke checks", () => {
     expect(fs.existsSync(file(held.id))).toBe(false);
     expect(await request(endpoint, {}, adminToken)).toEqual({ eligible: 0, deleted: 0, failed: 0 });
     expect(fs.existsSync(file(rows.find(row => row.name === "reported")!.id))).toBe(true);
+  });
+
+  it("uses distinct safe error contracts for rejected Google credentials and provider failure", async () => {
+    for (const route of ["/auth/google", "/auth/google/register"]) {
+      const fixture = { nonce: "fixture", age: 25, ageDeclaration: true };
+      expect(await request(route, { ...fixture, credential: "fixture-rejected" }, undefined, "POST", 401)).toEqual({
+        code: "INVALID_GOOGLE_CREDENTIAL", message: "Google sign-in could not be verified. Please try again."
+      });
+      expect(await request(route, { ...fixture, credential: "fixture-outage" }, undefined, "POST", 503)).toEqual({
+        code: "SERVICE_UNAVAILABLE", message: "Google sign-in is temporarily unavailable. Please try again."
+      });
+    }
   });
 
   it("confirms Play account deletion by email and removes account data while keeping held evidence", async () => {

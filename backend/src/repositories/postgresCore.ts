@@ -22,21 +22,41 @@ export function resolvePostgresSettingsFromEnv(env: NodeJS.ProcessEnv = process.
   if (typeof connectionString !== "string" || connectionString.trim() === "") {
     return null;
   }
+  const ssl = asBoolean(env.DATABASE_SSL);
+  if (ssl) {
+    try {
+      const url = new URL(connectionString);
+      const overriddenParameters = ["sslmode", "sslcert", "sslkey", "sslrootcert"]
+        .filter(parameter => url.searchParams.has(parameter));
+      // node-postgres lets these connection-string parameters replace the
+      // explicit ssl object. Refuse them when DATABASE_SSL=true so a URL cannot
+      // silently downgrade certificate verification or disable TLS.
+      if (overriddenParameters.length) {
+        throw new Error("DATABASE_SSL=true does not allow sslmode, sslcert, sslkey or sslrootcert in the connection string.");
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("DATABASE_SSL=true")) throw error;
+      // Preserve the existing connection-string validation error at pool
+      // creation time for non-URL fixture strings.
+    }
+  }
   return {
     connectionString,
-    ssl: asBoolean(env.DATABASE_SSL),
+    ssl,
     sourceEnvKey: typeof dbUrl === "string" && dbUrl.trim() !== "" ? "DATABASE_URL" : "NEON_DATABASE_URL"
   };
 }
 
 export function createPostgresPool(settings: PostgresSettings): Pool {
-  return new Pool({
+  const pool = new Pool({
     connectionString: settings.connectionString,
     max: 20,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
     ssl: settings.ssl === true ? { rejectUnauthorized: true } : undefined
   });
+  pool.on("error", () => console.error("[Badehaus X] An idle PostgreSQL connection was lost."));
+  return pool;
 }
 
 export async function ensurePostgresSchema(pool: Pool): Promise<void> {
@@ -147,9 +167,11 @@ export async function ensurePostgresSchema(pool: Pool): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS chat_read_cursors (
       thread_user_key TEXT PRIMARY KEY,
-      read_at_ms BIGINT NOT NULL
+      read_at_ms BIGINT NOT NULL,
+      receipt_at_ms BIGINT
     )
   `);
+  await pool.query("ALTER TABLE chat_read_cursors ADD COLUMN IF NOT EXISTS receipt_at_ms BIGINT");
   await pool.query(`ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS verification_security JSONB NOT NULL DEFAULT '{}'::jsonb`);
 
 }

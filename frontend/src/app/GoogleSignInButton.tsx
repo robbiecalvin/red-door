@@ -24,15 +24,25 @@ function loadGoogleIdentity(): Promise<GoogleIdentity> {
     const script = document.createElement("script");
     script.src = "https://accounts.google.com/gsi/client";
     script.async = true;
+    let settled = false;
+    const deadline = window.setTimeout(() => failed(), 10_000);
     const failed = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(deadline);
       script.remove();
       reject(new Error("Google sign-in is temporarily unavailable."));
     };
     script.onerror = failed;
     script.onload = () => {
+      if (settled) return;
       const identity = (window as Window & { google?: { accounts?: { id?: GoogleIdentity } } }).google?.accounts?.id;
       if (identity) resolve(identity);
       else failed();
+      if (identity) {
+        settled = true;
+        window.clearTimeout(deadline);
+      }
     };
     document.head.append(script);
   }).catch(error => {
@@ -62,9 +72,14 @@ export function GoogleSignInButton({ api, register = false, disabled, onCredenti
     let resizeObserver: ResizeObserver | undefined;
 
     async function renderButton() {
-      const challenge = await api.getGoogleSignInChallenge().catch(() => null);
-      if (!active || !challenge || !host) return;
+      if (!host) return;
       try {
+        const challenge = await api.getGoogleSignInChallenge();
+        if (!active) return;
+        if (!challenge) {
+          setStatus("hidden");
+          return;
+        }
         const google = await loadGoogleIdentity();
         if (!active) return;
         google.initialize({

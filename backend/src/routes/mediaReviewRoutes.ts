@@ -1,6 +1,6 @@
 import { childSafetyPriority } from "../../../shared/childSafety";
 import { isMediaDue, type RetainedMedia } from "../services/mediaRetention";
-import express, { type Express, type Request, type Response } from "express";
+import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -9,10 +9,12 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { CommunityRepository } from "../repositories/communityRepository";
 import type { Session } from "../services/authService";
+import { hasPlus } from "../../../shared/plus";
 
 const destinations = ["profile-photo", "profile-gallery", "profile-video", "private-album",
   "group-photo", "chat-photo", "chat-video", "chat-audio"] as const;
 type Destination = typeof destinations[number];
+type ChatDestination = "chat-photo" | "chat-video" | "chat-audio";
 type Submission = RetainedMedia & {
   id: string;
   ownerId: string;
@@ -105,7 +107,7 @@ export function installMediaReviewRoutes(app: Express, deps: {
   const wrap = (handler: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response) => {
     res.set("Cache-Control", "private, no-store");
     void handler(req, res).catch(() => {
-      if (!res.headersSent) res.status(503).json({ message: "Media review is temporarily unavailable." });
+      if (!res.headersSent) res.status(503).json({ code: "STORAGE_ERROR", message: "Media review is temporarily unavailable." });
     });
   };
 
@@ -145,11 +147,22 @@ export function installMediaReviewRoutes(app: Express, deps: {
     return await deps.profileVisible(row.ownerId) ? row : null;
   }
 
-  app.get("/media/public/:id/url", wrap(async (req, res) => {
+  app.get("/media/public/:id/url", async (req: Request, res: Response, next: NextFunction) => {
     const id = String(req.params.id);
-    if (!await publishedProfileMedia(id)) return res.status(404).json({ message: "Media is unavailable." });
-    return res.json({ downloadUrl: deps.publicUrl(req, `/media-review/published/${id}`) });
-  }));
+    try {
+      // IDs outside the review store belong to the legacy profile-media
+      // handler registered later in server.ts. Review-controlled rows still
+      // terminate here and cannot fall through to that legacy path.
+      if (!await publishedProfileMedia(id)) {
+        const rows = await readRows();
+        if (!Object.prototype.hasOwnProperty.call(rows, id)) return next();
+        return res.status(404).json({ message: "Media is unavailable." });
+      }
+      return res.json({ downloadUrl: deps.publicUrl(req, `/media-review/published/${id}`) });
+    } catch {
+      return res.status(503).json({ code: "STORAGE_ERROR", message: "Media review is temporarily unavailable." });
+    }
+  });
 
   app.get("/media-review/published/:id", wrap(async (req, res) => {
     const id = String(req.params.id);
@@ -184,6 +197,10 @@ export function installMediaReviewRoutes(app: Express, deps: {
     if ((evidence.childSafety || row.childSafetyRestricted) && !deps.childSafetyReviewer(admin)) return res.status(403).end();
     const bytes = await deps.read(keyFor(row.id));
     if (!bytes) return res.status(404).end();
+    const latestRows = await readRows();
+    const latest = latestRows[evidence.mediaId];
+    if (!latest || latest.purgeStartedAt !== undefined) return res.status(404).end();
+    if ((evidence.childSafety || latest.childSafetyRestricted) && !deps.childSafetyReviewer(admin)) return res.status(403).end();
     return res.set("X-Content-Type-Options", "nosniff").type(row.mimeType).send(bytes);
   }));
 
@@ -221,30 +238,49 @@ export function installMediaReviewRoutes(app: Express, deps: {
     try {
       const destination = req.params.destination as Destination;
       if (!destinations.includes(destination) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
-        return res.status(400).json({ message: "Choose a supported media destination and file." });
+        return res.status(400).json({ code: "INVALID_MEDIA_INPUT", message: "Choose a supported media destination and file." });
+      }
+      if (destination === "profile-video" && !hasPlus(account)) {
+        return res.status(402).json({ code: "PLUS_REQUIRED", message: "Profile videos require Badehaus X Plus." });
       }
       const rows = Object.values(await readRows());
       if (rows.filter(row => row.ownerId === account.userId && row.status === "pending").length >= 5) {
-        return res.status(429).json({ message: "Wait for your pending submissions to be reviewed." });
+        return res.status(429).json({ code: "MEDIA_REVIEW_LIMIT", message: "Wait for your pending submissions to be reviewed." });
       }
       let normalized: Awaited<ReturnType<typeof normalizeMedia>>;
       try {
         normalized = await normalizeMedia(req.body, destination);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
-        return res.status(422).json({ message: "Use a supported image or an audio or video clip up to 60 seconds." });
+        return res.status(422).json({ code: "MEDIA_FORMAT_INVALID", message: "Use a supported image or an audio or video clip up to 60 seconds." });
       }
       const id = randomUUID();
       const submission: Submission = { id, ownerId: account.userId!, destination, mimeType: normalized.mimeType,
         status: "pending", submittedAt: Date.now() };
       await deps.repository.update(state => {
         const entries = (state.settings[settingsKey] ??= {}) as Record<string, Submission>;
+        const deletionJobs = state.settings.accountDeletionJobs as Record<string, unknown> | undefined;
+        if (deletionJobs?.[account.userId!]) throw new Error("Account deletion is in progress");
         if (Object.values(entries).filter(row => row.ownerId === account.userId && ["uploading", "pending"].includes(row.status)).length >= 5) {
           throw new Error("Pending submission limit reached");
         }
         entries[id] = { ...submission, status: "uploading" };
       });
-      await deps.put(keyFor(id), normalized.bytes, normalized.mimeType);
+      try {
+        await deps.put(keyFor(id), normalized.bytes, normalized.mimeType);
+      } catch {
+        await deps.repository.update(state => {
+          const entries = state.settings[settingsKey] as Record<string, Submission> | undefined;
+          const row = entries?.[id];
+          if (row?.status === "uploading") {
+            row.status = "removed";
+            row.reason = "Upload storage failed";
+            row.decidedAt = Date.now();
+          }
+        });
+        await deps.remove(keyFor(id)).catch(() => {});
+        return res.status(502).json({ code: "STORAGE_ERROR", message: "Failed to store media. Please retry the upload." });
+      }
       const committed = await deps.repository.update(state => {
         const rows = state.settings[settingsKey] as Record<string, Submission>;
         if (rows[id]?.status !== "uploading") return false;
@@ -323,17 +359,47 @@ export function installMediaReviewRoutes(app: Express, deps: {
     return row?.destination === destination && row.status === "approved" && !row.childSafetyRestricted ? row.ownerId : undefined;
   }
 
+  async function approvedChatMediaOwner(id: string, destination: ChatDestination) {
+    const rows = await readRows();
+    const row = Object.prototype.hasOwnProperty.call(rows, id) ? rows[id] : undefined;
+    return row?.destination === destination && row.status === "approved" && !row.childSafetyRestricted ? row.ownerId : undefined;
+  }
+
   async function approvedPhotos(destination: "group-photo" | "private-album" | "chat-photo") {
     return new Map(Object.values(await readRows())
       .filter(row => row.destination === destination && row.status === "approved" && !row.childSafetyRestricted)
       .map(row => [row.id, row.ownerId]));
   }
 
+  async function approvedChatMedia() {
+    return new Map(Object.values(await readRows())
+      .filter(row => (row.destination === "chat-photo" || row.destination === "chat-video" || row.destination === "chat-audio") &&
+        row.status === "approved" && !row.childSafetyRestricted)
+      .map(row => [row.id, row.ownerId]));
+  }
+
   async function readApprovedPhoto(id: string, ownerId: string, destination: "group-photo" | "private-album" | "chat-photo") {
     if (await approvedPhotoOwner(id, destination) !== ownerId) return null;
-    const bytes = await deps.read(keyFor(id));
-    if (!bytes || await approvedPhotoOwner(id, destination) !== ownerId) return null;
-    return bytes;
+    try {
+      const bytes = await deps.read(keyFor(id));
+      if (!bytes || await approvedPhotoOwner(id, destination) !== ownerId) return null;
+      return bytes;
+    } catch (error) {
+      if (await approvedPhotoOwner(id, destination) !== ownerId) return null;
+      throw error;
+    }
+  }
+
+  async function readApprovedChatMedia(id: string, ownerId: string, destination: ChatDestination) {
+    if (await approvedChatMediaOwner(id, destination) !== ownerId) return null;
+    try {
+      const bytes = await deps.read(keyFor(id));
+      if (!bytes || await approvedChatMediaOwner(id, destination) !== ownerId) return null;
+      return bytes;
+    } catch (error) {
+      if (await approvedChatMediaOwner(id, destination) !== ownerId) return null;
+      throw error;
+    }
   }
 
   function readGroupPhoto(id: string, ownerId: string) {
@@ -362,8 +428,22 @@ export function installMediaReviewRoutes(app: Express, deps: {
     return res.set("X-Content-Type-Options", "nosniff").type("image/jpeg").send(bytes);
   }));
 
+  app.get("/media-review/chat-media/:id/preview", wrap(async (req, res) => {
+    const owner = deps.member(req, res);
+    if (!owner?.userId) return;
+    const id = String(req.params.id);
+    const rows = await readRows();
+    const row = Object.prototype.hasOwnProperty.call(rows, id) ? rows[id] : undefined;
+    if (row?.destination !== "chat-video" && row?.destination !== "chat-audio") {
+      return res.status(404).json({ message: "Chat media is unavailable." });
+    }
+    const bytes = await readApprovedChatMedia(id, owner.userId, row.destination);
+    if (!bytes) return res.status(404).json({ message: "Chat media is unavailable." });
+    return res.set("X-Content-Type-Options", "nosniff").type(row.mimeType).send(bytes);
+  }));
+
   async function touchPhoto(id: string, ownerId: string,
-    destination: "group-photo" | "private-album" | "chat-photo"): Promise<boolean> {
+    destination: "group-photo" | "private-album" | ChatDestination): Promise<boolean> {
     return deps.repository.update(state => {
       const rows = state.settings[settingsKey] as Record<string, Submission> | undefined;
       const row = rows && Object.prototype.hasOwnProperty.call(rows, id) ? rows[id] : undefined;
@@ -442,6 +522,7 @@ export function installMediaReviewRoutes(app: Express, deps: {
           if (!row || !isMediaDue(row, now, liveReferences(Object.values(entries ?? {})).has(row.id),
               deps.reportedMediaTimes().get(row.id))) return false;
           row.purgeStartedAt ??= now;
+          delete row.nextPurgeAttemptAt;
           if (["approved", "pending", "uploading"].includes(row.status)) row.status = "expired";
           return true;
         });
@@ -453,6 +534,14 @@ export function installMediaReviewRoutes(app: Express, deps: {
         });
         deleted++;
       } catch {
+        await deps.repository.update(state => {
+          const entries = state.settings[settingsKey] as Record<string, Submission> | undefined;
+          const row = entries?.[item.id];
+          if (!row || row.purgedAt !== undefined) return;
+          const attempts = (row.purgeAttempts ?? 0) + 1;
+          row.purgeAttempts = attempts;
+          row.nextPurgeAttemptAt = Date.now() + Math.min(60 * 60_000, 60_000 * 2 ** Math.min(attempts - 1, 6));
+        }).catch(() => {});
         failed++;
       }
     }
@@ -510,6 +599,7 @@ export function installMediaReviewRoutes(app: Express, deps: {
     }
   }
 
-  return { profileMediaByOwner, approvedPhotos, approvedPhotoOwner, readApprovedPhoto, readGroupPhoto,
+  return { profileMediaByOwner, approvedPhotos, approvedChatMedia, approvedPhotoOwner, approvedChatMediaOwner,
+    readApprovedPhoto, readApprovedChatMedia, readGroupPhoto,
     touchPhoto, retainReportedMedia, eraseOwner, async stopRetention() { if (timer) clearInterval(timer); await running; } };
 }
