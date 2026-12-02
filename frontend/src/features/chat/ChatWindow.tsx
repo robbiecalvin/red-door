@@ -209,14 +209,17 @@ export function ChatWindow({
   }, [peerKey]);
   async function onSend(media?: ChatMediaAttachment, retryText?: string): Promise<void> {
     const draftText=draft.trim();
+    const isRetry = retryText !== undefined;
     const text = retryText ?? (replyQuote && (draftText || media) ? `Reply to “${replyQuote}”\n\n${draftText}` : draftText);
     if (text.length === 0 && !media) return;
     setSending(true);
     setLastError(null);
     try {
       await client.sendMessage(chatKind, peerKey, text, media);
-      setDraft(current => current.trim() === draftText ? "" : current);
-      setReplyQuote("");
+      if (!isRetry) {
+        setDraft(current => current.trim() === draftText ? "" : current);
+        setReplyQuote("");
+      }
       setFailedMessage(null);
     } catch (e) {
       const err = e as ServiceError;
