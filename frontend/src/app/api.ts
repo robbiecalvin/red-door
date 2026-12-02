@@ -3098,7 +3098,7 @@ function createLocalApiClient(): Readonly<{
       return { ok: true, message: clone(msg) };
     },
     async sendCallSignal(): Promise<{ ok: true }> {
-      return { ok: true };
+      throw { code: "CALL_UNAVAILABLE", message: "Calls are unavailable in demo mode." } as ServiceError;
     },
     async listChat(sessionToken: string, chatKind: "cruise" | "date", otherKey: string): Promise<any> {
       const state = readState();
