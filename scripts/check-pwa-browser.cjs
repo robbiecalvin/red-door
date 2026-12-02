@@ -79,8 +79,11 @@ const server=http.createServer((req,res)=>{
   await page.getByRole('button',{name:'Reload app',exact:true}).waitFor({timeout:15000});assert.equal(await page.getByLabel('Email',{exact:true}).inputValue(),'controlled-draft@example.com');
   await clickAndWaitForReload(page.getByRole('button',{name:'Reload app',exact:true}));
   await page.waitForFunction(async()=>{const reg=await navigator.serviceWorker.getRegistration();return !reg.waiting;});
-  keys=await page.evaluate(()=>caches.keys());assert.ok(keys.some(k=>k.includes('browser-update-b-')));
-  assert.ok(keys.length<=2,'keep at most current and previous public builds for this scope');
+  keys=await page.evaluate(()=>caches.keys());
+  const publicBuildCaches=keys.filter(k=>k.startsWith('reddoor-public-')&&!k.endsWith('-__active__'));
+  assert.ok(keys.some(k=>k.endsWith('-__active__')),'retain the active-build marker for update reconciliation');
+  assert.ok(publicBuildCaches.some(k=>k.includes('browser-update-b-')));
+  assert.ok(publicBuildCaches.length<=2,'keep at most current and previous public builds for this scope');
   await page.evaluate(()=>window.dispatchEvent(new Event('appinstalled')));assert.equal(await page.getByRole('button',{name:'Install Badehaus X',exact:true}).count(),0);
   const toolbar=page.locator('header.rd-topbar');
   await toolbar.getByRole('button',{name:'App installed',exact:true}).waitFor();
@@ -91,7 +94,8 @@ const server=http.createServer((req,res)=>{
   // A waiting worker that ignores activation must not trap the user on this page.
   await page.getByRole('tab',{name:'Login',exact:true}).click();
   variant='stalled';await page.evaluate(async()=>{await (await navigator.serviceWorker.getRegistration()).update();});
-  await clickAndWaitForReload(page.getByRole('button',{name:'Reload app',exact:true}));
+  await page.getByRole('button',{name:'Reload app',exact:true}).click();
+  await page.getByRole('status').filter({hasText:'The update could not activate yet.'}).waitFor({timeout:15000});
 
   // iPhone install guidance is tested in Chromium with a simulated user agent, not an actual phone.
   const apple=await browser.newContext({userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1',viewport:{width:390,height:844},isMobile:true,hasTouch:true});
