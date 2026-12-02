@@ -86,7 +86,11 @@ export function PrivateInbox({ api, session }: { api: Api; session: Session }) {
 
   async function open(id: string) {
     const data = await api.memberRequest<Detail>(token, `/private-inbox/threads/${id}`);
-    await api.memberRequest(token, `/private-inbox/threads/${id}`, { action: "read", through: data.messages[data.messages.length - 1]?.at ?? 0 }, "PATCH");
+    try {
+      await api.memberRequest(token, `/private-inbox/threads/${id}`, { action: "read", through: data.messages[data.messages.length - 1]?.at ?? 0 }, "PATCH");
+    } catch {
+      // Opening the thread remains useful even if the read marker is unavailable.
+    }
     setDetail(data);
     setDraft(null);
     setReply("");

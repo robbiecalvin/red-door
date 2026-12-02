@@ -48,14 +48,18 @@ export function GroupConversations({ api, session, peerId, candidates, onClose }
         const { messages } = await api.memberRequest<{ messages: Message[] }>(session.sessionToken, `${groupRoute}/messages`);
         if (!live) return;
         setMessages(messages);
+        setError("");
         const through = messages[messages.length - 1]?.createdAtMs ?? 0;
         if (through > readThrough && !document.hidden) {
-          await api.memberRequest(session.sessionToken, `${groupRoute}/read`, { through });
-          readThrough = through;
+          try {
+            await api.memberRequest(session.sessionToken, `${groupRoute}/read`, { through });
+            readThrough = through;
+          } catch {
+            // A read marker must not hide a successfully loaded conversation.
+          }
         }
       } catch (error) {
         if (live) {
-          setMessages([]);
           setError((error as Error).message || "Unable to load group conversations.");
         }
       } finally {
