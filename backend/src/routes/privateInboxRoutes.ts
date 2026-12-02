@@ -150,7 +150,8 @@ export function installPrivateInboxRoutes(app: Express, deps: {
         throw new InboxError(403, "This member is not accepting new private conversations.");
       }
       if (related.some(thread => thread.status === "pending")) throw new InboxError(409, "There is already a pending request with this member.");
-      if (state.threads.filter(thread => thread.sender === user && thread.messages[0].at > now - day).length >= 5) {
+      const recentFromUser = state.threads.filter(thread => thread.sender === user && thread.messages[0].at > now - day);
+      if (recentFromUser.length >= 5 || recentFromUser.filter(thread => thread.recipient === recipient).length >= 1) {
         throw new InboxError(429, "You’ve reached the daily limit for new conversations.");
       }
       const thread: Thread = { id: randomUUID(), sender: user, recipient, subject,
