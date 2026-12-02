@@ -199,7 +199,7 @@ export function ChatWindow({
   }, [client, mediaObjectKeys, mediaUrlsByKey, reviewToken]);
 
   const [replyQuote,setReplyQuote]=useState(()=>peekReply(peerKey));
-  useEffect(()=>{clearReply(peerKey);const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey)setReplyQuote(detail.quote);};window.addEventListener("rd:compose-reply",reply);return()=>window.removeEventListener("rd:compose-reply",reply);},[peerKey]);
+  useEffect(()=>{clearReply(peerKey);const reply=(event:Event)=>{const detail=(event as CustomEvent<{peerKey:string;quote:string}>).detail;if(detail.peerKey===peerKey){setReplyQuote(detail.quote);clearReply(peerKey);}};window.addEventListener("rd:compose-reply",reply);return()=>window.removeEventListener("rd:compose-reply",reply);},[peerKey]);
   const [reviewedPhotoOpen, setReviewedPhotoOpen] = useState(false);
   const [failedMessage, setFailedMessage] = useState<{text:string; media?:ChatMediaAttachment} | null>(null);
   useEffect(() => {
