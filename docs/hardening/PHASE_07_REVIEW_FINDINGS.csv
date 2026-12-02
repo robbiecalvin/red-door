@@ -1,0 +1,2 @@
+id,review_severity,verification_status,implementation_status,related_findings,affected_paths,verification_evidence,regression_tests
+CR-P07-F023,major,disproved,false positive,F023,frontend/src/app/api.ts; backend/src/services/cruisingSpotsService.ts,"The backend loader and list service merge the permanent seed set before every remote response; built-in spots are protected from removal. The local client applies the same merge policy.",tests/cruisingSpotsService.test.ts; typecheck

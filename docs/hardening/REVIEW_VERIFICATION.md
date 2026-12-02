@@ -52,3 +52,9 @@ Phase 06 was completed after independent source verification of all camera, medi
 The [Phase 06 review findings register](PHASE_06_REVIEW_FINDINGS.csv) and [Phase 06 implementation report](../phase-06-hardening-report.md) record the evidence. Targeted media, profile, chat and reporting tests, the Play media delivery smoke regression, typechecking and diff checks passed. No source was transmitted and no production data was changed.
 
 The hosted LiveKit credential-revocation condition and the approved, independently verified legacy production privacy migration and backup handling remain open release blockers. Phase 07 has not started.
+
+## Phase 07 local implementation
+
+Phase 07 was checked from the Phase 06 closure checkpoint `693ea4a`. B046 and B047 remain fixed. F023 was disproved against the current source: the backend cruising-spots loader and list service merge and protect the permanent seed set before every remote response, while the local client mirrors that authoritative policy. The [Phase 07 review findings register](PHASE_07_REVIEW_FINDINGS.csv) and [Phase 07 implementation report](../phase-07-hardening-report.md) record the evidence. No source changes were required and no production data was changed.
+
+The hosted LiveKit credential-revocation condition and approved, independently verified legacy production privacy migration and backup handling remain open. Phase 08 has not started.
