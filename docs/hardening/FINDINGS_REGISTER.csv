@@ -157,7 +157,7 @@ F067,11,P2,minor,False,Replace the operator and contact placeholder before publi
 F068,11,P2,minor,False,Apply the required public-page typography.,frontend/public/site-theme.css,12,12,unverified,,,
 F069,01,P0 candidate,minor,False,Disclose the map provider’s access to browsing information.,frontend/public/legal/privacy-2026-11-19.html,18,18,fixed,The dated privacy document omitted browser map-style and tile provider requests.,Static comparison with frontend/src/features/map/mapConfig.ts and built privacy copy.,frontend/public/legal/privacy-2026-11-19.html: describe map-provider IP address and requested area visibility separately.
 F070,11,P2,minor,False,Display editorial request failures.,frontend/src/app/Backroom.tsx,30,30,unverified,,,
-F071,08,P2,minor,False,Align the membership comparison with the documented Plus price.,frontend/public/store/index.html,22,23,unverified,,,
+F071,08,P2,minor,False,Align the membership comparison with the documented Plus price.,frontend/public/store/index.html,22,23,fixed,The standalone store comparison now uses the documented CAD $7.99 monthly Plus price.,Static source verification,
 F072,10,P2,minor,False,Share the `beforeinstallprompt` event across all `InstallApp` instances.,frontend/src/app/Pwa.tsx,18,18,unverified,,,
 F073,10,P3,trivial,False,Memoize the context value.,frontend/src/app/Pwa.tsx,86,86,unverified,,,
 F074,10,P2,minor,False,"Clear the abort timer on every path, and do not fall back to offline for non-network failures.",frontend/public/sw.js,38,39,unverified,,,
